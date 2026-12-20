@@ -1,0 +1,489 @@
+import { clamp, angleDiff } from '../core/math.js';
+import { DRIVER_PRESETS, VEHICLE_PARAMS } from '../core/presets.js';
+import { getCachedFlowField } from '../map/flowfield.js';
+import { HumanPerception } from './perception.js';
+import { MPPIPlanner } from './mppi.js';
+import { planHybridAStar } from './hybridAStar.js';
+
+export class AgentController {
+  constructor(opts) {
+    this.vehicle = opts.vehicle;
+    this.isEgo = Boolean(opts.isEgo);
+    this.presetId = opts.presetId || 'balanced';
+    this.driverParams = { ...DRIVER_PRESETS[this.presetId], ...(opts.driverParams || {}) };
+    this.baseRuleWeight = this.driverParams.ruleWeight;
+    this.seed = opts.seed || 2026;
+    this.planSlot = opts.planSlot || 0;
+    this.routeIndex = opts.routeIndex !== undefined ? opts.routeIndex : -1;
+
+    this.perception = new HumanPerception(opts.costmap, this.seed + 17);
+    this.mppi = new MPPIPlanner(this.seed + 101, opts.mppiConfig || {});
+
+    this.goal = opts.goal ? { ...opts.goal } : { x: 0, y: 0, radius: 4.5 };
+    this.goalNodeIndex = opts.goalNodeIndex !== undefined ? opts.goalNodeIndex : -1;
+    this.flowField = opts.flowField || getCachedFlowField(opts.costmap, this.goal.x, this.goal.y, this.goal.radius || 4.5);
+
+    this.currentCmd = { accel: 0.4, steerRate: 0 };
+    this.allowReverse = false;
+    this.waitingAtRedLight = false;
+    this.activeStopLines = [];
+    this.hybridPath = [];
+    this.hybridCursor = 0;
+    this.hybridTimer = 0;
+    this.stuckStartPos = null;
+    this.progressAnchor = { x: this.vehicle.x, y: this.vehicle.y, t: 0 };
+    this.patienceAccum = 0;
+    this.stuckTotalSec = 0;
+
+    this.mode = 'MPPI 巡航';
+    this.lastPlanMs = 0;
+    this.phantomTriggers = 0;
+    this.hybridTriggers = 0;
+    this.lastPerception = this.perception.update(
+      0,
+      1 / 60,
+      this.vehicle,
+      opts.initialVehicles || [],
+      opts.stalledCars || [],
+      this.driverParams
+    );
+  }
+
+  setGoal(costmap, x, y, radius = 4.5, simTime = 0, goalNodeIndex = -1, useCache = true) {
+    const snapped = costmap.getNearestWalkable(x, y, 12);
+    if (!snapped) return false;
+    this.goal = { x: snapped.x, y: snapped.y, radius };
+    this.goalNodeIndex = goalNodeIndex;
+    this.flowField = useCache
+      ? getCachedFlowField(costmap, snapped.x, snapped.y, radius)
+      : getCachedFlowField(costmap, snapped.x, snapped.y, radius);
+    this.hybridPath = [];
+    this.hybridCursor = 0;
+    this.hybridTimer = 0;
+    this.stuckStartPos = null;
+    this.progressAnchor = { x: this.vehicle.x, y: this.vehicle.y, t: simTime };
+    return true;
+  }
+
+  getActiveLocalTarget() {
+    if (this.hybridPath.length === 0) return null;
+    while (this.hybridCursor < this.hybridPath.length - 1) {
+      const wp = this.hybridPath[this.hybridCursor];
+      const nextWp = this.hybridPath[this.hybridCursor + 1];
+      const dist = Math.hypot(wp.x - this.vehicle.x, wp.y - this.vehicle.y);
+      const isCusp = wp.dir !== nextWp.dir;
+      if (isCusp) {
+        const headingOk = Math.abs(angleDiff(wp.theta, this.vehicle.theta)) < 0.26 || this.hybridTimer > 5.0;
+        if (dist < 0.85 && headingOk) {
+          this.hybridCursor++;
+        } else {
+          break;
+        }
+      } else if (dist < 1.55) {
+        this.hybridCursor++;
+      } else {
+        break;
+      }
+    }
+    const segDir = this.hybridPath[this.hybridCursor].dir;
+    let lookIdx = this.hybridCursor;
+    const maxLook = Math.min(this.hybridPath.length - 1, this.hybridCursor + 2);
+    while (lookIdx < maxLook && this.hybridPath[lookIdx + 1].dir === segDir) {
+      lookIdx++;
+    }
+    return this.hybridPath[lookIdx];
+  }
+
+  checkStallAndRecovery(simTime, dt, distGoal, costmap, allVehicles, stalledCars) {
+    if (this.hybridPath.length > 0) {
+      this.hybridTimer += dt;
+      const v = this.vehicle;
+      const lastWp = this.hybridPath[this.hybridPath.length - 1];
+      const curWp = this.hybridPath[this.hybridCursor];
+      const progressed = this.stuckStartPos
+        ? Math.hypot(v.x - this.stuckStartPos.x, v.y - this.stuckStartPos.y)
+        : 0;
+
+      let earlyClear = false;
+      if (progressed >= 7.5 && curWp && curWp.dir > 0) {
+        const g = this.flowField.sampleGradient(v.x, v.y);
+        const gAng = Math.atan2(g.y, g.x);
+        if (Math.abs(angleDiff(gAng, v.theta)) < 0.78) {
+          const fx = Math.cos(v.theta);
+          const fy = Math.sin(v.theta);
+          let blockedAhead = false;
+          for (let i = 0; i < stalledCars.length; i++) {
+            const sc = stalledCars[i];
+            const dx = sc.x - v.x;
+            const dy = sc.y - v.y;
+            const along = dx * fx + dy * fy;
+            const lat = Math.abs(-dx * fy + dy * fx);
+            if (along > 0.5 && along < 6.0 && lat < 2.2) {
+              blockedAhead = true;
+              break;
+            }
+          }
+          if (!blockedAhead) earlyClear = true;
+        }
+      }
+
+      const stalledPlan = this.hybridTimer > 4.5 && progressed < 0.6 && Math.abs(v.v) < 0.15;
+      if (earlyClear || stalledPlan || Math.hypot(lastWp.x - v.x, lastWp.y - v.y) < 3.5 || this.hybridTimer > 12.0) {
+        this.hybridPath = [];
+        this.hybridCursor = 0;
+        this.hybridTimer = 0;
+        this.stuckStartPos = null;
+        this.progressAnchor = { x: v.x, y: v.y, t: simTime };
+      }
+      return;
+    }
+
+    if (distGoal < 5.5) {
+      this.stuckTotalSec = 0;
+      return;
+    }
+
+    // Queued calmly at a red light (or behind a red-light queue): freeze stuck timers!
+    if (this.waitingAtRedLight) {
+      this.progressAnchor.t += dt;
+      this.stuckTotalSec = 0;
+      return;
+    }
+
+    const moved = Math.hypot(this.vehicle.x - this.progressAnchor.x, this.vehicle.y - this.progressAnchor.y);
+    if (moved > 1.15) {
+      this.progressAnchor = { x: this.vehicle.x, y: this.vehicle.y, t: simTime };
+      this.patienceAccum = Math.max(0, this.patienceAccum - dt * 1.5);
+      this.stuckTotalSec = 0;
+      return;
+    }
+
+    let waitingFastTraffic = false;
+    let hasNearbySlowObs = false;
+    const perceived = this.lastPerception.vehicles;
+    for (let i = 0; i < perceived.length; i++) {
+      const v = perceived[i];
+      const d = Math.hypot(v.x - this.vehicle.x, v.y - this.vehicle.y);
+      if (d < 13.5) {
+        if (!v.isStalled && v.v > 2.2) waitingFastTraffic = true;
+        else hasNearbySlowObs = true;
+      }
+    }
+
+    if (this.vehicle.v < 1.35) {
+      this.patienceAccum += dt;
+      this.stuckTotalSec += dt;
+    }
+
+    const stuckDur = simTime - this.progressAnchor.t;
+    if (stuckDur > 3.8 && !waitingFastTraffic && (hasNearbySlowObs || costmap.sampleWallDist(this.vehicle.x, this.vehicle.y) < 2.2)) {
+      const staticObs = [];
+      for (let i = 0; i < stalledCars.length; i++) staticObs.push(stalledCars[i]);
+      for (let i = 0; i < allVehicles.length; i++) {
+        const other = allVehicles[i];
+        if (other.id !== this.vehicle.id && other.v < 1.0 && Math.hypot(other.x - this.vehicle.x, other.y - this.vehicle.y) < 22) {
+          staticObs.push(other);
+        }
+      }
+      const path = planHybridAStar(
+        { x: this.vehicle.x, y: this.vehicle.y, theta: this.vehicle.theta },
+        { x: this.flowField.goalX, y: this.flowField.goalY },
+        costmap,
+        staticObs,
+        1500,
+        this.vehicle.wheelbase
+      );
+      if (path.length >= 2) {
+        this.hybridPath = path;
+        this.hybridCursor = 1;
+        this.hybridTimer = 0;
+        this.stuckStartPos = { x: this.vehicle.x, y: this.vehicle.y };
+        this.hybridTriggers++;
+      } else {
+        this.progressAnchor.t = simTime - 1.2;
+      }
+    }
+  }
+
+  planStep(simTime, planDt, costmap, allVehicles, stalledCars, opts = {}) {
+    const holdAtGoal = Boolean(opts.holdAtGoal);
+    const exportSamples = Boolean(opts.exportSamples);
+    const trafficLights = opts.trafficLights || null;
+    const redLightWaitSet = opts.redLightWaitSet || null;
+
+    this.lastPerception = this.perception.update(
+      simTime,
+      planDt,
+      this.vehicle,
+      allVehicles,
+      stalledCars,
+      this.driverParams
+    );
+
+    this.activeStopLines = trafficLights
+      ? trafficLights.getActiveStopLinesForAgent(this.vehicle, simTime)
+      : [];
+
+    // Check whether a stationary stalled car blocks our lane ahead
+    let stalledAhead = false;
+    const fx = Math.cos(this.vehicle.theta);
+    const fy = Math.sin(this.vehicle.theta);
+    const perceived = this.lastPerception.vehicles;
+    for (let i = 0; i < perceived.length; i++) {
+      const o = perceived[i];
+      if (!o.isStalled) continue;
+      const dx = o.x - this.vehicle.x;
+      const dy = o.y - this.vehicle.y;
+      const along = dx * fx + dy * fy;
+      const lat = Math.abs(-dx * fy + dy * fx);
+      if (along > -4.5 && along < 24.0 && lat < 4.8) {
+        stalledAhead = true;
+        break;
+      }
+    }
+
+    // Detect if queued at a red light OR queued behind another car waiting at red
+    let waitingRed = false;
+    if (this.vehicle.v < 1.4 && this.driverParams.ruleWeight >= 0.65) {
+      if (this.activeStopLines.some((sl) => sl.color === 'red' && sl.s0 > -11.0)) {
+        waitingRed = true;
+      } else if (redLightWaitSet && redLightWaitSet.size > 0) {
+        for (let i = 0; i < perceived.length; i++) {
+          const o = perceived[i];
+          if (!redLightWaitSet.has(o.id)) continue;
+          const dx = o.x - this.vehicle.x;
+          const dy = o.y - this.vehicle.y;
+          const along = dx * fx + dy * fy;
+          const lat = Math.abs(-dx * fy + dy * fx);
+          const headingDot = fx * Math.cos(o.theta) + fy * Math.sin(o.theta);
+          if (along > 1.0 && along < 10.5 && lat < 2.4 && headingDot > 0.65) {
+            waitingRed = true;
+            break;
+          }
+        }
+      }
+    }
+    this.waitingAtRedLight = waitingRed;
+
+    const distGoal = Math.hypot(this.vehicle.x - this.flowField.goalX, this.vehicle.y - this.flowField.goalY);
+    this.checkStallAndRecovery(simTime, planDt, distGoal, costmap, allVehicles, stalledCars);
+
+    if (holdAtGoal) {
+      this.allowReverse = false;
+      this.waitingAtRedLight = false;
+      this.currentCmd = {
+        accel: clamp(-this.vehicle.v * 2.2, VEHICLE_PARAMS.maxBrake, 0.2),
+        steerRate: clamp(-this.vehicle.delta * 2.0, -VEHICLE_PARAMS.maxSteerRate, VEHICLE_PARAMS.maxSteerRate),
+      };
+      this.mode = '到达目标';
+      this.lastPlanMs = 0;
+      return { computeMs: 0, mode: this.mode, phantomActive: false, borrowedLane: false, waitingRed: false };
+    }
+
+    const localTarget = this.getActiveLocalTarget();
+    const allowReverse = Boolean(localTarget && localTarget.dir < 0);
+    this.allowReverse = allowReverse;
+    const patienceRelief = clamp((this.patienceAccum - this.driverParams.patienceSec) / 1.5, 0, 1);
+
+    const res = this.mppi.plan(
+      this.vehicle,
+      this.flowField,
+      costmap,
+      this.lastPerception.allObstacles,
+      this.driverParams,
+      {
+        allowReverse,
+        localTarget,
+        patienceRelief,
+        hybridActive: Boolean(localTarget),
+        exportSamples,
+        activeStopLines: this.activeStopLines,
+        stalledAhead,
+        trafficLights,
+      }
+    );
+
+    this.currentCmd = { accel: res.accelCmd, steerRate: res.steerRateCmd };
+    this.mode = this.waitingAtRedLight && !localTarget ? '红灯排队' : res.mode;
+    this.lastPlanMs = res.computeMs;
+    if (res.phantomActive) this.phantomTriggers++;
+    return { ...res, waitingRed: this.waitingAtRedLight };
+  }
+
+  applySafetyShield(accelCmd, allVehicles, stalledCars) {
+    const ego = this.vehicle;
+    const v = ego.v;
+    const fx = Math.cos(ego.theta);
+    const fy = Math.sin(ego.theta);
+    const rx = -fy;
+    const ry = fx;
+
+    // Reverse-gear safety guard: never back into traffic behind Ego
+    if (this.allowReverse) {
+      if (v >= -0.15) return accelCmd;
+      let outRev = accelCmd;
+      for (let group = 0; group < 2; group++) {
+        const list = group === 0 ? allVehicles : stalledCars;
+        if (!list) continue;
+        for (let i = 0; i < list.length; i++) {
+          const other = list[i];
+          if (other.id === ego.id) continue;
+          const dx0 = other.x - ego.x;
+          const dy0 = other.y - ego.y;
+          if (dx0 * dx0 + dy0 * dy0 > 49.0) continue; // 7.0m
+          const along = dx0 * fx + dy0 * fy;
+          const lat = dx0 * rx + dy0 * ry;
+          if (along < -0.5 && Math.abs(lat) < 2.25) {
+            outRev = Math.max(outRev, 3.8);
+          }
+        }
+      }
+      return outRev;
+    }
+
+    if (v <= 0.25) return accelCmd;
+
+    let outAccel = accelCmd;
+    const omega = (v / (ego.wheelbase || VEHICLE_PARAMS.wheelbase)) * Math.tan(ego.delta);
+    const eOff = ego.circleOffset !== undefined ? ego.circleOffset : VEHICLE_PARAMS.circleOffset;
+    const eRad = ego.circleRadius !== undefined ? ego.circleRadius : VEHICLE_PARAMS.circleRadius;
+    const horizons = [0.15, 0.35, 0.55, 0.75];
+
+    for (let group = 0; group < 2; group++) {
+      const list = group === 0 ? allVehicles : stalledCars;
+      if (!list) continue;
+      for (let i = 0; i < list.length; i++) {
+        const other = list[i];
+        if (other.id === ego.id) continue;
+        const dx0 = other.x - ego.x;
+        const dy0 = other.y - ego.y;
+        const d2 = dx0 * dx0 + dy0 * dy0;
+        if (d2 > 132.25) continue; // 11.5m fast reject
+
+        const along = dx0 * fx + dy0 * fy;
+        const lat = dx0 * rx + dy0 * ry;
+        const ov = other.isStalled ? 0 : other.v;
+        const oCos = Math.cos(other.theta);
+        const oSin = Math.sin(other.theta);
+        const ovx = ov * oCos;
+        const ovy = ov * oSin;
+        const oOff = other.circleOffset !== undefined ? other.circleOffset : VEHICLE_PARAMS.circleOffset;
+        const oRad = other.circleRadius !== undefined ? other.circleRadius : VEHICLE_PARAMS.circleRadius;
+
+        // Smooth car-following cap strictly for moving vehicles ahead
+        if (!other.isStalled && along > 1.5 && along < 4.8 + v * 0.42 && Math.abs(lat) < 2.15) {
+          const vClose = v - (ovx * fx + ovy * fy);
+          if (vClose > 0.4) {
+            const cap = clamp(-2.2 - vClose * 1.4, VEHICLE_PARAMS.maxBrake, -1.8);
+            if (cap < outAccel) outAccel = cap;
+          }
+        }
+
+        // Short-horizon swept 2-circle collision check (AEB)
+        const obx1 = oCos * oOff;
+        const oby1 = oSin * oOff;
+        for (let hi = 0; hi < 4; hi++) {
+          const t = horizons[hi];
+          const midT = ego.theta + omega * t * 0.5;
+          const eX = ego.x + v * t * Math.cos(midT);
+          const eY = ego.y + v * t * Math.sin(midT);
+          const eT = ego.theta + omega * t;
+          const eCos = Math.cos(eT);
+          const eSin = Math.sin(eT);
+
+          const oX = other.x + ovx * t;
+          const oY = other.y + ovy * t;
+
+          const ex1 = eX + eCos * eOff;
+          const ey1 = eY + eSin * eOff;
+          const ex2 = eX - eCos * eOff;
+          const ey2 = eY - eSin * eOff;
+          const bx1 = oX + obx1;
+          const by1 = oY + oby1;
+          const bx2 = oX - obx1;
+          const by2 = oY - oby1;
+
+          let qx = ex1 - bx1;
+          let qy = ey1 - by1;
+          let minD2 = qx * qx + qy * qy;
+          qx = ex1 - bx2;
+          qy = ey1 - by2;
+          let c = qx * qx + qy * qy;
+          if (c < minD2) minD2 = c;
+          qx = ex2 - bx1;
+          qy = ey2 - by1;
+          c = qx * qx + qy * qy;
+          if (c < minD2) minD2 = c;
+          qx = ex2 - bx2;
+          qy = ey2 - by2;
+          c = qx * qx + qy * qy;
+          if (c < minD2) minD2 = c;
+
+          const dPred = Math.sqrt(minD2) - (eRad + oRad);
+          if (dPred < 0.42 && along > 0.2) {
+            const reqBrake =
+              t <= 0.35 || dPred < 0.18
+                ? VEHICLE_PARAMS.maxBrake
+                : clamp(-(v * v) / Math.max(0.8, 2 * Math.max(0.4, along - 4.2)), VEHICLE_PARAMS.maxBrake, -4.5);
+            if (reqBrake < outAccel) outAccel = reqBrake;
+            break;
+          }
+        }
+      }
+    }
+
+    if (outAccel < -3.5 && outAccel < accelCmd - 0.5) {
+      this.mode = '紧急避障';
+    }
+
+    // Crisp red-light stop-line halt guard when lawfulness is enabled
+    if (this.driverParams.ruleWeight >= 0.65 && this.activeStopLines.length > 0 && !this.allowReverse && v > 0.15) {
+      for (let i = 0; i < this.activeStopLines.length; i++) {
+        const sl = this.activeStopLines[i];
+        if (sl.color !== 'red') continue;
+        const dx = ego.x - sl.x;
+        const dy = ego.y - sl.y;
+        const s0 = dx * sl.nx + dy * sl.ny;
+        const lat0 = Math.abs(-dx * sl.ny + dy * sl.nx);
+        if (lat0 <= sl.halfWidth + 1.2 && s0 >= -7.5 && s0 <= -1.6) {
+          const reqBrake = clamp(
+            -(v * v) / Math.max(0.6, 2 * Math.max(0.25, -2.2 - s0)),
+            VEHICLE_PARAMS.maxBrake,
+            -1.5
+          );
+          if (reqBrake < outAccel) {
+            outAccel = reqBrake;
+            this.mode = '红灯排队';
+          }
+        }
+      }
+    }
+
+    return outAccel;
+  }
+
+  physicsStep(dt, costmap, allVehicles = null, stalledCars = null) {
+    const safeAccel = allVehicles
+      ? this.applySafetyShield(this.currentCmd.accel, allVehicles, stalledCars)
+      : this.currentCmd.accel;
+
+    this.vehicle.step(
+      safeAccel,
+      this.currentCmd.steerRate,
+      dt,
+      VEHICLE_PARAMS,
+      this.driverParams.targetSpeed + 1.2,
+      this.allowReverse
+    );
+    this.vehicle.turnSignal = this.vehicle.delta < -0.18 ? -1 : this.vehicle.delta > 0.18 ? 1 : 0;
+
+    const wrongWayNow = costmap.isWrongWay(this.vehicle.x, this.vehicle.y, this.vehicle.theta);
+    if (this.vehicle.trail.length > 0) {
+      this.vehicle.trail[this.vehicle.trail.length - 1].wrongWay = wrongWayNow;
+    }
+
+    this.vehicle.x = clamp(this.vehicle.x, 1.5, costmap.worldWidth - 1.5);
+    this.vehicle.y = clamp(this.vehicle.y, 1.5, costmap.worldHeight - 1.5);
+    return wrongWayNow;
+  }
+}

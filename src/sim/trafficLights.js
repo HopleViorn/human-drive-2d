@@ -1,0 +1,114 @@
+export const SIGNAL_CYCLE_SEC = 18.0;
+
+export class TrafficLightManager {
+  constructor(scenario) {
+    this.lights = (scenario.trafficLights || []).map((l) => ({ ...l }));
+    this.enabled = true;
+  }
+
+  setEnabled(enabled) {
+    this.enabled = Boolean(enabled);
+  }
+
+  getLightState(light, simTime) {
+    const raw = (simTime + (light.phaseOffset || 0)) % SIGNAL_CYCLE_SEC;
+    const phaseSec = raw < 0 ? raw + SIGNAL_CYCLE_SEC : raw;
+    let ew = 'red';
+    let ns = 'red';
+    if (phaseSec < 6.5) {
+      ew = 'green';
+      ns = 'red';
+    } else if (phaseSec < 8.2) {
+      ew = 'yellow';
+      ns = 'red';
+    } else if (phaseSec < 9.0) {
+      ew = 'red';
+      ns = 'red';
+    } else if (phaseSec < 15.5) {
+      ew = 'red';
+      ns = 'green';
+    } else if (phaseSec < 17.2) {
+      ew = 'red';
+      ns = 'yellow';
+    } else {
+      ew = 'red';
+      ns = 'red';
+    }
+    return { ew, ns, phaseSec };
+  }
+
+  getActiveStopLinesForAgent(vehicle, simTime) {
+    if (!this.enabled || this.lights.length === 0) return [];
+    const active = [];
+    const vx = vehicle.x;
+    const vy = vehicle.y;
+    const fx = Math.cos(vehicle.theta);
+    const fy = Math.sin(vehicle.theta);
+
+    for (let i = 0; i < this.lights.length; i++) {
+      const light = this.lights[i];
+      // Fast reject outside 42m of intersection center
+      const ldx = vx - light.x;
+      const ldy = vy - light.y;
+      if (ldx * ldx + ldy * ldy > 42 * 42) continue;
+
+      const state = this.getLightState(light, simTime);
+      const apps = light.approaches;
+      for (let j = 0; j < apps.length; j++) {
+        const app = apps[j];
+        const color = app.axis === 'ew' ? state.ew : state.ns;
+        if (color === 'green') continue;
+
+        const headingDot = fx * app.nx + fy * app.ny;
+        if (headingDot < 0.45) continue;
+
+        const dx = vx - app.x;
+        const dy = vy - app.y;
+        const s0 = dx * app.nx + dy * app.ny;
+        // Exempt if already past stop line into junction, or far away
+        if (s0 > 0.5 || s0 < -28.0) continue;
+
+        const lat0 = Math.abs(-dx * app.ny + dy * app.nx);
+        if (lat0 > app.halfWidth + 1.2) continue;
+
+        // Yellow-light dilemma zone exemption: clear junction smoothly if already close and fast
+        if (color === 'yellow' && s0 > -8.0 && vehicle.v > 4.0) continue;
+
+        active.push({
+          x: app.x,
+          y: app.y,
+          nx: app.nx,
+          ny: app.ny,
+          halfWidth: app.halfWidth,
+          axis: app.axis,
+          color,
+          s0,
+        });
+      }
+    }
+    return active;
+  }
+
+  evaluateStopLinesAtStep(x, y, v, activeStopLines, ruleWeight) {
+    if (!activeStopLines || activeStopLines.length === 0 || ruleWeight <= 0.05) return 0;
+    let total = 0;
+    for (let i = 0; i < activeStopLines.length; i++) {
+      const sl = activeStopLines[i];
+      const dx = x - sl.x;
+      const dy = y - sl.y;
+      const lat = Math.abs(-dx * sl.ny + dy * sl.nx);
+      if (lat > sl.halfWidth + 1.4) continue;
+
+      const s = dx * sl.nx + dy * sl.ny;
+      if (s > -2.0) {
+        const base = sl.color === 'red' ? 1100.0 : 420.0;
+        total += ruleWeight * base * (1.0 + Math.max(0, s + 2.0) * 0.5);
+      } else if (s > -6.5) {
+        const vAllow = Math.max(0, (-2.0 - s) * 1.4);
+        const excess = Math.max(0, v - vAllow);
+        total += ruleWeight * 4.5 * excess * excess;
+      }
+    }
+    return total;
+  }
+}

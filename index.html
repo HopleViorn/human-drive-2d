@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>HumanDrive 2D — 全车统一拟人自驾路网 Demo</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="dot"></span>
+        <div>
+          <h1>HumanDrive 2D</h1>
+          <p class="subtitle">全车统一算法：FlowField + 视野盲区 + DSF + MPPI (阿克曼) + Hybrid A*</p>
+        </div>
+      </div>
+      <div class="top-actions">
+        <button id="btnFocusEgo" class="btn">回到主车</button>
+        <button id="btnPlayPause" class="btn primary">暂停</button>
+        <button id="btnReset" class="btn">重置</button>
+        <button id="btnClearStalls" class="btn danger-ghost">清障</button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <section class="stage-wrap">
+        <div class="telemetry-bar">
+          <span class="chip mode" id="telMode">MPPI 巡航</span>
+          <span class="chip">观察 <b id="telTarget">主车</b></span>
+          <span class="chip">车数 <b id="telAgents">16</b></span>
+          <span class="chip">车速 <b id="telSpeed">0.0</b> m/s</span>
+          <span class="chip">前轮 <b id="telSteer">0.0°</b></span>
+          <span class="chip">单车 <b id="telPlanMs">0.0</b> ms</span>
+          <span class="chip">碰撞(主/全) <b id="telCollisions">0/0</b></span>
+          <span class="chip">逆行率 <b id="telWrongWay">0.0%</b></span>
+          <span class="chip">红灯停 <b id="telRedStops">0</b></span>
+          <span class="chip">行程 <b id="telGoals">0</b></span>
+        </div>
+
+        <div class="canvas-box">
+          <canvas id="simCanvas"></canvas>
+          <div id="toast" class="toast" aria-live="polite"></div>
+          <div class="canvas-hint" id="canvasHint">点击道路任意位置 → 重算流场并切换主车目标点</div>
+        </div>
+
+        <div class="scenario-desc" id="scenarioDesc"></div>
+      </section>
+
+      <aside class="panel">
+        <div class="panel-group">
+          <div class="group-title">场景切换（任意路口 / 城市成网）</div>
+          <div class="seg-grid" id="scenarioTabs"></div>
+        </div>
+
+        <div class="panel-group">
+          <div class="group-title">车队规模（全车统一 MPPI 栈）</div>
+          <div class="slider-item">
+            <div class="slider-head">
+              <span>总 Agent 数量（含主车）</span>
+              <b id="agentCountVal">16</b>
+            </div>
+            <input type="range" id="agentCountSlider" min="1" max="28" step="1" value="16" />
+          </div>
+          <div class="legend-row">
+            <span><i style="background:#0ea5e9"></i>主车</span>
+            <span><i style="background:#60a5fa"></i>老司机</span>
+            <span><i style="background:#34d399"></i>谨慎派</span>
+            <span><i style="background:#fb923c"></i>激进派</span>
+            <span><i style="background:#d97706"></i>故障车</span>
+          </div>
+        </div>
+
+        <div class="panel-group">
+          <div class="group-title">交互模式</div>
+          <div class="seg-grid" id="toolButtons">
+            <button class="seg-btn active" data-tool="goal">点选目标</button>
+            <button class="seg-btn" data-tool="inspect">观察车辆</button>
+            <button class="seg-btn" data-tool="place">放置障碍车</button>
+            <button class="seg-btn" data-tool="drag">拖动障碍车</button>
+          </div>
+        </div>
+
+        <div class="panel-group">
+          <div class="group-title">可视化图层</div>
+          <div class="toggle-grid" id="layerToggles">
+            <label class="toggle"><input type="checkbox" data-layer="mppi" checked /> <span>MPPI 轨迹簇</span></label>
+            <label class="toggle"><input type="checkbox" data-layer="allPlans" checked /> <span>全车规划轨迹</span></label>
+            <label class="toggle"><input type="checkbox" data-layer="dsf" checked /> <span>DSF 安全场</span></label>
+            <label class="toggle"><input type="checkbox" data-layer="perception" checked /> <span>视野与盲区幽灵</span></label>
+            <label class="toggle"><input type="checkbox" data-layer="flowField" /> <span>2D 导航流场</span></label>
+            <label class="toggle"><input type="checkbox" data-layer="trail" checked /> <span>历史轨迹</span></label>
+            <label class="toggle"><input type="checkbox" id="chkTrafficLights" checked /> <span>路口红绿灯</span></label>
+          </div>
+        </div>
+
+        <div class="panel-group">
+          <div class="group-title">主车性格预设</div>
+          <div class="seg-row" id="presetButtons"></div>
+          <p class="preset-note" id="presetNote"></p>
+        </div>
+
+        <div class="panel-group">
+          <div class="group-title">主车拟人参数微调</div>
+          <div class="sliders" id="sliders"></div>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>

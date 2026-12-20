@@ -1,0 +1,261 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { obbIntersect, twoCircleMinDist, wrapAngle } from '../src/core/math.js';
+import { DRIVER_PRESETS, VEHICLE_PARAMS } from '../src/core/presets.js';
+import { createScenario } from '../src/map/scenarios.js';
+import { CostMap } from '../src/map/costmap.js';
+import { buildFlowField } from '../src/map/flowfield.js';
+import { Vehicle } from '../src/sim/vehicle.js';
+import { HumanPerception } from '../src/ai/perception.js';
+import { preparePredictedObstacles, evaluateDsfAtStep } from '../src/ai/dsf.js';
+import { MPPIPlanner } from '../src/ai/mppi.js';
+import { planHybridAStar } from '../src/ai/hybridAStar.js';
+import { AgentController } from '../src/ai/agentController.js';
+import { TrafficLightManager } from '../src/sim/trafficLights.js';
+import { SimulationWorld } from '../src/sim/world.js';
+
+test('OBB SAT collision detects overlap and separation', () => {
+  const a = { x: 10, y: 10, theta: 0, length: 4.4, width: 1.9 };
+  const b = { x: 13.0, y: 10.5, theta: 0.1, length: 4.4, width: 1.9 };
+  const c = { x: 16.0, y: 10.5, theta: 0, length: 4.4, width: 1.9 };
+  assert.equal(obbIntersect(a, b), true);
+  assert.equal(obbIntersect(a, c), false);
+  assert.ok(twoCircleMinDist(a, b) < 0);
+  assert.ok(twoCircleMinDist(a, c) > 0);
+});
+
+test('Ackermann kinematics produces expected turn radius and smooth lag', () => {
+  const v = new Vehicle({ x: 0, y: 0, theta: 0, v: 6.0, delta: 0.25 });
+  const initTheta = v.theta;
+  for (let i = 0; i < 60; i++) {
+    v.step(0, 0, 1 / 60, VEHICLE_PARAMS);
+  }
+  const dTheta = wrapAngle(v.theta - initTheta);
+  assert.ok(dTheta > 0.4, `expected positive heading turn in y-down coords, got ${dTheta}`);
+  // First-order accel lag should prevent instantaneous jump from 0 to 3.4
+  const v2 = new Vehicle({ x: 0, y: 0, theta: 0, v: 0, delta: 0 });
+  v2.step(3.4, 0, 1 / 60, VEHICLE_PARAMS);
+  assert.ok(v2.a > 0 && v2.a < 1.0, `expected lagged acceleration, got ${v2.a}`);
+});
+
+test('FlowField reaches goal with finite distances in all 4 scenarios', () => {
+  const ids = ['five_way', 'stalled_overtake', 'blind_intersection', 'plaza_chaos'];
+  for (const id of ids) {
+    const scenario = createScenario(id);
+    const cm = new CostMap(scenario);
+    const ff = buildFlowField(cm, scenario.goal.x, scenario.goal.y, scenario.goal.radius);
+    const dStart = ff.sampleDist(scenario.egoStart.x, scenario.egoStart.y);
+    const dGoal = ff.sampleDist(scenario.goal.x, scenario.goal.y);
+    assert.ok(Number.isFinite(dStart), `${id} start distance should be finite`);
+    assert.ok(Number.isFinite(dGoal), `${id} goal distance should be finite`);
+    assert.ok(dStart > dGoal + 20, `${id} start should be farther than goal (${dStart} vs ${dGoal})`);
+    // Check neighbor near unwalkable curb never returns NaN/Infinity
+    const g = ff.sampleGradient(scenario.egoStart.x, scenario.egoStart.y);
+    assert.ok(Number.isFinite(g.x) && Number.isFinite(g.y));
+    assert.ok(Math.abs(Math.hypot(g.x, g.y) - 1) < 0.05);
+  }
+});
+
+test('Perception occlusion, reaction delay buffer, and phantom corner emitter', () => {
+  const scenario = createScenario('blind_intersection');
+  const cm = new CostMap(scenario);
+  const perception = new HumanPerception(cm, 99);
+  const driver = { ...DRIVER_PRESETS.balanced, reactionDelay: 0.3, phantomWeight: 1.2 };
+
+  // Approach the blind corner from West
+  const ego = new Vehicle({ x: 41.0, y: 44.8, theta: 0, v: 6.5 });
+  // Place an NPC hidden behind the NW building corner
+  const hiddenNpc = new Vehicle({ id: 'hidden-n', x: 54.0, y: 24.0, theta: Math.PI * 0.5, v: 6.0 });
+  const p0 = perception.update(0, 0.06, ego, [hiddenNpc], [], driver);
+  assert.equal(p0.visibleIds.has('hidden-n'), false, 'NPC behind NW building should be occluded');
+  assert.ok(p0.phantoms.length >= 1, 'Blind corner should produce at least one phantom risk emitter');
+
+  // Test reaction delay buffer with a visible car moving forward
+  const visibleNpc = new Vehicle({ id: 'vis-1', x: 52.0, y: 44.8, theta: 0, v: 5.0 });
+  perception.update(0.1, 0.1, ego, [visibleNpc], [], driver);
+  visibleNpc.x = 60.0; // jumped ahead later
+  const pLater = perception.update(0.45, 0.15, ego, [visibleNpc], [], driver);
+  const seen = pLater.vehicles.find((v) => v.id === 'vis-1');
+  assert.ok(seen, 'Visible car should appear in perceived vehicles');
+  assert.ok(seen.x < 57.0, `Expected delayed position near 52m rather than instantaneous 60m, got ${seen.x}`);
+});
+
+test('DSF exhibits anisotropic front/rear/lateral asymmetry', () => {
+  const obs = [{
+    id: 'fast',
+    x: 50,
+    y: 40,
+    theta: 0,
+    v: 10.0,
+    vx: 10.0,
+    vy: 0,
+    circleOffset: 1.15,
+    circleRadius: 1.0,
+    isStalled: false,
+    isPhantom: false,
+  }];
+  const prep = preparePredictedObstacles(obs, 0);
+  const front = evaluateDsfAtStep(56, 40, 0, 8, prep, 0, 1.0);
+  const rear = evaluateDsfAtStep(44, 40, 0, 8, prep, 0, 1.0);
+  const side = evaluateDsfAtStep(50, 44, 0, 8, prep, 0, 1.0);
+  assert.ok(front.cost > rear.cost, `front risk (${front.cost}) should exceed rear risk (${rear.cost})`);
+  assert.ok(front.cost > side.cost, `front risk (${front.cost}) should exceed side risk (${side.cost})`);
+});
+
+test('MPPI steers around an obstacle directly ahead without colliding', () => {
+  const scenario = createScenario('stalled_overtake');
+  const cm = new CostMap(scenario);
+  const ff = buildFlowField(cm, scenario.goal.x, scenario.goal.y, scenario.goal.radius);
+  const planner = new MPPIPlanner(77);
+  const ego = new Vehicle({ x: 30, y: 40 + 4.4 * Math.sin(((30 - 60) / 60) * Math.PI) + 3.1, theta: 0, v: 6.5 });
+  const obstacle = [{
+    id: 'blk',
+    x: ego.x + 11.0,
+    y: ego.y,
+    theta: 0,
+    v: 0,
+    vx: 0,
+    vy: 0,
+    circleOffset: 1.15,
+    circleRadius: 1.0,
+    isStalled: true,
+    isPhantom: false,
+  }];
+
+  let minD = Infinity;
+  for (let i = 0; i < 70; i++) {
+    const res = planner.plan(ego, ff, cm, obstacle, DRIVER_PRESETS.balanced, { stalledAhead: true });
+    for (let s = 0; s < 4; s++) {
+      ego.step(res.accelCmd, res.steerRateCmd, 1 / 60, VEHICLE_PARAMS);
+      minD = Math.min(minD, twoCircleMinDist(ego, obstacle[0]));
+    }
+  }
+  assert.ok(minD > 0.15, `Expected clean clearance around stalled car, got minD=${minD.toFixed(2)}`);
+  assert.ok(ego.x > 40, `Expected forward progress past obstacle, got x=${ego.x.toFixed(2)}`);
+});
+
+test('Hybrid A* escapes a dead-end trap using reverse-and-turn', () => {
+  const scenario = createScenario('plaza_chaos');
+  const cm = new CostMap(scenario);
+  // Put Ego facing straight into a stalled car wall with room to back up and turn
+  const blocker = new Vehicle({
+    id: 'wall-car',
+    x: 34,
+    y: 43,
+    theta: Math.PI * 0.5,
+    length: 4.5,
+    width: 2.0,
+    isStalled: true,
+  });
+  const path = planHybridAStar(
+    { x: 28.5, y: 43, theta: 0 },
+    { x: 48, y: 26 },
+    cm,
+    [blocker],
+    1800,
+    VEHICLE_PARAMS.wheelbase
+  );
+  assert.ok(path.length >= 4, `Expected valid escape path, got length ${path.length}`);
+  const end = path[path.length - 1];
+  assert.ok(Math.hypot(end.x - 48, end.y - 26) < 6.0, `Expected path to reach near goal, ended at (${end.x.toFixed(1)}, ${end.y.toFixed(1)})`);
+});
+
+test('urban_grid FlowField connects all network nodes and AABB culling matches full scan', () => {
+  const scenario = createScenario('urban_grid');
+  const cm = new CostMap(scenario);
+  const nodes = scenario.networkNodes;
+  assert.ok(nodes.length >= 16, `Expected >= 16 network nodes, got ${nodes.length}`);
+
+  const ff = buildFlowField(cm, scenario.goal.x, scenario.goal.y, scenario.goal.radius);
+  for (const n of nodes) {
+    assert.equal(cm.isWalkableWorld(n.x, n.y), true, `Node ${n.label} (${n.x}, ${n.y}) must be walkable`);
+    const d = ff.sampleDist(n.x, n.y);
+    assert.ok(Number.isFinite(d) && d < 350, `Node ${n.label} disconnected from goal (d=${d})`);
+  }
+
+  // Compare AABB-culled raycast vs full occlusion segment scan at central plaza
+  const perception = new HumanPerception(cm, 12);
+  const ego = new Vehicle({ x: 76, y: 60, theta: 0, v: 6.0 });
+  const eye = perception.getEyePosition(ego);
+  const culled = perception.collectLocalBuildingSegments(eye.x, eye.y, perception.maxRange);
+  for (let i = 0; i < 16; i++) {
+    const a = (i * Math.PI * 2) / 16;
+    const dx = Math.cos(a);
+    const dy = Math.sin(a);
+    const h1 = perception.castRay(eye.x, eye.y, dx, dy, perception.maxRange, culled);
+    const h2 = perception.castRay(eye.x, eye.y, dx, dy, perception.maxRange, cm.occlusionSegments);
+    assert.ok(Math.abs(h1.dist - h2.dist) < 1e-6, `AABB culling mismatch at ray ${i}: ${h1.dist} vs ${h2.dist}`);
+  }
+});
+
+test('Ego and all background vehicles share the exact same AgentController stack', () => {
+  const world = new SimulationWorld({ scenarioId: 'urban_grid', agentCount: 16, seed: 2026 });
+  const all = world.getAllAgents();
+  assert.equal(all.length, 16);
+  for (const agent of all) {
+    assert.ok(agent instanceof AgentController);
+    assert.ok(agent.perception instanceof HumanPerception);
+    assert.ok(agent.mppi instanceof MPPIPlanner);
+  }
+});
+
+test('urban_grid 16 unified agents run 10s cleanly without NaN states', () => {
+  const world = new SimulationWorld({ scenarioId: 'urban_grid', agentCount: 16, seed: 2026 });
+  for (let i = 0; i < 600; i++) {
+    world.step();
+  }
+  const all = world.getAllAgents();
+  assert.ok(all.length >= 14, `Expected most agents active, got ${all.length}`);
+  for (const a of all) {
+    assert.ok(Number.isFinite(a.vehicle.x) && Number.isFinite(a.vehicle.y) && Number.isFinite(a.vehicle.v));
+  }
+  assert.ok(world.stats.avgPlanMs < 4.0, `Expected fast per-agent planning, got ${world.stats.avgPlanMs.toFixed(2)} ms`);
+});
+
+test('Directed FlowField favors legal right-hand lane over wrong-way lane', () => {
+  const scenario = createScenario('urban_grid');
+  const cm = new CostMap(scenario);
+  // Goal straight East at H0 (172, 22.8)
+  const ff = buildFlowField(cm, 172, 22.8, 5.0);
+  const dRight = ff.sampleDist(95, 22.8); // legal Eastbound right-hand side of H0
+  const dWrong = ff.sampleDist(95, 17.2); // wrong-way Westbound side of H0
+  assert.ok(dRight < dWrong, `Expected legal lane distance (${dRight.toFixed(1)}) < wrong-way (${dWrong.toFixed(1)})`);
+});
+
+test('Multi-lane CostMap models 4-lane H1 inner/outer centers and high wrong-way cost', () => {
+  const scenario = createScenario('urban_grid');
+  const cm = new CostMap(scenario);
+  const cOuter = cm.sampleSoftCost(40, 65.6, 0); // outer Eastbound lane center
+  const cInner = cm.sampleSoftCost(40, 61.9, 0); // inner Eastbound lane center
+  const cDivider = cm.sampleSoftCost(40, 60.0, 0); // double-yellow centerline
+  const cOncoming = cm.sampleSoftCost(40, 56.2, 0); // oncoming Westbound side
+  assert.ok(cOuter < 1.2, `Expected low outer lane cost, got ${cOuter.toFixed(2)}`);
+  assert.ok(cInner < 1.2, `Expected low inner lane cost, got ${cInner.toFixed(2)}`);
+  assert.ok(cDivider > 18.0, `Expected high double-yellow divider cost, got ${cDivider.toFixed(2)}`);
+  assert.ok(cOncoming > 40.0, `Expected high oncoming wrong-way cost, got ${cOncoming.toFixed(2)}`);
+});
+
+test('TrafficLightManager cycles phases and exempts vehicles already inside junction', () => {
+  const scenario = createScenario('urban_grid');
+  const tlm = new TrafficLightManager(scenario);
+  const light = tlm.lights[0]; // phaseOffset = 0.0
+  assert.equal(tlm.getLightState(light, 2.0).ew, 'green');
+  assert.equal(tlm.getLightState(light, 2.0).ns, 'red');
+  assert.equal(tlm.getLightState(light, 7.0).ew, 'yellow');
+  assert.equal(tlm.getLightState(light, 8.6).ew, 'red');
+  assert.equal(tlm.getLightState(light, 8.6).ns, 'red');
+  assert.equal(tlm.getLightState(light, 11.0).ns, 'green');
+  assert.equal(tlm.getLightState(light, 11.0).ew, 'red');
+
+  const app = light.approaches[0]; // Eastbound stop line on EW axis
+  const behindVeh = { x: app.x - 8.0, y: app.y, theta: 0, v: 5.0 };
+  const insideVeh = { x: app.x + 2.5, y: app.y, theta: 0, v: 5.0 };
+  // At t=11.0 EW is RED
+  const actBehind = tlm.getActiveStopLinesForAgent(behindVeh, 11.0);
+  const actInside = tlm.getActiveStopLinesForAgent(insideVeh, 11.0);
+  assert.equal(actBehind.length, 1, 'Vehicle behind red stop line must see active barrier');
+  assert.equal(actInside.length, 0, 'Vehicle already inside junction must be exempted');
+  const costOver = tlm.evaluateStopLinesAtStep(app.x + 0.2, app.y, 3.0, actBehind, 1.0);
+  assert.ok(costOver > 900, `Expected high red-light violation cost, got ${costOver}`);
+});

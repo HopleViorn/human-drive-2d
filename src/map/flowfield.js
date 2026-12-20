@@ -1,0 +1,282 @@
+import { clamp } from '../core/math.js';
+
+const DIRS_8 = [
+  [1, 0, 1.0],
+  [-1, 0, 1.0],
+  [0, 1, 1.0],
+  [0, -1, 1.0],
+  [1, 1, Math.SQRT2],
+  [1, -1, Math.SQRT2],
+  [-1, 1, Math.SQRT2],
+  [-1, -1, Math.SQRT2],
+];
+
+class MinHeap {
+  constructor() {
+    this.nodes = [];
+    this.costs = [];
+  }
+
+  get size() {
+    return this.nodes.length;
+  }
+
+  push(node, cost) {
+    let i = this.nodes.length;
+    this.nodes.push(node);
+    this.costs.push(cost);
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (this.costs[p] <= cost) break;
+      this.nodes[i] = this.nodes[p];
+      this.costs[i] = this.costs[p];
+      i = p;
+    }
+    this.nodes[i] = node;
+    this.costs[i] = cost;
+  }
+
+  pop() {
+    const n = this.nodes.length;
+    if (n === 0) return -1;
+    const topNode = this.nodes[0];
+    const lastNode = this.nodes.pop();
+    const lastCost = this.costs.pop();
+    if (n > 1) {
+      let i = 0;
+      const len = n - 1;
+      while (true) {
+        let l = (i << 1) + 1;
+        let r = l + 1;
+        let smallest = i;
+        let sCost = lastCost;
+        if (l < len && this.costs[l] < sCost) {
+          smallest = l;
+          sCost = this.costs[l];
+        }
+        if (r < len && this.costs[r] < sCost) {
+          smallest = r;
+          sCost = this.costs[r];
+        }
+        if (smallest === i) break;
+        this.nodes[i] = this.nodes[smallest];
+        this.costs[i] = this.costs[smallest];
+        i = smallest;
+      }
+      this.nodes[i] = lastNode;
+      this.costs[i] = lastCost;
+    }
+    return topNode;
+  }
+}
+
+export class FlowField {
+  constructor(costmap, goalX, goalY, goalRadius = 4.0) {
+    this.costmap = costmap;
+    this.gridW = costmap.gridW;
+    this.gridH = costmap.gridH;
+    this.cellSize = costmap.cellSize;
+    this.goalX = goalX;
+    this.goalY = goalY;
+    this.goalRadius = goalRadius;
+    this.dist = new Float32Array(this.gridW * this.gridH);
+    this.undirDist = new Float32Array(this.gridW * this.gridH);
+    this.gradX = new Float32Array(this.gridW * this.gridH);
+    this.gradY = new Float32Array(this.gridW * this.gridH);
+    this.maxFiniteDist = 1;
+    this.maxFiniteUndirDist = 1;
+    this.compute();
+  }
+
+  runDijkstra(distArr, useDirected) {
+    const { gridW: w, gridH: h, cellSize: cs, costmap } = this;
+    distArr.fill(Infinity);
+
+    const heap = new MinHeap();
+    const rCells = Math.max(1, Math.ceil(this.goalRadius / cs));
+    const gcx = clamp(Math.floor(this.goalX / cs), 0, w - 1);
+    const gcy = clamp(Math.floor(this.goalY / cs), 0, h - 1);
+
+    let seeded = 0;
+    for (let dy = -rCells; dy <= rCells; dy++) {
+      for (let dx = -rCells; dx <= rCells; dx++) {
+        const gx = gcx + dx;
+        const gy = gcy + dy;
+        if (!costmap.inBounds(gx, gy)) continue;
+        const i = gy * w + gx;
+        if (!costmap.walkable[i]) continue;
+        const wx = (gx + 0.5) * cs;
+        const wy = (gy + 0.5) * cs;
+        const dGoal = Math.hypot(wx - this.goalX, wy - this.goalY);
+        if (dGoal <= this.goalRadius) {
+          distArr[i] = dGoal * 0.25;
+          heap.push(i, distArr[i]);
+          seeded++;
+        }
+      }
+    }
+    if (seeded === 0) {
+      const i = gcy * w + gcx;
+      distArr[i] = 0;
+      heap.push(i, 0);
+    }
+
+    let maxD = 1;
+    while (heap.size > 0) {
+      const curr = heap.pop();
+      const cd = distArr[curr];
+      const cx = curr % w;
+      const cy = (curr / w) | 0;
+      if (cd > maxD && Number.isFinite(cd)) maxD = cd;
+
+      for (let k = 0; k < 8; k++) {
+        const nx = cx + DIRS_8[k][0];
+        const ny = cy + DIRS_8[k][1];
+        if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+        const ni = ny * w + nx;
+        if (!costmap.walkable[ni]) continue;
+
+        const wd = costmap.wallDist[ni];
+        const curbPenalty = wd < 2.2 ? (2.2 - wd) * 0.45 : 0;
+        let dirFactor = 1.0;
+        if (useDirected && costmap.getDirectedStepFactor) {
+          const invLen = 1 / DIRS_8[k][2];
+          const moveDx = (cx - nx) * invLen;
+          const moveDy = (cy - ny) * invLen;
+          dirFactor = costmap.getDirectedStepFactor(nx, ny, moveDx, moveDy);
+        }
+        const stepCost = DIRS_8[k][2] * cs * (1.0 + curbPenalty) * dirFactor;
+        const nd = cd + stepCost;
+        if (nd < distArr[ni]) {
+          distArr[ni] = nd;
+          heap.push(ni, nd);
+        }
+      }
+    }
+    return maxD;
+  }
+
+  compute() {
+    const { gridW: w, gridH: h, cellSize: cs, costmap } = this;
+    const snapped = costmap.getNearestWalkable(this.goalX, this.goalY, 12) || {
+      x: this.goalX,
+      y: this.goalY,
+    };
+    this.goalX = snapped.x;
+    this.goalY = snapped.y;
+
+    // Channel 1: strict directed right-hand field (4.5x wrong-way penalty)
+    this.maxFiniteDist = this.runDijkstra(this.dist, true);
+    // Channel 2: undirected geodesic bypass field (1.0x) used only while bypassing stalled breakdowns
+    this.maxFiniteUndirDist = this.runDijkstra(this.undirDist, false);
+
+    // Precompute smooth unit gradients pointing toward goal (downhill on directed field)
+    const dist = this.dist;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = y * w + x;
+        if (!costmap.walkable[i] || !Number.isFinite(dist[i])) continue;
+        const c = dist[i];
+        const xl = x > 0 && Number.isFinite(dist[i - 1]) ? dist[i - 1] : c + 2.0;
+        const xr = x < w - 1 && Number.isFinite(dist[i + 1]) ? dist[i + 1] : c + 2.0;
+        const yu = y > 0 && Number.isFinite(dist[i - w]) ? dist[i - w] : c + 2.0;
+        const yd = y < h - 1 && Number.isFinite(dist[i + w]) ? dist[i + w] : c + 2.0;
+        const gx = -(xr - xl);
+        const gy = -(yd - yu);
+        const len = Math.hypot(gx, gy);
+        if (len > 1e-6) {
+          this.gradX[i] = gx / len;
+          this.gradY[i] = gy / len;
+        } else {
+          const dx = this.goalX - (x + 0.5) * cs;
+          const dy = this.goalY - (y + 0.5) * cs;
+          const dl = Math.hypot(dx, dy) || 1;
+          this.gradX[i] = dx / dl;
+          this.gradY[i] = dy / dl;
+        }
+      }
+    }
+  }
+
+  _sampleGrid(distArr, maxFinite, x, y) {
+    const w = this.gridW;
+    const h = this.gridH;
+    const fx = clamp(x / this.cellSize - 0.5, 0, w - 1.001);
+    const fy = clamp(y / this.cellSize - 0.5, 0, h - 1.001);
+    const x0 = Math.floor(fx);
+    const y0 = Math.floor(fy);
+    const tx = fx - x0;
+    const ty = fy - y0;
+
+    const i00 = y0 * w + x0;
+    const i10 = i00 + 1;
+    const i01 = i00 + w;
+    const i11 = i01 + 1;
+
+    const d00 = distArr[i00];
+    const d10 = distArr[i10];
+    const d01 = distArr[i01];
+    const d11 = distArr[i11];
+
+    let finiteMin = Infinity;
+    if (Number.isFinite(d00) && d00 < finiteMin) finiteMin = d00;
+    if (Number.isFinite(d10) && d10 < finiteMin) finiteMin = d10;
+    if (Number.isFinite(d01) && d01 < finiteMin) finiteMin = d01;
+    if (Number.isFinite(d11) && d11 < finiteMin) finiteMin = d11;
+
+    if (!Number.isFinite(finiteMin)) {
+      return maxFinite + Math.hypot(x - this.goalX, y - this.goalY);
+    }
+
+    const fallback = finiteMin + 4.0;
+    const v00 = Number.isFinite(d00) ? d00 : fallback;
+    const v10 = Number.isFinite(d10) ? d10 : fallback;
+    const v01 = Number.isFinite(d01) ? d01 : fallback;
+    const v11 = Number.isFinite(d11) ? d11 : fallback;
+
+    const top = v00 + (v10 - v00) * tx;
+    const bot = v01 + (v11 - v01) * tx;
+    return top + (bot - top) * ty;
+  }
+
+  sampleDist(x, y) {
+    return this._sampleGrid(this.dist, this.maxFiniteDist, x, y);
+  }
+
+  sampleUndirectedDist(x, y) {
+    return this._sampleGrid(this.undirDist, this.maxFiniteUndirDist, x, y);
+  }
+
+  sampleGradient(x, y) {
+    const gx = clamp(Math.floor(x / this.cellSize), 0, this.gridW - 1);
+    const gy = clamp(Math.floor(y / this.cellSize), 0, this.gridH - 1);
+    const i = gy * this.gridW + gx;
+    const vx = this.gradX[i];
+    const vy = this.gradY[i];
+    const len = Math.hypot(vx, vy);
+    if (len > 1e-4) {
+      return { x: vx / len, y: vy / len };
+    }
+    const dx = this.goalX - x;
+    const dy = this.goalY - y;
+    const dl = Math.hypot(dx, dy) || 1;
+    return { x: dx / dl, y: dy / dl };
+  }
+}
+
+export function buildFlowField(costmap, goalX, goalY, goalRadius = 4.0) {
+  return new FlowField(costmap, goalX, goalY, goalRadius);
+}
+
+export function getCachedFlowField(costmap, goalX, goalY, goalRadius = 4.5) {
+  if (!costmap.flowFieldCache) {
+    costmap.flowFieldCache = new Map();
+  }
+  const key = `${Math.round(goalX)},${Math.round(goalY)},${Math.round(goalRadius * 10)}`;
+  let ff = costmap.flowFieldCache.get(key);
+  if (!ff) {
+    ff = new FlowField(costmap, goalX, goalY, goalRadius);
+    costmap.flowFieldCache.set(key, ff);
+  }
+  return ff;
+}

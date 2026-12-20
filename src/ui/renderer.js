@@ -1,0 +1,760 @@
+import { computeDsfGridForRender } from '../ai/dsf.js';
+
+export class SimulationRenderer {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext('2d');
+    this.worldWidth = 180;
+    this.worldHeight = 120;
+    this.scale = 1;
+    this.offsetX = 0;
+    this.offsetY = 0;
+    this.dpr = 1;
+    this.layers = {
+      flowField: false,
+      dsf: true,
+      perception: true,
+      mppi: true,
+      allPlans: true,
+      trail: true,
+    };
+    this.bgCanvas = null;
+    this.cachedScenarioId = null;
+    this.cachedW = 0;
+    this.cachedH = 0;
+  }
+
+  syncViewport(world = null) {
+    if (world) {
+      this.worldWidth = world.costmap.worldWidth;
+      this.worldHeight = world.costmap.worldHeight;
+    }
+    const rect = this.canvas.getBoundingClientRect();
+    if (rect.width < 10 || rect.height < 10) return;
+    this.dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const pw = Math.round(rect.width * this.dpr);
+    const ph = Math.round(rect.height * this.dpr);
+    if (this.canvas.width !== pw || this.canvas.height !== ph) {
+      this.canvas.width = pw;
+      this.canvas.height = ph;
+      this.cachedScenarioId = null;
+    }
+    const sx = rect.width / this.worldWidth;
+    const sy = rect.height / this.worldHeight;
+    this.scale = Math.min(sx, sy);
+    this.offsetX = (rect.width - this.worldWidth * this.scale) * 0.5;
+    this.offsetY = (rect.height - this.worldHeight * this.scale) * 0.5;
+  }
+
+  resize(world = null) {
+    this.cachedScenarioId = null;
+    this.syncViewport(world);
+  }
+
+  worldToScreen(wx, wy) {
+    return {
+      x: this.offsetX + wx * this.scale,
+      y: this.offsetY + wy * this.scale,
+    };
+  }
+
+  screenToWorld(clientX, clientY) {
+    const rect = this.canvas.getBoundingClientRect();
+    const sx = clientX - rect.left;
+    const sy = clientY - rect.top;
+    return {
+      x: (sx - this.offsetX) / this.scale,
+      y: (sy - this.offsetY) / this.scale,
+    };
+  }
+
+  buildStaticLayer(world) {
+    this.syncViewport(world);
+    const rect = this.canvas.getBoundingClientRect();
+    if (rect.width < 10 || rect.height < 10) return;
+
+    const bg = document.createElement('canvas');
+    bg.width = this.canvas.width;
+    bg.height = this.canvas.height;
+    const ctx = bg.getContext('2d');
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(0, 0, rect.width, rect.height);
+
+    ctx.save();
+    ctx.translate(this.offsetX, this.offsetY);
+    ctx.scale(this.scale, this.scale);
+
+    ctx.fillStyle = '#132033';
+    ctx.fillRect(0, 0, this.worldWidth, this.worldHeight);
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.06)';
+    ctx.lineWidth = 0.25;
+    for (let x = 0; x <= this.worldWidth; x += 15) {
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, this.worldHeight);
+      ctx.stroke();
+    }
+    for (let y = 0; y <= this.worldHeight; y += 15) {
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(this.worldWidth, y);
+      ctx.stroke();
+    }
+
+    const { roadPolygons, openZones, lanes, buildings } = world.scenario;
+
+    // 1. Curbs / outer road borders
+    ctx.fillStyle = '#334155';
+    for (let i = 0; i < roadPolygons.length; i++) {
+      this.fillPolygon(ctx, roadPolygons[i]);
+      ctx.strokeStyle = '#475569';
+      ctx.lineWidth = 0.72;
+      ctx.stroke();
+    }
+
+    // 2. Asphalt surface
+    ctx.fillStyle = '#1e293b';
+    for (let i = 0; i < roadPolygons.length; i++) {
+      this.fillPolygon(ctx, roadPolygons[i]);
+    }
+
+    // Open intersections / plazas (subtle tint, zero rails!)
+    if (openZones) {
+      ctx.fillStyle = '#233044';
+      for (let i = 0; i < openZones.length; i++) {
+        this.fillPolygon(ctx, openZones[i]);
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
+        ctx.setLineDash([1.2, 1.2]);
+        ctx.lineWidth = 0.22;
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+    }
+
+    // 3. Soft lane dividers (outside open zones): double-yellow + dashed white for 4-lane boulevards!
+    for (let i = 0; i < lanes.length; i++) {
+      const l = lanes[i];
+      const rx = -l.dirY;
+      const ry = l.dirX;
+      if ((l.lanesPerDir || 1) >= 2) {
+        // Double solid yellow centerline
+        ctx.strokeStyle = 'rgba(250, 204, 21, 0.82)';
+        ctx.lineWidth = 0.24;
+        ctx.setLineDash([]);
+        for (const off of [-0.24, 0.24]) {
+          ctx.beginPath();
+          ctx.moveTo(l.x1 + rx * off, l.y1 + ry * off);
+          ctx.lineTo(l.x2 + rx * off, l.y2 + ry * off);
+          ctx.stroke();
+        }
+        // Dashed white separators between same-direction inner & outer lanes
+        const sepOff = l.width * 0.25;
+        ctx.strokeStyle = 'rgba(226, 232, 240, 0.52)';
+        ctx.lineWidth = 0.2;
+        ctx.setLineDash([1.6, 1.8]);
+        for (const off of [-sepOff, sepOff]) {
+          ctx.beginPath();
+          ctx.moveTo(l.x1 + rx * off, l.y1 + ry * off);
+          ctx.lineTo(l.x2 + rx * off, l.y2 + ry * off);
+          ctx.stroke();
+        }
+        ctx.setLineDash([]);
+      } else {
+        ctx.beginPath();
+        ctx.moveTo(l.x1, l.y1);
+        ctx.lineTo(l.x2, l.y2);
+        if (l.isDividerSolid) {
+          ctx.strokeStyle = 'rgba(250, 204, 21, 0.78)';
+          ctx.lineWidth = 0.34;
+          ctx.setLineDash([]);
+        } else {
+          ctx.strokeStyle = 'rgba(226, 232, 240, 0.38)';
+          ctx.lineWidth = 0.24;
+          ctx.setLineDash([1.6, 1.8]);
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+    }
+
+    // 3b. Crosswalk zebra stripes & white stop lines at signalized intersections
+    const lights = world.scenario.trafficLights || [];
+    for (let i = 0; i < lights.length; i++) {
+      const light = lights[i];
+      for (let j = 0; j < light.approaches.length; j++) {
+        const app = light.approaches[j];
+        const rx = -app.ny;
+        const ry = app.nx;
+        const hw = app.halfWidth;
+        // White stop line
+        ctx.strokeStyle = 'rgba(248, 250, 252, 0.85)';
+        ctx.lineWidth = 0.42;
+        ctx.beginPath();
+        ctx.moveTo(app.x - rx * (hw - 0.2), app.y - ry * (hw - 0.2));
+        ctx.lineTo(app.x + rx * (hw - 0.2), app.y + ry * (hw - 0.2));
+        ctx.stroke();
+
+        // Subtle zebra stripes just ahead of the stop line
+        ctx.strokeStyle = 'rgba(226, 232, 240, 0.32)';
+        ctx.lineWidth = 0.55;
+        const zx = app.x + app.nx * 1.1;
+        const zy = app.y + app.ny * 1.1;
+        for (let off = -hw + 0.8; off <= hw - 0.6; off += 1.45) {
+          ctx.beginPath();
+          ctx.moveTo(zx + rx * off - app.nx * 0.5, zy + ry * off - app.ny * 0.5);
+          ctx.lineTo(zx + rx * off + app.nx * 0.5, zy + ry * off + app.ny * 0.5);
+          ctx.stroke();
+        }
+      }
+    }
+
+    // 4. Buildings / construction barriers
+    for (let i = 0; i < buildings.length; i++) {
+      const poly = buildings[i];
+      const isBarrier =
+        world.scenario.id === 'plaza_chaos' &&
+        poly.length === 4 &&
+        Math.abs(poly[0][0] - poly[2][0]) < 16 &&
+        poly[0][0] > 28 &&
+        poly[0][0] < 92;
+
+      ctx.save();
+      ctx.translate(1.0, 1.2);
+      ctx.fillStyle = 'rgba(2, 6, 23, 0.45)';
+      this.fillPolygon(ctx, poly);
+      ctx.restore();
+
+      ctx.fillStyle = isBarrier ? '#7c2d12' : '#0b1220';
+      this.fillPolygon(ctx, poly);
+      ctx.strokeStyle = isBarrier ? '#f97316' : '#334155';
+      ctx.lineWidth = isBarrier ? 0.38 : 0.44;
+      ctx.stroke();
+
+      if (isBarrier) {
+        ctx.save();
+        ctx.strokeStyle = 'rgba(251, 191, 36, 0.55)';
+        ctx.lineWidth = 0.25;
+        ctx.setLineDash([0.9, 0.9]);
+        this.strokePolygon(ctx, poly);
+        ctx.restore();
+      }
+    }
+
+    ctx.restore();
+    this.bgCanvas = bg;
+    this.cachedScenarioId = world.scenario.id;
+    this.cachedW = world.costmap.worldWidth;
+    this.cachedH = world.costmap.worldHeight;
+  }
+
+  fillPolygon(ctx, poly) {
+    if (!poly || poly.length < 3) return;
+    ctx.beginPath();
+    ctx.moveTo(poly[0][0], poly[0][1]);
+    for (let i = 1; i < poly.length; i++) {
+      ctx.lineTo(poly[i][0], poly[i][1]);
+    }
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  strokePolygon(ctx, poly) {
+    if (!poly || poly.length < 3) return;
+    ctx.beginPath();
+    ctx.moveTo(poly[0][0], poly[0][1]);
+    for (let i = 1; i < poly.length; i++) {
+      ctx.lineTo(poly[i][0], poly[i][1]);
+    }
+    ctx.closePath();
+    ctx.stroke();
+  }
+
+  render(world) {
+    const rect = this.canvas.getBoundingClientRect();
+    if (rect.width < 10 || rect.height < 10) return;
+
+    if (
+      this.cachedScenarioId !== world.scenario.id ||
+      this.cachedW !== world.costmap.worldWidth ||
+      this.cachedH !== world.costmap.worldHeight ||
+      !this.bgCanvas
+    ) {
+      this.buildStaticLayer(world);
+    }
+
+    const ctx = this.ctx;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.drawImage(this.bgCanvas, 0, 0);
+
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    ctx.save();
+    ctx.translate(this.offsetX, this.offsetY);
+    ctx.scale(this.scale, this.scale);
+
+    const inspected = world.getInspectedAgent();
+
+    // 1. Optional Flow Field vector arrows (for inspected agent's goal)
+    if (this.layers.flowField) {
+      this.drawFlowField(ctx, inspected.flowField, world.costmap);
+    }
+
+    // 2. Optional DSF dynamic risk heatmap (from inspected agent's perception)
+    if (this.layers.dsf) {
+      this.drawDsfHeatmap(ctx, world, inspected);
+    }
+
+    // 3. Optional Visibility Polygon & Blind-Corner Phantoms (for inspected agent)
+    if (this.layers.perception) {
+      this.drawPerception(ctx, inspected.lastPerception);
+    }
+
+    // 4. Goal pulsing beacon (inspected agent's goal)
+    this.drawGoal(ctx, inspected.flowField, world.simTime, inspected.isEgo);
+
+    // 4b. Live Traffic Lights & glowing stop-line status bars
+    if (world.trafficLights && world.trafficLights.enabled) {
+      this.drawTrafficLights(ctx, world.trafficLights, world.simTime);
+    }
+
+    // 5. Optional historical trail of inspected agent
+    if (this.layers.trail) {
+      this.drawTrail(ctx, inspected.vehicle.trail, inspected.isEgo ? '#38bdf8' : inspected.vehicle.color);
+    }
+
+    // 6. Optional planned trajectory polylines for ALL background agents
+    if (this.layers.allPlans) {
+      this.drawAllAgentPlans(ctx, world.getAllAgents(), inspected.vehicle.id);
+    }
+
+    // 7. Optional full MPPI rollout fan + chosen trajectory + Hybrid A* path for inspected agent
+    if (this.layers.mppi) {
+      this.drawMppiTrajectories(ctx, inspected);
+    }
+
+    // 8. Selection ring around inspected vehicle when inspecting a background agent
+    if (!inspected.isEgo) {
+      const v = inspected.vehicle;
+      ctx.save();
+      ctx.strokeStyle = '#fef08a';
+      ctx.lineWidth = 0.42;
+      ctx.beginPath();
+      ctx.arc(v.x, v.y, 3.6 + 0.35 * Math.sin(world.simTime * 6), 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 9. Vehicles: Stalled -> Background Agents -> Ego (always crisp on top)
+    for (let i = 0; i < world.stalledCars.length; i++) {
+      this.drawVehicle(ctx, world.stalledCars[i], world.simTime, true, 1.0);
+    }
+    const bgAgents = world.trafficManager.agents;
+    const visIds = inspected.lastPerception.visibleIds;
+    for (let i = 0; i < bgAgents.length; i++) {
+      const v = bgAgents[i].vehicle;
+      const isSelf = v.id === inspected.vehicle.id;
+      const alpha = !this.layers.perception || isSelf || visIds.has(v.id) ? 1.0 : 0.46;
+      this.drawVehicle(ctx, v, world.simTime, false, alpha);
+    }
+    const egoAlpha = !this.layers.perception || inspected.isEgo || visIds.has('ego') ? 1.0 : 0.55;
+    this.drawVehicle(ctx, world.ego, world.simTime, false, egoAlpha);
+
+    ctx.restore();
+  }
+
+  drawFlowField(ctx, ff, costmap) {
+    const step = costmap.worldWidth > 140 ? 6 : 4;
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.36)';
+    ctx.fillStyle = 'rgba(56, 189, 248, 0.42)';
+    ctx.lineWidth = 0.22;
+    for (let y = 3; y < costmap.worldHeight; y += step) {
+      for (let x = 3; x < costmap.worldWidth; x += step) {
+        if (!costmap.isWalkableWorld(x, y)) continue;
+        const g = ff.sampleGradient(x, y);
+        const len = costmap.worldWidth > 140 ? 2.1 : 1.65;
+        const ex = x + g.x * len;
+        const ey = y + g.y * len;
+        ctx.beginPath();
+        ctx.moveTo(x, y);
+        ctx.lineTo(ex, ey);
+        ctx.stroke();
+
+        const ang = Math.atan2(g.y, g.x);
+        ctx.beginPath();
+        ctx.moveTo(ex, ey);
+        ctx.lineTo(ex - Math.cos(ang - 0.55) * 0.72, ey - Math.sin(ang - 0.55) * 0.72);
+        ctx.lineTo(ex - Math.cos(ang + 0.55) * 0.72, ey - Math.sin(ang + 0.55) * 0.72);
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+  }
+
+  drawDsfHeatmap(ctx, world, inspected) {
+    const step = world.costmap.worldWidth > 140 ? 2.5 : 2.0;
+    const grid = computeDsfGridForRender(
+      world.costmap.worldWidth,
+      world.costmap.worldHeight,
+      step,
+      inspected.lastPerception.allObstacles,
+      inspected.driverParams.safetyScale
+    );
+    for (let gy = 0; gy < grid.rows; gy++) {
+      for (let gx = 0; gx < grid.cols; gx++) {
+        const val = grid.values[gy * grid.cols + gx];
+        if (val < 0.14) continue;
+        const wx = gx * step;
+        const wy = gy * step;
+        if (!world.costmap.isWalkableWorld(wx + step * 0.5, wy + step * 0.5)) continue;
+        const alpha = Math.min(0.45, val * 0.34);
+        if (val > 0.72) {
+          ctx.fillStyle = `rgba(244, 63, 94, ${alpha.toFixed(3)})`;
+        } else if (val > 0.38) {
+          ctx.fillStyle = `rgba(251, 146, 60, ${alpha.toFixed(3)})`;
+        } else {
+          ctx.fillStyle = `rgba(250, 204, 21, ${(alpha * 0.75).toFixed(3)})`;
+        }
+        ctx.fillRect(wx, wy, step + 0.1, step + 0.1);
+      }
+    }
+  }
+
+  drawPerception(ctx, perception) {
+    if (!perception || !perception.polygon || perception.polygon.length < 3) return;
+    const { eye, polygon, phantoms } = perception;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(eye.x, eye.y);
+    for (let i = 0; i < polygon.length; i++) {
+      ctx.lineTo(polygon[i][0], polygon[i][1]);
+    }
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(56, 189, 248, 0.08)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.3)';
+    ctx.lineWidth = 0.24;
+    ctx.stroke();
+
+    for (let i = 0; i < phantoms.length; i++) {
+      const p = phantoms[i];
+      ctx.save();
+      ctx.strokeStyle = 'rgba(244, 63, 94, 0.76)';
+      ctx.fillStyle = 'rgba(244, 63, 94, 0.22)';
+      ctx.lineWidth = 0.3;
+      ctx.setLineDash([0.65, 0.5]);
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 1.9, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.strokeStyle = 'rgba(244, 63, 94, 0.38)';
+      ctx.beginPath();
+      ctx.moveTo(p.cornerX, p.cornerY);
+      ctx.lineTo(p.x, p.y);
+      ctx.stroke();
+
+      const ax = p.x + Math.cos(p.theta) * 3.0;
+      const ay = p.y + Math.sin(p.theta) * 3.0;
+      ctx.strokeStyle = 'rgba(251, 113, 133, 0.88)';
+      ctx.beginPath();
+      ctx.moveTo(p.x, p.y);
+      ctx.lineTo(ax, ay);
+      ctx.stroke();
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  drawTrafficLights(ctx, trafficLights, simTime) {
+    const lights = trafficLights.lights;
+    for (let i = 0; i < lights.length; i++) {
+      const light = lights[i];
+      const state = trafficLights.getLightState(light, simTime);
+      for (let j = 0; j < light.approaches.length; j++) {
+        const app = light.approaches[j];
+        const colorName = app.axis === 'ew' ? state.ew : state.ns;
+        const hex =
+          colorName === 'green' ? '#22c55e' : colorName === 'yellow' ? '#facc15' : '#ef4444';
+        const rx = -app.ny;
+        const ry = app.nx;
+        const hw = app.halfWidth;
+
+        // Tinted stop-line glow strip so signal state is readable at a glance
+        ctx.save();
+        ctx.strokeStyle = hex;
+        ctx.globalAlpha = colorName === 'green' ? 0.55 : 0.88;
+        ctx.lineWidth = colorName === 'green' ? 0.3 : 0.52;
+        ctx.shadowColor = hex;
+        ctx.shadowBlur = colorName === 'green' ? 3 : 7;
+        ctx.beginPath();
+        ctx.moveTo(app.x - rx * (hw - 0.15), app.y - ry * (hw - 0.15));
+        ctx.lineTo(app.x + rx * (hw - 0.15), app.y + ry * (hw - 0.15));
+        ctx.stroke();
+        ctx.restore();
+
+        // Compact signal lamp pole at the right edge of each stop line
+        const lx = app.x + rx * (hw + 1.05);
+        const ly = app.y + ry * (hw + 1.05);
+        ctx.save();
+        ctx.fillStyle = '#0f172a';
+        ctx.strokeStyle = '#475569';
+        ctx.lineWidth = 0.2;
+        ctx.beginPath();
+        ctx.arc(lx, ly, 1.05, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = hex;
+        ctx.shadowColor = hex;
+        ctx.shadowBlur = 8;
+        ctx.beginPath();
+        ctx.arc(lx, ly, 0.62, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+  }
+
+  drawGoal(ctx, ff, simTime, isEgo = true) {
+    const gx = ff.goalX;
+    const gy = ff.goalY;
+    const pulse = 1 + 0.14 * Math.sin(simTime * 4.5);
+    const color = isEgo ? '16, 185, 129' : '250, 204, 21';
+    const solid = isEgo ? '#34d399' : '#facc15';
+
+    ctx.save();
+    ctx.strokeStyle = `rgba(${color}, 0.45)`;
+    ctx.fillStyle = `rgba(${color}, 0.12)`;
+    ctx.lineWidth = 0.38;
+    ctx.beginPath();
+    ctx.arc(gx, gy, 4.4 * pulse, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.strokeStyle = solid;
+    ctx.lineWidth = 0.48;
+    ctx.beginPath();
+    ctx.arc(gx, gy, 2.0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.fillStyle = solid;
+    ctx.beginPath();
+    ctx.arc(gx, gy, 0.78, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  drawTrail(ctx, trail, baseColor = '#38bdf8') {
+    if (!trail || trail.length < 2) return;
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineWidth = 0.52;
+    for (let i = 1; i < trail.length; i++) {
+      const a = trail[i - 1];
+      const b = trail[i];
+      const alpha = 0.14 + 0.65 * (i / trail.length);
+      ctx.globalAlpha = alpha;
+      ctx.strokeStyle = b.wrongWay ? '#fb923c' : baseColor;
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  drawAllAgentPlans(ctx, allAgents, inspectedId) {
+    ctx.save();
+    ctx.lineWidth = 0.28;
+    ctx.lineCap = 'round';
+    ctx.globalAlpha = 0.42;
+    for (let i = 0; i < allAgents.length; i++) {
+      const agent = allAgents[i];
+      if (agent.vehicle.id === inspectedId) continue;
+      const best = agent.mppi.lastBestTraj;
+      if (!best || best.length < 2) continue;
+      ctx.strokeStyle = agent.vehicle.color;
+      ctx.beginPath();
+      ctx.moveTo(best[0][0], best[0][1]);
+      for (let j = 1; j < best.length; j += 2) {
+        ctx.lineTo(best[j][0], best[j][1]);
+      }
+      ctx.lineTo(best[best.length - 1][0], best[best.length - 1][1]);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  drawMppiTrajectories(ctx, agent) {
+    const samples = agent.mppi.lastSamples;
+    if (samples && samples.length > 0) {
+      ctx.save();
+      ctx.lineWidth = 0.18;
+      for (let i = 0; i < samples.length; i++) {
+        const s = samples[i];
+        const pts = s.pts;
+        if (pts.length < 2) continue;
+        const c = s.normCost;
+        const r = Math.round(56 + c * 185);
+        const g = Math.round(189 - c * 120);
+        const b = Math.round(248 - c * 180);
+        const alpha = 0.14 + (1 - c) * 0.28;
+        ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
+        ctx.beginPath();
+        ctx.moveTo(pts[0][0], pts[0][1]);
+        for (let j = 1; j < pts.length; j++) {
+          ctx.lineTo(pts[j][0], pts[j][1]);
+        }
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    if (agent.hybridPath && agent.hybridPath.length > 1) {
+      ctx.save();
+      ctx.strokeStyle = '#c084fc';
+      ctx.lineWidth = 0.56;
+      ctx.setLineDash([1.1, 0.7]);
+      ctx.beginPath();
+      ctx.moveTo(agent.hybridPath[0].x, agent.hybridPath[0].y);
+      for (let i = 1; i < agent.hybridPath.length; i++) {
+        ctx.lineTo(agent.hybridPath[i].x, agent.hybridPath[i].y);
+      }
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+
+    const best = agent.mppi.lastBestTraj;
+    if (best && best.length > 1) {
+      ctx.save();
+      ctx.strokeStyle = agent.isEgo ? '#22d3ee' : '#fde047';
+      ctx.lineWidth = 0.56;
+      ctx.lineCap = 'round';
+      ctx.shadowColor = agent.isEgo ? 'rgba(34, 211, 238, 0.65)' : 'rgba(253, 224, 71, 0.55)';
+      ctx.shadowBlur = 6;
+      ctx.beginPath();
+      ctx.moveTo(best[0][0], best[0][1]);
+      for (let i = 1; i < best.length; i++) {
+        ctx.lineTo(best[i][0], best[i][1]);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  drawVehicle(ctx, v, simTime, isStalled = false, alpha = 1.0) {
+    const hl = v.length * 0.5;
+    const hw = v.width * 0.5;
+
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.translate(v.x, v.y);
+    ctx.rotate(v.theta);
+
+    ctx.fillStyle = 'rgba(2, 6, 23, 0.5)';
+    this.roundRect(ctx, -hl + 0.25, -hw + 0.3, v.length, v.width, 0.55);
+    ctx.fill();
+
+    // Turning front wheels
+    const wheelLen = 0.78;
+    const wheelW = 0.28;
+    const rearX = -hl + 0.85;
+    const frontX = hl - 0.85;
+    const wheelY = hw + 0.04;
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(rearX - wheelLen * 0.5, -wheelY - wheelW * 0.5, wheelLen, wheelW);
+    ctx.fillRect(rearX - wheelLen * 0.5, wheelY - wheelW * 0.5, wheelLen, wheelW);
+    for (const side of [-1, 1]) {
+      ctx.save();
+      ctx.translate(frontX, side * wheelY);
+      ctx.rotate(v.delta || 0);
+      ctx.fillRect(-wheelLen * 0.5, -wheelW * 0.5, wheelLen, wheelW);
+      ctx.restore();
+    }
+
+    // Car body
+    ctx.fillStyle = v.isEgo ? '#0ea5e9' : isStalled ? '#d97706' : v.color;
+    ctx.strokeStyle = v.isEgo ? '#e0f2fe' : isStalled ? '#fef3c7' : '#0f172a';
+    ctx.lineWidth = v.isEgo ? 0.24 : 0.16;
+    this.roundRect(ctx, -hl, -hw, v.length, v.width, 0.52);
+    ctx.fill();
+    ctx.stroke();
+
+    // Cabin / windshield
+    ctx.fillStyle = v.isEgo ? '#0c4a6e' : 'rgba(15, 23, 42, 0.74)';
+    this.roundRect(ctx, -hl + 0.85, -hw + 0.28, v.length - 1.85, v.width - 0.56, 0.34);
+    ctx.fill();
+    ctx.fillStyle = v.isEgo ? '#38bdf8' : isStalled ? '#f59e0b' : 'rgba(226, 232, 240, 0.32)';
+    this.roundRect(ctx, -hl + 1.45, -hw + 0.42, v.length - 3.1, v.width - 0.84, 0.2);
+    ctx.fill();
+
+    if (v.isEgo) {
+      const grad = ctx.createLinearGradient(hl, 0, hl + 9.0, 0);
+      grad.addColorStop(0, 'rgba(224, 242, 254, 0.32)');
+      grad.addColorStop(1, 'rgba(224, 242, 254, 0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.moveTo(hl, -hw + 0.2);
+      ctx.lineTo(hl + 9.0, -hw - 2.3);
+      ctx.lineTo(hl + 9.0, hw + 2.3);
+      ctx.lineTo(hl, hw - 0.2);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.fillStyle = '#fef9c3';
+    ctx.fillRect(hl - 0.16, -hw + 0.25, 0.18, 0.36);
+    ctx.fillRect(hl - 0.16, hw - 0.61, 0.18, 0.36);
+
+    const braking = !isStalled && v.a < -0.55;
+    ctx.fillStyle = braking ? '#ff2d55' : 'rgba(185, 28, 28, 0.55)';
+    if (braking) {
+      ctx.shadowColor = '#ff2d55';
+      ctx.shadowBlur = 5;
+    }
+    ctx.fillRect(-hl - 0.04, -hw + 0.26, 0.2, 0.38);
+    ctx.fillRect(-hl - 0.04, hw - 0.64, 0.2, 0.38);
+    ctx.shadowBlur = 0;
+
+    if (isStalled && Math.floor(simTime * 2.8) % 2 === 0) {
+      ctx.fillStyle = '#fde047';
+      ctx.shadowColor = '#f59e0b';
+      ctx.shadowBlur = 7;
+      for (const sx of [-hl + 0.12, hl - 0.12]) {
+        for (const sy of [-hw + 0.15, hw - 0.15]) {
+          ctx.beginPath();
+          ctx.arc(sx, sy, 0.22, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      ctx.shadowBlur = 0;
+    }
+
+    if (!isStalled && v.turnSignal !== 0 && Math.floor(simTime * 3.5) % 2 === 0) {
+      const sy = v.turnSignal < 0 ? -hw + 0.12 : hw - 0.12;
+      ctx.fillStyle = '#fbbf24';
+      ctx.beginPath();
+      ctx.arc(hl - 0.1, sy, 0.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(-hl + 0.1, sy, 0.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+
+  roundRect(ctx, x, y, w, h, r) {
+    const rr = Math.min(r, w * 0.5, h * 0.5);
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rr);
+    ctx.arcTo(x + w, y + h, x, y + h, rr);
+    ctx.arcTo(x, y + h, x, y, rr);
+    ctx.arcTo(x, y, x + w, y, rr);
+    ctx.closePath();
+  }
+}

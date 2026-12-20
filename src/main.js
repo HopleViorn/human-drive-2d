@@ -1,0 +1,356 @@
+import { DRIVER_PRESETS, SLIDER_META } from './core/presets.js';
+import { getScenarioMeta } from './map/scenarios.js';
+import { SimulationWorld } from './sim/world.js';
+import { SimulationRenderer } from './ui/renderer.js';
+
+const canvas = document.getElementById('simCanvas');
+const toastEl = document.getElementById('toast');
+const hintEl = document.getElementById('canvasHint');
+const descEl = document.getElementById('scenarioDesc');
+
+const telMode = document.getElementById('telMode');
+const telTarget = document.getElementById('telTarget');
+const telAgents = document.getElementById('telAgents');
+const telSpeed = document.getElementById('telSpeed');
+const telSteer = document.getElementById('telSteer');
+const telPlanMs = document.getElementById('telPlanMs');
+const telCollisions = document.getElementById('telCollisions');
+const telWrongWay = document.getElementById('telWrongWay');
+const telRedStops = document.getElementById('telRedStops');
+const telGoals = document.getElementById('telGoals');
+const chkTrafficLights = document.getElementById('chkTrafficLights');
+
+const btnFocusEgo = document.getElementById('btnFocusEgo');
+const btnPlayPause = document.getElementById('btnPlayPause');
+const btnReset = document.getElementById('btnReset');
+const btnClearStalls = document.getElementById('btnClearStalls');
+
+const scenarioTabsEl = document.getElementById('scenarioTabs');
+const agentCountSlider = document.getElementById('agentCountSlider');
+const agentCountVal = document.getElementById('agentCountVal');
+const toolButtonsEl = document.getElementById('toolButtons');
+const layerTogglesEl = document.getElementById('layerToggles');
+const presetButtonsEl = document.getElementById('presetButtons');
+const presetNoteEl = document.getElementById('presetNote');
+const slidersEl = document.getElementById('sliders');
+
+const world = new SimulationWorld({
+  scenarioId: 'urban_grid',
+  presetId: 'balanced',
+  autoRotateGoal: true,
+  seed: 2026,
+});
+const renderer = new SimulationRenderer(canvas);
+
+let running = true;
+let activeTool = 'goal';
+let draggingStallId = null;
+let dragMoved = false;
+let toastTimer = null;
+const sliderInputs = new Map();
+const sliderValues = new Map();
+
+const TOOL_HINTS = {
+  goal: '点击道路任意位置 → 重算流场并切换主车目标点',
+  inspect: '点击任意车辆（含背景车）→ 查看它的视野、DSF 安全场与 MPPI 轨迹簇',
+  place: '点击道路任意位置 → 放置一辆打双闪的障碍故障车',
+  drag: '拖动障碍车实时测试避让 / 轻点障碍车将其移除',
+};
+
+function showToast(msg) {
+  toastEl.textContent = msg;
+  toastEl.classList.add('show');
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    toastEl.classList.remove('show');
+  }, 1900);
+}
+
+function buildScenarioTabs() {
+  const metas = getScenarioMeta();
+  scenarioTabsEl.innerHTML = '';
+  for (const m of metas) {
+    const btn = document.createElement('button');
+    btn.className = `seg-btn${m.id === world.scenarioId ? ' active' : ''}`;
+    btn.dataset.scenario = m.id;
+    btn.textContent = m.shortName;
+    btn.title = m.name;
+    btn.addEventListener('click', () => {
+      world.loadScenario(m.id, world.seed);
+      renderer.resize(world);
+      syncScenarioUi();
+      showToast(`已切换：${m.name}（${world.stats.totalAgents} 辆同算法车）`);
+    });
+    scenarioTabsEl.appendChild(btn);
+  }
+}
+
+function syncScenarioUi() {
+  scenarioTabsEl.querySelectorAll('.seg-btn').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.scenario === world.scenarioId);
+  });
+  descEl.textContent = world.scenario.description;
+  const maxC = world.scenario.maxAgentCount || 16;
+  const curC = world.stats.totalAgents;
+  agentCountSlider.max = String(maxC);
+  agentCountSlider.value = String(curC);
+  agentCountVal.textContent = String(curC);
+}
+
+function buildPresetButtons() {
+  presetButtonsEl.innerHTML = '';
+  for (const preset of Object.values(DRIVER_PRESETS)) {
+    const btn = document.createElement('button');
+    btn.className = `seg-btn${preset.id === world.presetId ? ' active' : ''}`;
+    btn.dataset.preset = preset.id;
+    btn.textContent = preset.label;
+    btn.addEventListener('click', () => {
+      world.applyPreset(preset.id);
+      syncPresetUi();
+      syncSlidersFromWorld();
+      showToast(`主车性格：${preset.label}`);
+    });
+    presetButtonsEl.appendChild(btn);
+  }
+  syncPresetUi();
+}
+
+function syncPresetUi() {
+  presetButtonsEl.querySelectorAll('.seg-btn').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.preset === world.presetId);
+  });
+  presetNoteEl.textContent = DRIVER_PRESETS[world.presetId].description;
+}
+
+function buildSliders() {
+  slidersEl.innerHTML = '';
+  sliderInputs.clear();
+  sliderValues.clear();
+  for (const meta of SLIDER_META) {
+    const item = document.createElement('div');
+    item.className = 'slider-item';
+
+    const head = document.createElement('div');
+    head.className = 'slider-head';
+    const label = document.createElement('span');
+    label.textContent = meta.label;
+    const valEl = document.createElement('b');
+    head.appendChild(label);
+    head.appendChild(valEl);
+
+    const input = document.createElement('input');
+    input.type = 'range';
+    input.min = String(meta.min);
+    input.max = String(meta.max);
+    input.step = String(meta.step);
+    input.addEventListener('input', () => {
+      const v = Number(input.value);
+      world.setParam(meta.key, v);
+      valEl.textContent = `${v.toFixed(meta.step < 0.1 ? 2 : 1)}${meta.unit}`;
+      if (meta.key === 'ruleWeight') {
+        world.setFleetLawfulness(v);
+      }
+    });
+
+    item.appendChild(head);
+    item.appendChild(input);
+    slidersEl.appendChild(item);
+    sliderInputs.set(meta.key, input);
+    sliderValues.set(meta.key, { el: valEl, meta });
+  }
+  syncSlidersFromWorld();
+}
+
+function syncSlidersFromWorld() {
+  for (const meta of SLIDER_META) {
+    const v = world.driverParams[meta.key];
+    const input = sliderInputs.get(meta.key);
+    const info = sliderValues.get(meta.key);
+    if (input) input.value = String(v);
+    if (info) info.el.textContent = `${Number(v).toFixed(meta.step < 0.1 ? 2 : 1)}${meta.unit}`;
+  }
+}
+
+agentCountSlider.addEventListener('input', () => {
+  const target = Number(agentCountSlider.value);
+  agentCountVal.textContent = String(target);
+  const actual = world.setAgentCount(target);
+  showToast(`已调整目标车数：${target}（当前在场 ${actual} 辆）`);
+});
+
+toolButtonsEl.querySelectorAll('.seg-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    activeTool = btn.dataset.tool;
+    toolButtonsEl.querySelectorAll('.seg-btn').forEach((b) => {
+      b.classList.toggle('active', b === btn);
+    });
+    hintEl.textContent = TOOL_HINTS[activeTool];
+    draggingStallId = null;
+  });
+});
+
+layerTogglesEl.querySelectorAll('input[data-layer]').forEach((chk) => {
+  chk.addEventListener('change', () => {
+    renderer.layers[chk.dataset.layer] = chk.checked;
+  });
+});
+
+if (chkTrafficLights) {
+  chkTrafficLights.addEventListener('change', () => {
+    world.setTrafficLightsEnabled(chkTrafficLights.checked);
+    showToast(chkTrafficLights.checked ? '已开启主干道红绿灯绿波控流' : '已关闭红绿灯（全图自由博弈）');
+  });
+}
+
+btnFocusEgo.addEventListener('click', () => {
+  world.setInspectedAgent('ego');
+  showToast('已切换观察视角至主车');
+});
+
+btnPlayPause.addEventListener('click', () => {
+  running = !running;
+  btnPlayPause.textContent = running ? '暂停' : '继续';
+  showToast(running ? '继续仿真' : '已暂停');
+});
+
+btnReset.addEventListener('click', () => {
+  world.loadScenario(world.scenarioId, world.seed, Number(agentCountSlider.value));
+  renderer.resize(world);
+  syncScenarioUi();
+  showToast('已重置当前场景');
+});
+
+btnClearStalls.addEventListener('click', () => {
+  const n = world.stalledCars.length;
+  world.stalledCars = [];
+  showToast(n > 0 ? `已清除 ${n} 辆障碍车` : '当前没有障碍车');
+});
+
+function handlePointerDown(e) {
+  const p = renderer.screenToWorld(e.clientX, e.clientY);
+  if (p.x < 0 || p.y < 0 || p.x > world.costmap.worldWidth || p.y > world.costmap.worldHeight) return;
+
+  if (activeTool === 'goal') {
+    const ok = world.setGoal(p.x, p.y, world.scenario.networkNodes ? 5.0 : 4.5);
+    showToast(ok ? '已更新主车目标并重算 2D 流场' : '此处为建筑或边界，请选择道路');
+    return;
+  }
+
+  if (activeTool === 'inspect') {
+    const agent = world.findAnyAgentAt(p.x, p.y, 4.8);
+    if (agent) {
+      world.setInspectedAgent(agent.vehicle.id);
+      const label = agent.isEgo ? '主车' : `${agent.vehicle.id} (${DRIVER_PRESETS[agent.presetId].label})`;
+      showToast(`正在观察：${label}`);
+    } else {
+      showToast('未点中车辆，请点击任意行驶中的车辆');
+    }
+    return;
+  }
+
+  if (activeTool === 'place') {
+    const car = world.addStalledCar(p.x, p.y, world.ego.theta);
+    showToast(car ? '已放置障碍故障车' : '无法在此放置（离自车过近或非道路）');
+    return;
+  }
+
+  if (activeTool === 'drag') {
+    const hit = world.findStalledCarAt(p.x, p.y, 4.0);
+    if (hit) {
+      draggingStallId = hit.id;
+      dragMoved = false;
+      canvas.setPointerCapture(e.pointerId);
+    } else {
+      showToast('未选中障碍车，请先在「放置障碍车」模式添加');
+    }
+  }
+}
+
+function handlePointerMove(e) {
+  if (!draggingStallId) return;
+  const p = renderer.screenToWorld(e.clientX, e.clientY);
+  dragMoved = true;
+  world.moveStalledCar(draggingStallId, p.x, p.y);
+}
+
+function handlePointerUp(e) {
+  if (!draggingStallId) return;
+  const id = draggingStallId;
+  draggingStallId = null;
+  if (canvas.hasPointerCapture(e.pointerId)) {
+    canvas.releasePointerCapture(e.pointerId);
+  }
+  if (!dragMoved) {
+    world.removeStalledCar(id);
+    showToast('已移除选中的障碍车');
+  }
+}
+
+canvas.addEventListener('pointerdown', handlePointerDown);
+canvas.addEventListener('pointermove', handlePointerMove);
+canvas.addEventListener('pointerup', handlePointerUp);
+canvas.addEventListener('pointercancel', handlePointerUp);
+
+window.addEventListener('resize', () => {
+  renderer.resize(world);
+});
+
+function updateTelemetry() {
+  const s = world.stats;
+  const inspected = world.getInspectedAgent();
+
+  telMode.textContent = inspected.mode;
+  telMode.className = 'chip mode';
+  if (inspected.mode === '紧急避障' || inspected.mode === '红灯排队') telMode.classList.add('danger');
+  else if (inspected.mode === '盲区减速' || inspected.mode === '借道绕行' || inspected.mode === '礼让博弈') telMode.classList.add('warn');
+  else if (inspected.mode === '到达目标') telMode.classList.add('ok');
+
+  telTarget.textContent = inspected.isEgo ? '主车' : inspected.vehicle.id;
+  telAgents.textContent = String(s.totalAgents);
+  telSpeed.textContent = inspected.vehicle.v.toFixed(1);
+  telSteer.textContent = `${((inspected.vehicle.delta * 180) / Math.PI).toFixed(1)}°`;
+  telPlanMs.textContent = inspected.lastPlanMs.toFixed(2);
+  telCollisions.textContent = `${s.collisions}/${s.allAgentCollisions}`;
+  if (telWrongWay) telWrongWay.textContent = `${s.fleetWrongWayPct.toFixed(1)}%`;
+  if (telRedStops) telRedStops.textContent = String(s.redLightStops);
+  telGoals.textContent = `${s.goalsReached + s.npcTripsCompleted}`;
+}
+
+buildScenarioTabs();
+syncScenarioUi();
+buildPresetButtons();
+buildSliders();
+renderer.resize(world);
+
+let accumulator = 0;
+let lastFrameTime = performance.now();
+let telAccum = 0;
+
+function loop(now) {
+  const frameDt = Math.min((now - lastFrameTime) / 1000, 0.06);
+  lastFrameTime = now;
+
+  if (running) {
+    accumulator += frameDt;
+    const stepDt = world.fixedDt;
+    let steps = 0;
+    while (accumulator >= stepDt && steps < 4) {
+      world.step();
+      accumulator -= stepDt;
+      steps++;
+    }
+  }
+
+  renderer.render(world);
+
+  telAccum += frameDt;
+  if (telAccum >= 0.08) {
+    telAccum = 0;
+    updateTelemetry();
+  }
+
+  requestAnimationFrame(loop);
+}
+
+updateTelemetry();
+requestAnimationFrame(loop);
