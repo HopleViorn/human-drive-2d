@@ -133,6 +133,28 @@ export class SimulationRenderer {
       }
     }
 
+    // Subtle roundabout keep-right island marking at large plazas (radius >= 3.5)
+    const jcList = world.scenario.junctionCenters || [];
+    for (let i = 0; i < jcList.length; i++) {
+      const jc = jcList[i];
+      if ((jc.radius || 0) >= 3.5) {
+        const rInner = jc.radius * 0.68;
+        ctx.save();
+        ctx.fillStyle = 'rgba(30, 41, 59, 0.72)';
+        ctx.beginPath();
+        ctx.arc(jc.x, jc.y, rInner, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(226, 232, 240, 0.28)';
+        ctx.lineWidth = 0.24;
+        ctx.setLineDash([1.1, 1.0]);
+        ctx.beginPath();
+        ctx.arc(jc.x, jc.y, jc.radius + 0.5, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.restore();
+      }
+    }
+
     // 3. Soft lane dividers (outside open zones): double-yellow + dashed white for 4-lane boulevards!
     for (let i = 0; i < lanes.length; i++) {
       const l = lanes[i];

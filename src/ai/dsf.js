@@ -54,6 +54,7 @@ export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoS
     let headOnClosing = false;
     let extraFront = 0;
     let latMul = 1.0;
+    let isSameDir = false;
     if (egoState && !o.isPhantom && !o.isStalled && o.v > 0.8) {
       const dx = o.x - egoState.x;
       const dy = o.y - egoState.y;
@@ -63,6 +64,7 @@ export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoS
       const headingDot = Math.abs(cosRel);
       const isCrossing = headingDot < 0.75;
       const obsInOpen = isInOpenZone(costmap, o.x, o.y);
+      isSameDir = cosRel > 0.72;
 
       if ((obsInOpen || egoInOpen) && egoState.v > 3.5 && cosRel < -0.5 && along > 0 && Math.abs(rightDot) < 6.5) {
         headOnClosing = true;
@@ -70,22 +72,25 @@ export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoS
 
       if ((egoState.delta || 0) < -0.14 && cosRel < -0.55 && along > 0 && along < 26 && o.v > 1.2) {
         // Left-turn yields to oncoming straight traffic
-        priorityMul = Math.max(priorityMul, 1.55);
+        priorityMul = Math.max(priorityMul, 1.65);
         extraFront = 1.8;
       } else if ((rightDot > 1.2 && along > -1.2 && isCrossing) || (obsInOpen && !egoInOpen)) {
         // Yield right-of-way to vehicle on our right or already inside the open junction
-        priorityMul = 1.42;
+        priorityMul = 1.48;
       } else if (egoInOpen && !obsInOpen && o.v < 2.0) {
         // Already inside junction; gently assert to break symmetric standoff
-        priorityMul = 0.88;
+        priorityMul = 0.80;
       } else if (along > 0.5 && rightDot < -1.5 && isCrossing && egoState.v > o.v + 1.0 && !obsInOpen) {
         priorityMul = 0.92;
       }
 
-      if (cosRel > 0.85 && Math.abs(rightDot) > 2.3) {
+      if (cosRel > 0.82 && Math.abs(rightDot) > 2.2) {
         // Parallel-lane comfort on 4-lane boulevards
-        latMul = 0.84;
+        latMul = 0.78;
       }
+    } else if (egoState && !o.isPhantom && !o.isStalled) {
+      const cosRel = egoFx * cos + egoFy * sin;
+      isSameDir = cosRel > 0.72;
     }
 
     result[i] = {
@@ -100,6 +105,7 @@ export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoS
       circleRadius: o.circleRadius !== undefined ? o.circleRadius : VEHICLE_PARAMS.circleRadius,
       isStalled: o.isStalled,
       isPhantom: o.isPhantom,
+      isSameDir,
       weight: o.weight !== undefined ? o.weight : 1.0,
       cos,
       sin,
@@ -144,13 +150,13 @@ export function evaluateDsfAtStep(egoX, egoY, egoTheta, egoV, preparedObstacles,
 
     if (o.isPhantom) {
       const lAxis = Math.max(2.0, o.lFront * 1.25 * safetyScale);
-      const wAxis = Math.max(1.8, (o.wLat + 1.6) * safetyScale);
+      const wAxis = Math.max(2.2, (o.wLat + 2.2) * safetyScale);
       const nx = along >= 0 ? along / lAxis : along / (o.lBack * 1.1);
       const ny = lat / wAxis;
       const r2 = nx * nx + ny * ny;
       if (r2 < 5.5) {
-        const excessV = egoV > 3.2 ? egoV - 3.2 : 0;
-        const speedMul = 0.15 + 0.24 * excessV * excessV;
+        const excessV = egoV > 3.6 ? egoV - 3.6 : 0;
+        const speedMul = 0.04 + 0.26 * excessV * excessV;
         const risk = 72.0 * o.weight * Math.exp(-0.75 * r2) * speedMul;
         totalCost += risk;
         phantomHit += risk;
@@ -207,6 +213,32 @@ export function evaluateDsfAtStep(egoX, egoY, egoTheta, egoV, preparedObstacles,
 
     // Anisotropic elliptical/teardrop Driving Safety Field (stretches with closing speed)
     const egoPosV = egoV > 0 ? egoV : 0;
+    // Same-direction longitudinal IDM-like car-following envelope (neat queues & platoons!)
+    if (
+      o.isSameDir &&
+      !o.isStalled &&
+      along < -1.0 &&
+      along > -26.0 &&
+      Math.abs(lat) < 2.35 &&
+      egoCos * o.cos + egoSin * o.sin > 0.65
+    ) {
+      const gap = -along - 4.4;
+      const latW = Math.exp(-0.65 * lat * lat);
+      const vSafe = Math.max(0, o.v + (gap - 2.5) / 1.25);
+      if (egoPosV > vSafe) {
+        const ex = egoPosV - vSafe;
+        const fc = 15.0 * ex * ex * latW;
+        totalCost += fc;
+        dynamicRisk += fc;
+      }
+      if (gap < 2.6) {
+        const dg = 2.6 - Math.max(0, gap);
+        const closePen = 26.0 * dg * dg * latW;
+        totalCost += closePen;
+        dynamicRisk += closePen;
+      }
+    }
+
     const lAxis = (along >= 0 ? o.lFront + 0.24 * egoPosV : o.lBack) * safetyScale;
     const wAxis = o.wLat * safetyScale;
     const nx = along / (lAxis > 1.2 ? lAxis : 1.2);

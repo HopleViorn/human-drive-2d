@@ -21,11 +21,18 @@ export class TrafficManager {
     this.idSeq = 1;
     this.targetCount = Math.max(0, (scenario.defaultAgentCount || 4) - 1);
     this.tripsCompleted = 0;
+    this.isPortalMode = Boolean(
+      scenario.entryPortals && scenario.exitPortals && scenario.exitPortals.length >= 2
+    );
     this.isNetworkMode = Boolean(scenario.networkNodes && scenario.networkNodes.length >= 2);
     this.respawnTimer = 0;
 
-    // Prewarm shared FlowField cache for network nodes or routes
-    if (this.isNetworkMode) {
+    // Prewarm shared FlowField cache for exit portals, network nodes, or routes
+    if (this.isPortalMode) {
+      for (const p of scenario.exitPortals) {
+        getCachedFlowField(costmap, p.x, p.y, 5.2);
+      }
+    } else if (this.isNetworkMode) {
       for (const n of scenario.networkNodes) {
         getCachedFlowField(costmap, n.x, n.y, 5.0);
       }
@@ -87,7 +94,65 @@ export class TrafficManager {
     return { index: pick, node: nodes[pick] };
   }
 
-  createUnifiedAgent(spawn, goal, speedOverride, egoVehicle, stalledCars, routeIndex, goalNodeIndex, simTime, planInterval) {
+  pickForwardExit(fromX, fromY, fromTheta, minDist = 65) {
+    const exits = this.scenario.exitPortals;
+    const fx = Math.cos(fromTheta);
+    const fy = Math.sin(fromTheta);
+    const strong = [];
+    const mild = [];
+    let farthestIdx = 0;
+    let farthestD = -1;
+
+    for (let i = 0; i < exits.length; i++) {
+      const p = exits[i];
+      const d = Math.hypot(p.x - fromX, p.y - fromY);
+      if (d > farthestD) {
+        farthestD = d;
+        farthestIdx = i;
+      }
+      if (d < minDist) continue;
+      const ff = getCachedFlowField(this.costmap, p.x, p.y, 5.2);
+      const g = ff.sampleGradient(fromX, fromY);
+      const dot = g.x * fx + g.y * fy;
+      if (dot > 0.45) strong.push(i);
+      else if (dot > 0.15) mild.push(i);
+    }
+
+    const pool = strong.length > 0 ? strong : mild.length > 0 ? mild : [farthestIdx];
+    const pick = pool[Math.floor(this.rng() * pool.length)] ?? farthestIdx;
+    return { index: pick, node: exits[pick] };
+  }
+
+  hasVehicleAheadInLane(x, y, theta, egoVehicle, minAhead = 13.0) {
+    const fx = Math.cos(theta);
+    const fy = Math.sin(theta);
+    const check = (v) => {
+      const dx = v.x - x;
+      const dy = v.y - y;
+      const along = dx * fx + dy * fy;
+      const lat = Math.abs(-dx * fy + dy * fx);
+      return along > 0 && along < minAhead && lat < 2.6;
+    };
+    if (egoVehicle && check(egoVehicle)) return true;
+    for (let i = 0; i < this.agents.length; i++) {
+      if (check(this.agents[i].vehicle)) return true;
+    }
+    return false;
+  }
+
+  shuffleIndices(len) {
+    const arr = new Array(len);
+    for (let i = 0; i < len; i++) arr[i] = i;
+    for (let i = len - 1; i > 0; i--) {
+      const j = Math.floor(this.rng() * (i + 1));
+      const tmp = arr[i];
+      arr[i] = arr[j];
+      arr[j] = tmp;
+    }
+    return arr;
+  }
+
+  createUnifiedAgent(spawn, goal, speedOverride, egoVehicle, stalledCars, routeIndex, goalNodeIndex, simTime, planInterval, initSpeedRatio = 0.5, initSpeedCap = 4.0) {
     const idx = this.idSeq++;
     const presetId = PERSONALITY_CYCLE[(idx - 1) % PERSONALITY_CYCLE.length];
     const base = DRIVER_PRESETS[presetId];
@@ -107,7 +172,7 @@ export class TrafficManager {
       x: spawn.x,
       y: spawn.y,
       theta: spawn.theta,
-      v: Math.min(targetSpeed * 0.5, 4.0),
+      v: Math.min(targetSpeed * initSpeedRatio, initSpeedCap),
       color: PERSONALITY_COLORS[presetId],
       routeIndex,
       desiredSpeed: targetSpeed,
@@ -115,7 +180,7 @@ export class TrafficManager {
     });
 
     const otherVehicles = [egoVehicle, ...this.agents.map((a) => a.vehicle)];
-    const goalRadius = this.isNetworkMode ? 5.2 : 4.8;
+    const goalRadius = this.isPortalMode || this.isNetworkMode ? 5.2 : 4.8;
     const ctrl = new AgentController({
       vehicle: veh,
       isEgo: false,
@@ -139,6 +204,35 @@ export class TrafficManager {
     if (!egoController) return;
     const egoVeh = egoController.vehicle;
     let attempts = 0;
+
+    if (this.isPortalMode) {
+      if (simTime === 0) {
+        const pool = [...(this.scenario.interiorSpawns || []), ...this.scenario.entryPortals];
+        const order = this.shuffleIndices(pool.length);
+        for (let idx = 0; idx < order.length && this.agents.length < this.targetCount; idx++) {
+          const start = pool[order[idx]];
+          if (!this.canSpawnAt(start.x, start.y, egoVeh, stalledCars, 13.5)) continue;
+          const pick = this.pickForwardExit(start.x, start.y, start.theta, 65);
+          this.agents.push(
+            this.createUnifiedAgent(start, pick.node, null, egoVeh, stalledCars, -1, pick.index, simTime, planInterval, 0.72, 6.2)
+          );
+        }
+        return;
+      }
+
+      const entries = this.scenario.entryPortals;
+      const order = this.shuffleIndices(entries.length);
+      for (let idx = 0; idx < order.length && this.agents.length < this.targetCount; idx++) {
+        const entry = entries[order[idx]];
+        if (!this.canSpawnAt(entry.x, entry.y, egoVeh, stalledCars, 15.0)) continue;
+        if (this.hasVehicleAheadInLane(entry.x, entry.y, entry.theta, egoVeh, 13.0)) continue;
+        const pick = this.pickForwardExit(entry.x, entry.y, entry.theta, 65);
+        this.agents.push(
+          this.createUnifiedAgent(entry, pick.node, null, egoVeh, stalledCars, -1, pick.index, simTime, planInterval, 0.68, 5.8)
+        );
+      }
+      return;
+    }
 
     if (this.isNetworkMode) {
       const nodes = this.scenario.networkNodes;
@@ -208,7 +302,39 @@ export class TrafficManager {
       const distGoal = Math.hypot(v.x - a.flowField.goalX, v.y - a.flowField.goalY);
       const offRoad = !this.costmap.isWalkableWorld(v.x, v.y);
 
-      if (this.isNetworkMode) {
+      if (this.isPortalMode) {
+        if (distGoal < 6.0) {
+          this.tripsCompleted++;
+          continue; // Cleanly exit the city; respawn enters from an edge portal
+        }
+        if (offRoad || a.stuckTotalSec > 18.0) {
+          const entries = this.scenario.entryPortals;
+          let relocated = false;
+          for (let tries = 0; tries < 8; tries++) {
+            const ni = Math.floor(this.rng() * entries.length);
+            const node = entries[ni];
+            if (
+              this.canSpawnAt(node.x, node.y, egoController.vehicle, stalledCars, 15.0) &&
+              !this.hasVehicleAheadInLane(node.x, node.y, node.theta, egoController.vehicle, 13.0)
+            ) {
+              v.x = node.x;
+              v.y = node.y;
+              v.theta = node.theta;
+              v.v = Math.min(a.driverParams.targetSpeed * 0.68, 5.8);
+              v.delta = 0;
+              v.trail = [];
+              a.stuckTotalSec = 0;
+              a.mppi.reset(a.seed + 101 + Math.floor(simTime * 10));
+              const pick = this.pickForwardExit(node.x, node.y, node.theta, 65);
+              a.setGoal(this.costmap, pick.node.x, pick.node.y, 5.2, simTime, pick.index, true);
+              relocated = true;
+              break;
+            }
+          }
+          if (!relocated) continue;
+        }
+        survivors.push(a);
+      } else if (this.isNetworkMode) {
         if (distGoal < 5.6) {
           this.tripsCompleted++;
           const pick = this.pickDistantNode(v.x, v.y, a.goalNodeIndex, 55);
@@ -252,7 +378,7 @@ export class TrafficManager {
     // 2. Smoothly replenish up to targetCount
     this.respawnTimer -= dt;
     if (this.respawnTimer <= 0 && this.agents.length < this.targetCount) {
-      this.respawnTimer = 0.55;
+      this.respawnTimer = this.isPortalMode ? 0.25 : 0.55;
       this.fillUpToTarget(egoController, stalledCars, simTime, planInterval);
     }
   }

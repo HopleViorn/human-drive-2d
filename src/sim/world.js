@@ -400,6 +400,60 @@ export class SimulationWorld {
       }
     }
 
+    // 2b. Multi-car red-light queue propagation (3 fast passes so queues stay coherent)
+    if (this.trafficLights && this.trafficLights.enabled) {
+      const nextRedSet = new Set();
+      for (let i = 0; i < allAgents.length; i++) {
+        const a = allAgents[i];
+        const v = a.vehicle;
+        if (v.v < 2.2 && a.driverParams.ruleWeight >= 0.65) {
+          const sls = this.trafficLights.getActiveStopLinesForAgent(v, this.simTime);
+          if (sls.some((sl) => sl.color === 'red' && sl.s0 > -13.0)) {
+            nextRedSet.add(v.id);
+          }
+        }
+      }
+      for (let pass = 0; pass < 2; pass++) {
+        for (let i = 0; i < allAgents.length; i++) {
+          const a = allAgents[i];
+          const v = a.vehicle;
+          if (nextRedSet.has(v.id) || v.v >= 2.2 || a.driverParams.ruleWeight < 0.65) continue;
+          const fx = Math.cos(v.theta);
+          const fy = Math.sin(v.theta);
+          for (let j = 0; j < allAgents.length; j++) {
+            if (i === j) continue;
+            const ov = allAgents[j].vehicle;
+            if (!nextRedSet.has(ov.id)) continue;
+            const dx = ov.x - v.x;
+            const dy = ov.y - v.y;
+            const along = dx * fx + dy * fy;
+            const lat = Math.abs(-dx * fy + dy * fx);
+            const headingDot = fx * Math.cos(ov.theta) + fy * Math.sin(ov.theta);
+            if (along >= 1.5 && along <= 12.0 && lat < 2.15 && headingDot > 0.65) {
+              nextRedSet.add(v.id);
+              break;
+            }
+          }
+        }
+      }
+      for (let i = 0; i < allAgents.length; i++) {
+        const a = allAgents[i];
+        const id = a.vehicle.id;
+        if (nextRedSet.has(id)) {
+          a.waitingAtRedLight = true;
+          this.redLightWaitSet.add(id);
+          if (!this.prevRedLightSet.has(id)) {
+            this.stats.redLightStops++;
+            this.prevRedLightSet.add(id);
+          }
+        } else {
+          a.waitingAtRedLight = false;
+          this.redLightWaitSet.delete(id);
+          this.prevRedLightSet.delete(id);
+        }
+      }
+    }
+
     // 3. Staggered unified planning across ALL agents (identical stack!)
     const slot = this.frameCount % this.planInterval;
     const planDt = dt * this.planInterval;
@@ -418,7 +472,9 @@ export class SimulationWorld {
         redLightWaitSet: this.redLightWaitSet,
       });
 
-      if (agent.waitingAtRedLight) {
+      if (this.trafficLights && this.trafficLights.enabled && this.redLightWaitSet.has(agent.vehicle.id)) {
+        agent.waitingAtRedLight = true;
+      } else if (agent.waitingAtRedLight) {
         if (!this.prevRedLightSet.has(agent.vehicle.id)) {
           this.stats.redLightStops++;
           this.prevRedLightSet.add(agent.vehicle.id);
@@ -487,17 +543,36 @@ export class SimulationWorld {
   pickNextExitGoal() {
     const exits = this.scenario.exitPoints;
     if (!exits || exits.length < 2) return;
+    const minDist = this.scenario.networkNodes ? 52 : 32;
+    const fx = Math.cos(this.ego.theta);
+    const fy = Math.sin(this.ego.theta);
+    const goalRadius = this.scenario.networkNodes ? 5.0 : 4.8;
     let chosen = null;
+
     for (let attempt = 0; attempt < exits.length; attempt++) {
-      this.goalExitCursor = (this.goalExitCursor + 1) % exits.length;
-      const cand = exits[this.goalExitCursor];
-      if (Math.hypot(cand.x - this.ego.x, cand.y - this.ego.y) > (this.scenario.networkNodes ? 56 : 32)) {
+      const idx = (this.goalExitCursor + 1 + attempt) % exits.length;
+      const cand = exits[idx];
+      if (Math.hypot(cand.x - this.ego.x, cand.y - this.ego.y) <= minDist) continue;
+      const ff = getCachedFlowField(this.costmap, cand.x, cand.y, goalRadius);
+      const g = ff.sampleGradient(this.ego.x, this.ego.y);
+      if (g.x * fx + g.y * fy > 0.35) {
+        this.goalExitCursor = idx;
         chosen = cand;
         break;
       }
     }
+    if (!chosen) {
+      for (let attempt = 0; attempt < exits.length; attempt++) {
+        this.goalExitCursor = (this.goalExitCursor + 1) % exits.length;
+        const cand = exits[this.goalExitCursor];
+        if (Math.hypot(cand.x - this.ego.x, cand.y - this.ego.y) > minDist) {
+          chosen = cand;
+          break;
+        }
+      }
+    }
     if (!chosen) chosen = exits[(this.goalExitCursor + 1) % exits.length];
-    this.setGoal(chosen.x, chosen.y, this.scenario.networkNodes ? 5.0 : 4.8);
+    this.setGoal(chosen.x, chosen.y, goalRadius);
   }
 
   getClearanceToNearestObstacle() {

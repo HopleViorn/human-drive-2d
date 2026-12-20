@@ -259,3 +259,58 @@ test('TrafficLightManager cycles phases and exempts vehicles already inside junc
   const costOver = tlm.evaluateStopLinesAtStep(app.x + 0.2, app.y, 3.0, actBehind, 1.0);
   assert.ok(costOver > 900, `Expected high red-light violation cost, got ${costOver}`);
 });
+
+test('Same-direction car-following DSF increases cost smoothly when closing behind slower lead', () => {
+  const ego = { x: 40, y: 40, theta: 0, v: 9.0, delta: 0 };
+  const lead = [{
+    id: 'lead',
+    x: 49.5,
+    y: 40,
+    theta: 0,
+    v: 2.0,
+    vx: 2.0,
+    vy: 0,
+    circleOffset: 1.15,
+    circleRadius: 1.0,
+    isStalled: false,
+    isPhantom: false,
+  }];
+  const prep = preparePredictedObstacles(lead, 0, ego);
+  const fastClose = evaluateDsfAtStep(40, 40, 0, 9.0, prep, 0, 1.0);
+  const matchSpeed = evaluateDsfAtStep(40, 40, 0, 2.0, prep, 0, 1.0);
+  assert.ok(
+    fastClose.cost > matchSpeed.cost + 100,
+    `Expected fast closing (${fastClose.cost.toFixed(1)}) >> speed-matched (${matchSpeed.cost.toFixed(1)})`
+  );
+});
+
+test('urban_grid portal spawning aligns headings forward and maintains orderly lane flow', () => {
+  const world = new SimulationWorld({ scenarioId: 'urban_grid', presetId: 'balanced', agentCount: 16, seed: 2026 });
+  for (const a of world.getAllAgents()) {
+    const v = a.vehicle;
+    const g = a.flowField.sampleGradient(v.x, v.y);
+    const dot = g.x * Math.cos(v.theta) + g.y * Math.sin(v.theta);
+    assert.ok(dot > 0.1, `Expected forward-aligned initial heading for ${v.id}, dot=${dot.toFixed(2)}`);
+  }
+
+  let errSum = 0;
+  let errCount = 0;
+  const cm = world.costmap;
+  const tmp = {};
+  for (let i = 0; i < 60 * 25; i++) {
+    world.step();
+    for (const a of world.getAllAgents()) {
+      const v = a.vehicle;
+      if (v.v <= 0.8) continue;
+      cm.sampleLaneInfo(v.x, v.y, v.theta, tmp);
+      if (tmp.onRoad) {
+        errSum += Math.abs(tmp.laneErr);
+        errCount++;
+      }
+    }
+  }
+  const meanErr = errSum / Math.max(1, errCount);
+  assert.ok(meanErr < 0.55, `Expected low mean lane-center error (<0.55m), got ${meanErr.toFixed(3)}m`);
+  assert.ok(world.stats.fleetWrongWayPct < 2.0, `Expected low wrong-way % (<2.0%), got ${world.stats.fleetWrongWayPct.toFixed(2)}%`);
+  assert.ok(world.stats.npcTripsCompleted >= 2, `Expected portal exits completed, got ${world.stats.npcTripsCompleted}`);
+});

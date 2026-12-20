@@ -103,7 +103,7 @@ export class HumanPerception {
     return segs;
   }
 
-  update(simTime, dt, ego, npcs, stalledCars, driverParams) {
+  update(simTime, dt, ego, npcs, stalledCars, driverParams, trafficLights = null) {
     const eye = this.getEyePosition(ego);
     const buildingSegs = this.collectLocalBuildingSegments(eye.x, eye.y, this.maxRange);
     const halfFov = this.fovRad * 0.5;
@@ -290,13 +290,25 @@ export class HumanPerception {
         }
         if (!valid) continue;
 
+        // Skip blind-corner phantom risk when Ego has a green light at this intersection
+        if (trafficLights && trafficLights.isPointAtGreenIntersection(valid[0], valid[1], ego, simTime)) {
+          continue;
+        }
+
         // Phantom velocity points from blind mouth back toward the road corridor in front of Ego
         const aimX = ego.x + egoFx * (along + 3.5);
         const aimY = ego.y + egoFy * (along + 3.5);
         const vdx = aimX - valid[0];
         const vdy = aimY - valid[1];
         const vlen = Math.hypot(vdx, vdy) || 1;
-        const pTheta = Math.atan2(vdy / vlen, vdx / vlen);
+        const ux = vdx / vlen;
+        const uy = vdy / vlen;
+        // Require phantom travel direction to actually converge laterally across Ego's path
+        if (Math.abs(ux * egoRx + uy * egoRy) <= 0.35) continue;
+
+        const cornerLat = Math.abs(relX * egoRx + relY * egoRy);
+        const latProx = clamp(1.35 - cornerLat / 10.5, 0.22, 1.0);
+        const pTheta = Math.atan2(uy, ux);
         const pSpeed = 5.8;
 
         candidates.push({
@@ -307,15 +319,15 @@ export class HumanPerception {
           cornerY: nearRay.y,
           theta: pTheta,
           v: pSpeed,
-          vx: (vdx / vlen) * pSpeed,
-          vy: (vdy / vlen) * pSpeed,
+          vx: ux * pSpeed,
+          vy: uy * pSpeed,
           length: 3.4,
           width: 1.8,
           circleOffset: 0.8,
           circleRadius: 0.9,
           isStalled: false,
           isPhantom: true,
-          weight: clamp(phantomWeight * (1.25 - along / 32), 0.35, 2.0),
+          weight: clamp(phantomWeight * (1.2 - along / 32) * latProx, 0.2, 2.0),
           dist: Math.hypot(valid[0] - ego.x, valid[1] - ego.y),
           sideSign,
         });

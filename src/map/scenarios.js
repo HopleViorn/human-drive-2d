@@ -257,23 +257,24 @@ function buildUrbanGridScenario() {
     openZones.push(rectanglePolygon(it.x, it.y, it.w, it.h, 0));
   }
 
-  // Gentle keep-right mounds at exact centers of 4-way intersections (left turns naturally sweep wide!)
+  // Gentle keep-right mounds at exact centers of 4-way intersections + central octagonal plaza roundabout mound
   const junctionCenters = [
-    { x: 24, y: 20 },
-    { x: 124, y: 20 },
-    { x: 24, y: 60 },
-    { x: 124, y: 60 },
-    { x: 160, y: 60 },
-    { x: 24, y: 100 },
-    { x: 124, y: 100 },
-    { x: 160, y: 100 },
+    { x: 24, y: 20, radius: 2.5, cost: 8.0, flowMul: 1.4 },
+    { x: 124, y: 20, radius: 2.5, cost: 8.0, flowMul: 1.4 },
+    { x: 24, y: 60, radius: 2.5, cost: 8.0, flowMul: 1.4 },
+    { x: 124, y: 60, radius: 2.5, cost: 8.0, flowMul: 1.4 },
+    { x: 160, y: 60, radius: 2.5, cost: 8.0, flowMul: 1.4 },
+    { x: 24, y: 100, radius: 2.5, cost: 8.0, flowMul: 1.4 },
+    { x: 124, y: 100, radius: 2.5, cost: 8.0, flowMul: 1.4 },
+    { x: 160, y: 100, radius: 2.5, cost: 8.0, flowMul: 1.4 },
+    { x: 76, y: 60, radius: 4.2, cost: 11.0, flowMul: 1.9 },
   ];
 
   // Hybrid Signalized City: 5 major arterial intersections with green-wave offsets
   const trafficLights = [
     makeSignal(24, 60, H_MAIN_W * 0.5, V_SIDE_W * 0.5, 2, 1, 0.0, '西中十字'),
-    makeSignal(124, 60, H_MAIN_W * 0.5, V_MAIN_W * 0.5, 2, 2, 4.5, '主干道枢纽'),
-    makeSignal(160, 60, H_MAIN_W * 0.5, V_SIDE_W * 0.5, 2, 1, 7.0, '东中十字'),
+    makeSignal(124, 60, H_MAIN_W * 0.5, V_MAIN_W * 0.5, 2, 2, 5.0, '主干道枢纽'),
+    makeSignal(160, 60, H_MAIN_W * 0.5, V_SIDE_W * 0.5, 2, 1, 0.8, '东中十字'),
     makeSignal(124, 20, H_SIDE_W * 0.5, V_MAIN_W * 0.5, 1, 2, 2.0, '北东二街口'),
     makeSignal(124, 100, H_SIDE_W * 0.5, V_MAIN_W * 0.5, 1, 2, 2.0, '南东二街口'),
   ];
@@ -411,8 +412,100 @@ function buildUrbanGridScenario() {
     { label: '北东短街', x: 142, y: 17.2, theta: Math.PI },
   ];
 
+  const entryPortals = [
+    // H0 (y = 20, 2-lane)
+    { label: '西上入口', x: 7, y: 22.85, theta: 0 },
+    { label: '东上入口', x: 173, y: 17.15, theta: Math.PI },
+    // H1 (y = 60, 4-lane)
+    { label: '西中入口(外)', x: 7, y: 65.7, theta: 0 },
+    { label: '西中入口(内)', x: 7, y: 61.9, theta: 0 },
+    { label: '东中入口(外)', x: 173, y: 54.3, theta: Math.PI },
+    { label: '东中入口(内)', x: 173, y: 58.1, theta: Math.PI },
+    // H2 (y = 100, 2-lane)
+    { label: '西下入口', x: 7, y: 102.85, theta: 0 },
+    { label: '东下入口', x: 173, y: 97.15, theta: Math.PI },
+    // V0 (x = 24, 2-lane)
+    { label: '北西入口', x: 21.15, y: 6, theta: Math.PI * 0.5 },
+    { label: '南西入口', x: 26.85, y: 114, theta: -Math.PI * 0.5 },
+    // V1 (skewed, 2-lane)
+    { label: '北中入口', x: v1X(6) - 2.85, y: 6, theta: Math.atan2(128, 8) },
+    { label: '南中入口', x: v1X(114) + 2.85, y: 114, theta: Math.atan2(-128, -8) },
+    // V2 (x = 124, 4-lane)
+    { label: '北东二入口(外)', x: 118.3, y: 6, theta: Math.PI * 0.5 },
+    { label: '北东二入口(内)', x: 122.1, y: 6, theta: Math.PI * 0.5 },
+    { label: '南东二入口(内)', x: 125.9, y: 114, theta: -Math.PI * 0.5 },
+    { label: '南东二入口(外)', x: 129.7, y: 114, theta: -Math.PI * 0.5 },
+    // V3 (x = 160, 2-lane)
+    { label: '北东环入口', x: 157.15, y: 6, theta: Math.PI * 0.5 },
+    { label: '南东环入口', x: 162.85, y: 114, theta: -Math.PI * 0.5 },
+  ];
+
+  const exitPortals = [
+    // H0
+    { label: '东上出口', x: 173, y: 22.85, theta: 0 },
+    { label: '西上出口', x: 7, y: 17.15, theta: Math.PI },
+    // H1 (centered per outbound half-road so both inner & outer lanes reach cleanly)
+    { label: '东中出口', x: 173, y: 63.8, theta: 0 },
+    { label: '西中出口', x: 7, y: 56.2, theta: Math.PI },
+    // H2
+    { label: '东下出口', x: 173, y: 102.85, theta: 0 },
+    { label: '西下出口', x: 7, y: 97.15, theta: Math.PI },
+    // V0
+    { label: '南西出口', x: 21.15, y: 114, theta: Math.PI * 0.5 },
+    { label: '北西出口', x: 26.85, y: 6, theta: -Math.PI * 0.5 },
+    // V1
+    { label: '南中出口', x: v1X(114) - 2.85, y: 114, theta: Math.atan2(128, 8) },
+    { label: '北中出口', x: v1X(6) + 2.85, y: 6, theta: Math.atan2(-128, -8) },
+    // V2 (centered per outbound half-road)
+    { label: '南东二出口', x: 120.2, y: 114, theta: Math.PI * 0.5 },
+    { label: '北东二出口', x: 127.8, y: 6, theta: -Math.PI * 0.5 },
+    // V3
+    { label: '南东环出口', x: 157.15, y: 114, theta: Math.PI * 0.5 },
+    { label: '北东环出口', x: 162.85, y: 6, theta: -Math.PI * 0.5 },
+  ];
+
+  const interiorSpawns = [
+    // H0
+    { label: 'H0西东行', x: 48, y: 22.85, theta: 0 },
+    { label: 'H0中东行', x: 98, y: 22.85, theta: 0 },
+    { label: 'H0中西行', x: 98, y: 17.15, theta: Math.PI },
+    { label: 'H0西西行', x: 48, y: 17.15, theta: Math.PI },
+    // H1 (avoiding stall-net-1 at (47,65.6) and egoStart at (10,65.6))
+    { label: 'H1西西行', x: 48, y: 54.3, theta: Math.PI },
+    { label: 'H1中东行', x: 102, y: 65.7, theta: 0 },
+    { label: 'H1中西行', x: 102, y: 54.3, theta: Math.PI },
+    { label: 'H1东东行', x: 142, y: 61.9, theta: 0 },
+    // H2 (avoiding stall-net-2 at (102,97.1))
+    { label: 'H2西东行', x: 50, y: 102.85, theta: 0 },
+    { label: 'H2西西行', x: 50, y: 97.15, theta: Math.PI },
+    { label: 'H2东东行', x: 142, y: 102.85, theta: 0 },
+    // V0
+    { label: 'V0北南行', x: 21.15, y: 40, theta: Math.PI * 0.5 },
+    { label: 'V0南北行', x: 26.85, y: 80, theta: -Math.PI * 0.5 },
+    // V1
+    { label: 'V1北南行', x: v1X(38) - 2.85, y: 38, theta: Math.atan2(128, 8) },
+    // V2
+    { label: 'V2北南行', x: 118.3, y: 40, theta: Math.PI * 0.5 },
+    { label: 'V2南北行', x: 129.7, y: 80, theta: -Math.PI * 0.5 },
+    // V3
+    { label: 'V3南南行', x: 157.15, y: 80, theta: Math.PI * 0.5 },
+    { label: 'V3北北行', x: 162.85, y: 40, theta: -Math.PI * 0.5 },
+  ];
+
+  // Interior forward-looping checkpoints for Ego autoRotateGoal (avoids dead-end U-turns)
+  const exitPoints = [
+    { label: '东北大道前', x: 146, y: 22.85, theta: 0 },
+    { label: '东环南下段', x: 157.15, y: 84, theta: Math.PI * 0.5 },
+    { label: '南中段西行', x: 46, y: 97.15, theta: Math.PI },
+    { label: '西街北上段', x: 26.85, y: 36, theta: -Math.PI * 0.5 },
+    { label: '中东大道东', x: 105, y: 65.7, theta: 0 },
+    { label: '北中大道西', x: 98, y: 17.15, theta: Math.PI },
+    { label: '东二街南下', x: 118.3, y: 84, theta: Math.PI * 0.5 },
+    { label: '中大道西行', x: 46, y: 54.3, theta: Math.PI },
+  ];
+
   const egoStart = { x: 10, y: 65.6, theta: 0 };
-  const goal = { x: 172, y: 22.8, radius: 5.0 };
+  const goal = { x: 146, y: 22.85, radius: 5.0 };
 
   return {
     id: 'urban_grid',
@@ -433,7 +526,10 @@ function buildUrbanGridScenario() {
     stalledCars,
     egoStart,
     goal,
-    exitPoints: networkNodes,
+    exitPoints,
+    entryPortals,
+    exitPortals,
+    interiorSpawns,
     networkNodes,
     npcRoutes: [],
     cornerCheckZone: null,

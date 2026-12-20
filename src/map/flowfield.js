@@ -83,6 +83,8 @@ export class FlowField {
     this.undirDist = new Float32Array(this.gridW * this.gridH);
     this.gradX = new Float32Array(this.gridW * this.gridH);
     this.gradY = new Float32Array(this.gridW * this.gridH);
+    this.undirGradX = new Float32Array(this.gridW * this.gridH);
+    this.undirGradY = new Float32Array(this.gridW * this.gridH);
     this.maxFiniteDist = 1;
     this.maxFiniteUndirDist = 1;
     this.compute();
@@ -156,8 +158,36 @@ export class FlowField {
     return maxD;
   }
 
-  compute() {
+  computeGradients(distArr, outGX, outGY) {
     const { gridW: w, gridH: h, cellSize: cs, costmap } = this;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = y * w + x;
+        if (!costmap.walkable[i] || !Number.isFinite(distArr[i])) continue;
+        const c = distArr[i];
+        const xl = x > 0 && Number.isFinite(distArr[i - 1]) ? distArr[i - 1] : c + 2.0;
+        const xr = x < w - 1 && Number.isFinite(distArr[i + 1]) ? distArr[i + 1] : c + 2.0;
+        const yu = y > 0 && Number.isFinite(distArr[i - w]) ? distArr[i - w] : c + 2.0;
+        const yd = y < h - 1 && Number.isFinite(distArr[i + w]) ? distArr[i + w] : c + 2.0;
+        const gx = -(xr - xl);
+        const gy = -(yd - yu);
+        const len = Math.hypot(gx, gy);
+        if (len > 1e-6) {
+          outGX[i] = gx / len;
+          outGY[i] = gy / len;
+        } else {
+          const dx = this.goalX - (x + 0.5) * cs;
+          const dy = this.goalY - (y + 0.5) * cs;
+          const dl = Math.hypot(dx, dy) || 1;
+          outGX[i] = dx / dl;
+          outGY[i] = dy / dl;
+        }
+      }
+    }
+  }
+
+  compute() {
+    const { costmap } = this;
     const snapped = costmap.getNearestWalkable(this.goalX, this.goalY, 12) || {
       x: this.goalX,
       y: this.goalY,
@@ -165,37 +195,14 @@ export class FlowField {
     this.goalX = snapped.x;
     this.goalY = snapped.y;
 
-    // Channel 1: strict directed right-hand field (4.5x wrong-way penalty)
+    // Channel 1: strict directed right-hand field
     this.maxFiniteDist = this.runDijkstra(this.dist, true);
     // Channel 2: undirected geodesic bypass field (1.0x) used only while bypassing stalled breakdowns
     this.maxFiniteUndirDist = this.runDijkstra(this.undirDist, false);
 
-    // Precompute smooth unit gradients pointing toward goal (downhill on directed field)
-    const dist = this.dist;
-    for (let y = 0; y < h; y++) {
-      for (let x = 0; x < w; x++) {
-        const i = y * w + x;
-        if (!costmap.walkable[i] || !Number.isFinite(dist[i])) continue;
-        const c = dist[i];
-        const xl = x > 0 && Number.isFinite(dist[i - 1]) ? dist[i - 1] : c + 2.0;
-        const xr = x < w - 1 && Number.isFinite(dist[i + 1]) ? dist[i + 1] : c + 2.0;
-        const yu = y > 0 && Number.isFinite(dist[i - w]) ? dist[i - w] : c + 2.0;
-        const yd = y < h - 1 && Number.isFinite(dist[i + w]) ? dist[i + w] : c + 2.0;
-        const gx = -(xr - xl);
-        const gy = -(yd - yu);
-        const len = Math.hypot(gx, gy);
-        if (len > 1e-6) {
-          this.gradX[i] = gx / len;
-          this.gradY[i] = gy / len;
-        } else {
-          const dx = this.goalX - (x + 0.5) * cs;
-          const dy = this.goalY - (y + 0.5) * cs;
-          const dl = Math.hypot(dx, dy) || 1;
-          this.gradX[i] = dx / dl;
-          this.gradY[i] = dy / dl;
-        }
-      }
-    }
+    // Precompute smooth unit gradients pointing toward goal for both channels
+    this.computeGradients(this.dist, this.gradX, this.gradY);
+    this.computeGradients(this.undirDist, this.undirGradX, this.undirGradY);
   }
 
   _sampleGrid(distArr, maxFinite, x, y) {
@@ -247,12 +254,32 @@ export class FlowField {
     return this._sampleGrid(this.undirDist, this.maxFiniteUndirDist, x, y);
   }
 
-  sampleGradient(x, y) {
-    const gx = clamp(Math.floor(x / this.cellSize), 0, this.gridW - 1);
-    const gy = clamp(Math.floor(y / this.cellSize), 0, this.gridH - 1);
-    const i = gy * this.gridW + gx;
-    const vx = this.gradX[i];
-    const vy = this.gradY[i];
+  sampleGradient(x, y, useUndirected = false) {
+    const w = this.gridW;
+    const h = this.gridH;
+    const gxArr = useUndirected ? this.undirGradX : this.gradX;
+    const gyArr = useUndirected ? this.undirGradY : this.gradY;
+    const fx = clamp(x / this.cellSize - 0.5, 0, w - 1.001);
+    const fy = clamp(y / this.cellSize - 0.5, 0, h - 1.001);
+    const x0 = Math.floor(fx);
+    const y0 = Math.floor(fy);
+    const tx = fx - x0;
+    const ty = fy - y0;
+
+    const i00 = y0 * w + x0;
+    const i10 = i00 + 1;
+    const i01 = i00 + w;
+    const i11 = i01 + 1;
+
+    const w00 = (1 - tx) * (1 - ty);
+    const w10 = tx * (1 - ty);
+    const w01 = (1 - tx) * ty;
+    const w11 = tx * ty;
+
+    const vx =
+      gxArr[i00] * w00 + gxArr[i10] * w10 + gxArr[i01] * w01 + gxArr[i11] * w11;
+    const vy =
+      gyArr[i00] * w00 + gyArr[i10] * w10 + gyArr[i01] * w01 + gyArr[i11] * w11;
     const len = Math.hypot(vx, vy);
     if (len > 1e-4) {
       return { x: vx / len, y: vy / len };

@@ -23,7 +23,10 @@ export class CostMap {
     this.roadHalfWidth = new Float32Array(n);
     this.roadDividerPenalty = new Float32Array(n);
     this.roadLanesPerDir = new Uint8Array(n);
+    this.roadIsSolid = new Uint8Array(n);
     this.junctionCenterCost = new Float32Array(n);
+    this.junctionFlowFactor = new Float32Array(n);
+    this.junctionFlowFactor.fill(1.0);
 
     this.occlusionSegments = [];
     this.buildingBodies = [];
@@ -144,6 +147,7 @@ export class CostMap {
           let hitCount = 0;
           let bestLane = null;
           let bestSignedOff = 0;
+          const hitLanes = [];
 
           for (let l = 0; l < lanes.length; l++) {
             const lane = lanes[l];
@@ -163,6 +167,7 @@ export class CostMap {
             const hw = lane.width * 0.5;
             if (absOff <= hw + 0.3) {
               hitCount++;
+              hitLanes.push(lane);
               if (absOff < bestDist) {
                 bestDist = absOff;
                 bestLane = lane;
@@ -171,41 +176,60 @@ export class CostMap {
             }
           }
 
+          let hasConflict = false;
+          if (bestLane && hitCount > 1) {
+            for (let k = 0; k < hitLanes.length; k++) {
+              const hl = hitLanes[k];
+              if (Math.abs(hl.dirX * bestLane.dirX + hl.dirY * bestLane.dirY) < 0.75) {
+                hasConflict = true;
+                break;
+              }
+            }
+          }
+
           coverage[i] = hitCount;
-          if (bestLane && hitCount === 1) {
+          if (bestLane && !hasConflict) {
             const lpd = bestLane.lanesPerDir || 1;
+            const isSolid = bestLane.isDividerSolid || lpd >= 2;
             this.roadIsTwoWay[i] = bestLane.isTwoWay ? 1 : 0;
             this.roadDirX[i] = bestLane.dirX;
             this.roadDirY[i] = bestLane.dirY;
             this.roadSignedOffset[i] = bestSignedOff;
             this.roadHalfWidth[i] = bestLane.width * 0.5;
             this.roadLanesPerDir[i] = lpd;
+            this.roadIsSolid[i] = isSolid ? 1 : 0;
             if (Math.abs(bestSignedOff) < 0.72) {
-              this.roadDividerPenalty[i] = bestLane.isDividerSolid || lpd >= 2 ? 22.0 : 3.2;
+              this.roadDividerPenalty[i] = isSolid ? 28.0 : 5.5;
             }
           }
         }
       }
     }
 
-    // 5. Gentle keep-right mounds at exact centers of 4-way intersections (guides wide left turns)
+    // 5. Gentle keep-right mounds at exact centers of 4-way intersections + plaza roundabout (guides wide left turns)
     if (scenario.junctionCenters && scenario.junctionCenters.length > 0) {
       for (let c = 0; c < scenario.junctionCenters.length; c++) {
         const jc = scenario.junctionCenters[c];
-        const minX = Math.max(0, Math.floor((jc.x - 2.5) / cs));
-        const maxX = Math.min(this.gridW - 1, Math.ceil((jc.x + 2.5) / cs));
-        const minY = Math.max(0, Math.floor((jc.y - 2.5) / cs));
-        const maxY = Math.min(this.gridH - 1, Math.ceil((jc.y + 2.5) / cs));
+        const rad = jc.radius || 2.1;
+        const peak = jc.cost || 6.0;
+        const fMul = jc.flowMul || 1.35;
+        const span = rad + 0.5;
+        const minX = Math.max(0, Math.floor((jc.x - span) / cs));
+        const maxX = Math.min(this.gridW - 1, Math.ceil((jc.x + span) / cs));
+        const minY = Math.max(0, Math.floor((jc.y - span) / cs));
+        const maxY = Math.min(this.gridH - 1, Math.ceil((jc.y + span) / cs));
         for (let gy = minY; gy <= maxY; gy++) {
           const wy = (gy + 0.5) * cs;
           for (let gx = minX; gx <= maxX; gx++) {
             const wx = (gx + 0.5) * cs;
             const d = Math.hypot(wx - jc.x, wy - jc.y);
-            if (d < 2.1) {
-              const p = 1 - d / 2.1;
+            if (d < rad) {
+              const p = 1 - d / rad;
               const i = this.idx(gx, gy);
-              const val = 6.0 * p * p;
+              const val = peak * p * p;
               if (val > this.junctionCenterCost[i]) this.junctionCenterCost[i] = val;
+              const fv = 1.0 + (fMul - 1.0) * p * p;
+              if (fv > this.junctionFlowFactor[i]) this.junctionFlowFactor[i] = fv;
             }
           }
         }
@@ -297,16 +321,23 @@ export class CostMap {
     if (this.roadIsTwoWay[i] === 1) {
       const fx = Math.cos(heading);
       const fy = Math.sin(heading);
-      const proj = fx * this.roadDirX[i] + fy * this.roadDirY[i];
+      const rdx = this.roadDirX[i];
+      const rdy = this.roadDirY[i];
+      const proj = fx * rdx + fy * rdy;
       const absProj = Math.abs(proj);
-      const perpPenalty = (1 - absProj) * (1 - absProj) * 14.0;
-      cost += this.roadDividerPenalty[i] + perpPenalty;
+      const perpPenalty = (1 - absProj) * 28.0;
+      const cx = (gx + 0.5) * this.cellSize;
+      const cy = (gy + 0.5) * this.cellSize;
+      const rx = -rdy;
+      const ry = rdx;
+      const signedOff = this.roadSignedOffset[i] + (x - cx) * rx + (y - cy) * ry;
+      const divPen = Math.abs(signedOff) < 0.72 ? (this.roadIsSolid[i] ? 28.0 : 5.5) : 0;
+      cost += divPen + perpPenalty;
 
       const alignFade = clamp(absProj / 0.35, 0, 1);
       if (alignFade > 0.01) {
         const desiredSign = proj >= 0 ? 1 : -1;
         const hw = this.roadHalfWidth[i];
-        const signedOff = this.roadSignedOffset[i];
         let dirCost = 0;
 
         if (this.roadLanesPerDir[i] >= 2) {
@@ -314,20 +345,20 @@ export class CostMap {
           const c1 = desiredSign * hw * 0.25;
           const c2 = desiredSign * hw * 0.75;
           const err = Math.min(Math.abs(signedOff - c1), Math.abs(signedOff - c2));
-          dirCost = Math.min(4.8, 0.9 * err * err);
+          dirCost = Math.min(16.0, 2.6 * err * err);
           // Mild ripple on dashed white separator between same-direction lanes
-          if (signedOff * desiredSign > 0 && Math.abs(Math.abs(signedOff) - hw * 0.5) < 0.45) {
-            dirCost += 1.8;
+          if (signedOff * desiredSign > 0 && Math.abs(Math.abs(signedOff) - hw * 0.5) < 0.52) {
+            dirCost += 3.2;
           }
         } else {
           const desiredOff = desiredSign * hw * 0.5;
           const err = signedOff - desiredOff;
-          dirCost = Math.min(6.0, 0.85 * err * err);
+          dirCost = Math.min(18.0, 2.8 * err * err);
         }
 
         // Strong everyday wrong-way penalty (still overridden when a stalled car forces bypass!)
         if (signedOff * desiredSign < -0.35) {
-          dirCost += 44.0 + 2.2 * Math.abs(signedOff);
+          dirCost += 68.0 + 3.0 * Math.abs(signedOff);
         }
         cost += dirCost * alignFade;
       }
@@ -335,16 +366,73 @@ export class CostMap {
     return cost;
   }
 
+  sampleLaneInfo(x, y, heading, out) {
+    const gx = clamp(Math.floor(x / this.cellSize), 0, this.gridW - 1);
+    const gy = clamp(Math.floor(y / this.cellSize), 0, this.gridH - 1);
+    const i = this.idx(gx, gy);
+    if (!this.walkable[i] || this.isOpenZone[i] || this.roadIsTwoWay[i] !== 1) {
+      out.onRoad = false;
+      return out;
+    }
+    const rdx = this.roadDirX[i];
+    const rdy = this.roadDirY[i];
+    const cx = (gx + 0.5) * this.cellSize;
+    const cy = (gy + 0.5) * this.cellSize;
+    const rx = -rdy;
+    const ry = rdx;
+    const proj = Math.cos(heading) * rdx + Math.sin(heading) * rdy;
+    const desiredSign = proj >= 0 ? 1 : -1;
+    const hw = this.roadHalfWidth[i];
+    const signedOff = this.roadSignedOffset[i] + (x - cx) * rx + (y - cy) * ry;
+    const lpd = this.roadLanesPerDir[i];
+    const innerOff = desiredSign * hw * 0.25;
+    const outerOff = desiredSign * hw * 0.75;
+    let targetOff;
+    if (lpd >= 2) {
+      targetOff = Math.abs(signedOff - innerOff) <= Math.abs(signedOff - outerOff) ? innerOff : outerOff;
+    } else {
+      targetOff = desiredSign * hw * 0.5;
+    }
+
+    out.onRoad = true;
+    out.dirX = rdx * desiredSign;
+    out.dirY = rdy * desiredSign;
+    out.absProj = Math.abs(proj);
+    out.signedOff = signedOff;
+    out.halfWidth = hw;
+    out.lanesPerDir = lpd;
+    out.desiredSign = desiredSign;
+    out.isSolid = this.roadIsSolid[i] === 1;
+    out.laneErr = (signedOff - targetOff) * desiredSign;
+    out.innerOff = innerOff;
+    out.outerOff = outerOff;
+    return out;
+  }
+
   getDirectedStepFactor(gx, gy, moveDx, moveDy) {
     if (!this.inBounds(gx, gy)) return 1.0;
     const i = this.idx(gx, gy);
-    if (this.roadIsTwoWay[i] !== 1) return 1.0;
+    const factor = this.junctionFlowFactor[i];
+    if (this.roadIsTwoWay[i] !== 1) return factor;
+    if (Math.abs(this.roadSignedOffset[i]) < 0.85) {
+      return factor * (this.roadIsSolid[i] ? 22.0 : 12.0); // Avoid crossing centerlines mid-block
+    }
     const proj = moveDx * this.roadDirX[i] + moveDy * this.roadDirY[i];
-    if (Math.abs(proj) < 0.25) return 1.25;
-    const signedSide = this.roadSignedOffset[i] * (proj >= 0 ? 1 : -1);
-    if (signedSide < -0.45) return 4.5; // Strongly discourage wrong-way macro routing
-    if (Math.abs(this.roadSignedOffset[i]) < 0.65) return 1.8; // Avoid riding center divider
-    return 1.0;
+    if (Math.abs(proj) < 0.25) return factor * 3.5;
+    const desiredSign = proj >= 0 ? 1 : -1;
+    const signedOff = this.roadSignedOffset[i];
+    const signedSide = signedOff * desiredSign;
+    if (signedSide < -0.45) return factor * 8.5; // Strongly discourage wrong-way macro routing
+    const hw = this.roadHalfWidth[i];
+    let err;
+    if (this.roadLanesPerDir[i] >= 2) {
+      const c1 = desiredSign * hw * 0.25;
+      const c2 = desiredSign * hw * 0.75;
+      err = Math.min(Math.abs(signedOff - c1), Math.abs(signedOff - c2));
+    } else {
+      err = Math.abs(signedOff - desiredSign * hw * 0.5);
+    }
+    return factor * (1.0 + Math.min(0.28, 0.14 * err * err));
   }
 
   isWrongWay(x, y, heading) {
@@ -352,10 +440,15 @@ export class CostMap {
     const gy = clamp(Math.floor(y / this.cellSize), 0, this.gridH - 1);
     const i = this.idx(gx, gy);
     if (!this.walkable[i] || this.roadIsTwoWay[i] !== 1) return false;
-    const proj = Math.cos(heading) * this.roadDirX[i] + Math.sin(heading) * this.roadDirY[i];
+    const rdx = this.roadDirX[i];
+    const rdy = this.roadDirY[i];
+    const proj = Math.cos(heading) * rdx + Math.sin(heading) * rdy;
     if (Math.abs(proj) < 0.3) return false;
+    const cx = (gx + 0.5) * this.cellSize;
+    const cy = (gy + 0.5) * this.cellSize;
+    const signedOff = this.roadSignedOffset[i] + (x - cx) * -rdy + (y - cy) * rdx;
     const desiredSign = proj >= 0 ? 1 : -1;
-    return this.roadSignedOffset[i] * desiredSign < -0.6;
+    return signedOff * desiredSign < -0.6;
   }
 
   getNearestWalkable(x, y, maxRadius = 10) {

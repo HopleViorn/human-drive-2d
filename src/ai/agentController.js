@@ -159,15 +159,34 @@ export class AgentController {
     }
 
     let waitingFastTraffic = false;
+    let waitingSameDirQueue = false;
     let hasNearbySlowObs = false;
+    const fx = Math.cos(this.vehicle.theta);
+    const fy = Math.sin(this.vehicle.theta);
     const perceived = this.lastPerception.vehicles;
     for (let i = 0; i < perceived.length; i++) {
       const v = perceived[i];
-      const d = Math.hypot(v.x - this.vehicle.x, v.y - this.vehicle.y);
+      const dx = v.x - this.vehicle.x;
+      const dy = v.y - this.vehicle.y;
+      const d = Math.hypot(dx, dy);
       if (d < 13.5) {
         if (!v.isStalled && v.v > 2.2) waitingFastTraffic = true;
         else hasNearbySlowObs = true;
       }
+      if (!v.isStalled && d < 12.5) {
+        const along = dx * fx + dy * fy;
+        const lat = Math.abs(-dx * fy + dy * fx);
+        const headingDot = fx * Math.cos(v.theta) + fy * Math.sin(v.theta);
+        if (along > 0.5 && along < 11.5 && lat < 2.2 && headingDot > 0.45) {
+          waitingSameDirQueue = true;
+        }
+      }
+    }
+
+    if (waitingSameDirQueue) {
+      this.progressAnchor.t += dt;
+      this.stuckTotalSec = 0;
+      return;
     }
 
     if (this.vehicle.v < 1.35) {
@@ -176,7 +195,7 @@ export class AgentController {
     }
 
     const stuckDur = simTime - this.progressAnchor.t;
-    if (stuckDur > 3.8 && !waitingFastTraffic && (hasNearbySlowObs || costmap.sampleWallDist(this.vehicle.x, this.vehicle.y) < 2.2)) {
+    if (stuckDur > 4.6 && !waitingFastTraffic && (hasNearbySlowObs || costmap.sampleWallDist(this.vehicle.x, this.vehicle.y) < 2.2)) {
       const staticObs = [];
       for (let i = 0; i < stalledCars.length; i++) staticObs.push(stalledCars[i]);
       for (let i = 0; i < allVehicles.length; i++) {
@@ -217,7 +236,8 @@ export class AgentController {
       this.vehicle,
       allVehicles,
       stalledCars,
-      this.driverParams
+      this.driverParams,
+      trafficLights
     );
 
     this.activeStopLines = trafficLights
@@ -225,6 +245,14 @@ export class AgentController {
       : [];
 
     // Check whether a stationary stalled car blocks our lane ahead
+    const lInfo = costmap.sampleLaneInfo
+      ? costmap.sampleLaneInfo(this.vehicle.x, this.vehicle.y, this.vehicle.theta, {})
+      : null;
+    const isMultiLane = Boolean(lInfo && lInfo.onRoad && lInfo.lanesPerDir >= 2);
+    const minAlong = isMultiLane ? -2.5 : -6.5;
+    const maxAlong = isMultiLane ? 22.0 : 24.0;
+    const maxLat = isMultiLane ? 2.25 : 5.0;
+
     let stalledAhead = false;
     const fx = Math.cos(this.vehicle.theta);
     const fy = Math.sin(this.vehicle.theta);
@@ -236,11 +264,14 @@ export class AgentController {
       const dy = o.y - this.vehicle.y;
       const along = dx * fx + dy * fy;
       const lat = Math.abs(-dx * fy + dy * fx);
-      if (along > -4.5 && along < 24.0 && lat < 4.8) {
+      if (along > minAlong && along < maxAlong && lat < maxLat) {
         stalledAhead = true;
         break;
       }
     }
+
+    // On 4-lane boulevards, stay on the legal side of the double-yellow and change to the open parallel lane
+    const allowOncomingBorrow = stalledAhead && !isMultiLane;
 
     // Detect if queued at a red light OR queued behind another car waiting at red
     let waitingRed = false;
@@ -299,6 +330,8 @@ export class AgentController {
         exportSamples,
         activeStopLines: this.activeStopLines,
         stalledAhead,
+        allowOncomingBorrow,
+        planDt,
         trafficLights,
       }
     );
@@ -370,8 +403,14 @@ export class AgentController {
         const oOff = other.circleOffset !== undefined ? other.circleOffset : VEHICLE_PARAMS.circleOffset;
         const oRad = other.circleRadius !== undefined ? other.circleRadius : VEHICLE_PARAMS.circleRadius;
 
-        // Smooth car-following cap strictly for moving vehicles ahead
-        if (!other.isStalled && along > 1.5 && along < 4.8 + v * 0.42 && Math.abs(lat) < 2.15) {
+        // Smooth car-following cap strictly for same-direction moving vehicles ahead
+        if (
+          !other.isStalled &&
+          along > 1.5 &&
+          along < 4.8 + v * 0.42 &&
+          Math.abs(lat) < 1.95 &&
+          fx * oCos + fy * oSin > 0.45
+        ) {
           const vClose = v - (ovx * fx + ovy * fy);
           if (vClose > 0.4) {
             const cap = clamp(-2.2 - vClose * 1.4, VEHICLE_PARAMS.maxBrake, -1.8);

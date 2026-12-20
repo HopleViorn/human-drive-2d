@@ -66,7 +66,7 @@ export class TrafficLightManager {
         const dy = vy - app.y;
         const s0 = dx * app.nx + dy * app.ny;
         // Exempt if already past stop line into junction, or far away
-        if (s0 > 0.5 || s0 < -28.0) continue;
+        if (s0 > 0.5 || s0 < -32.0) continue;
 
         const lat0 = Math.abs(-dx * app.ny + dy * app.nx);
         if (lat0 > app.halfWidth + 1.2) continue;
@@ -103,12 +103,34 @@ export class TrafficLightManager {
       if (s > -2.0) {
         const base = sl.color === 'red' ? 1100.0 : 420.0;
         total += ruleWeight * base * (1.0 + Math.max(0, s + 2.0) * 0.5);
-      } else if (s > -6.5) {
-        const vAllow = Math.max(0, (-2.0 - s) * 1.4);
-        const excess = Math.max(0, v - vAllow);
-        total += ruleWeight * 4.5 * excess * excess;
+      } else if (s > -18.5) {
+        const distToStop = Math.max(0, -2.1 - s);
+        const vAllow = Math.sqrt(2.0 * 2.0 * distToStop);
+        if (v > vAllow + 0.25) {
+          const ex = v - (vAllow + 0.25);
+          total += ruleWeight * 8.0 * ex * ex;
+        }
       }
     }
     return total;
+  }
+
+  isPointAtGreenIntersection(x, y, ego, simTime) {
+    if (!this.enabled || this.lights.length === 0) return false;
+    const fx = Math.cos(ego.theta);
+    const fy = Math.sin(ego.theta);
+    for (let i = 0; i < this.lights.length; i++) {
+      const light = this.lights[i];
+      const pdx = x - light.x;
+      const pdy = y - light.y;
+      if (pdx * pdx + pdy * pdy > 17 * 17) continue;
+      const edx = ego.x - light.x;
+      const edy = ego.y - light.y;
+      if (edx * edx + edy * edy > 34 * 34) continue;
+      const state = this.getLightState(light, simTime);
+      if (Math.abs(fx) > 0.65 && state.ew === 'green') return true;
+      if (Math.abs(fy) > 0.65 && state.ns === 'green') return true;
+    }
+    return false;
   }
 }

@@ -30,6 +30,21 @@ export class MPPIPlanner {
     this.lastSamples = [];
     this.lastBestTraj = [];
     this.lastMode = 'MPPI 巡航';
+    this.lastSteerRate = 0;
+    this._laneInfo = {
+      onRoad: false,
+      dirX: 1,
+      dirY: 0,
+      absProj: 0,
+      signedOff: 0,
+      halfWidth: 5.7,
+      lanesPerDir: 1,
+      desiredSign: 1,
+      isSolid: false,
+      laneErr: 0,
+      innerOff: 0,
+      outerOff: 0,
+    };
     this._dsfOut = { cost: 0, hardCollision: false, phantomHit: 0, dynamicRisk: 0 };
     this._state = {
       x: 0,
@@ -52,20 +67,180 @@ export class MPPIPlanner {
     this.lastSamples = [];
     this.lastBestTraj = [];
     this.lastMode = 'MPPI 巡航';
+    this.lastSteerRate = 0;
   }
 
-  shiftWarmStart() {
+  shiftWarmStart(planDt = 0.0667) {
+    const frac = clamp(planDt / this.dt, 0, 1);
+    const inv = 1 - frac;
     for (let t = 0; t < this.T - 1; t++) {
-      this.uAccel[t] = this.uAccel[t + 1];
-      this.uSteer[t] = this.uSteer[t + 1];
+      this.uAccel[t] = this.uAccel[t] * inv + this.uAccel[t + 1] * frac;
+      this.uSteer[t] = this.uSteer[t] * inv + this.uSteer[t + 1] * frac;
     }
-    this.uAccel[this.T - 1] *= 0.5;
-    this.uSteer[this.T - 1] *= 0.3;
+    this.uAccel[this.T - 1] *= 1 - 0.5 * frac;
+    this.uSteer[this.T - 1] *= 1 - 0.7 * frac;
   }
 
-  seedStructuredCandidates(ego, allowReverse, localTarget = null) {
+  rolloutGuidedSeed(k, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, opts) {
+    const s = this._state;
+    s.x = ego.x;
+    s.y = ego.y;
+    s.theta = ego.theta;
+    s.v = ego.v;
+    s.delta = ego.delta;
+    s.a = ego.a;
+    s.prevA = ego.prevA;
+    s.wheelbase = ego.wheelbase;
+
+    const T = this.T;
+    const dt = this.dt;
+    const base = k * T;
+    const speedScale = opts.speedScale !== undefined ? opts.speedScale : 1.0;
+    const maxAccelCap = opts.maxAccelCap !== undefined ? opts.maxAccelCap : VEHICLE_PARAMS.maxAccel;
+    const brakeOverride = opts.brakeOverride !== undefined ? opts.brakeOverride : null;
+    const latMode = opts.latMode || 'keep';
+    const latOffset = opts.latOffset || 0;
+    const useUndir = Boolean(opts.useUndir);
+    const pullOut = Boolean(opts.pullOut);
+    const targetSpeed = driverParams.targetSpeed;
+    const maxLatAccel = driverParams.maxLatAccel || 3.5;
+    const ruleW = driverParams.ruleWeight;
+    const hasLaneFn = Boolean(costmap && costmap.sampleLaneInfo);
+    const laneInfo = this._laneInfo;
+
+    for (let t = 0; t < T; t++) {
+      const cosT = Math.cos(s.theta);
+      const sinT = Math.sin(s.theta);
+      const lookL = clamp(2.8 + 0.52 * Math.max(0, s.v), 2.8, 6.8);
+      const g = flowField.sampleGradient(s.x + cosT * lookL, s.y + sinT * lookL, useUndir);
+      let desiredTheta = Math.atan2(g.y, g.x);
+
+      if (hasLaneFn) {
+        costmap.sampleLaneInfo(s.x, s.y, s.theta, laneInfo);
+        if (laneInfo.onRoad && laneInfo.absProj > 0.35) {
+          const ds = laneInfo.desiredSign;
+          const hw = laneInfo.halfWidth;
+          let targetOff;
+          if (laneInfo.lanesPerDir >= 2) {
+            if (latMode === 'inner' || latMode === 'wideLeft') targetOff = laneInfo.innerOff;
+            else if (latMode === 'outer') targetOff = laneInfo.outerOff;
+            else {
+              targetOff = Math.abs(laneInfo.signedOff - laneInfo.innerOff) <= Math.abs(laneInfo.signedOff - laneInfo.outerOff)
+                ? laneInfo.innerOff
+                : laneInfo.outerOff;
+            }
+          } else {
+            const centerOff = ds * hw * 0.5;
+            if (latMode === 'inner') targetOff = centerOff - ds * latOffset;
+            else if (latMode === 'outer') targetOff = centerOff + ds * latOffset;
+            else if (latMode === 'wideLeft') targetOff = -ds * hw * 0.5;
+            else targetOff = centerOff;
+          }
+
+          // Positive eLat => vehicle is to the right of target center => steer LEFT (negative delta)
+          const eLat = (laneInfo.signedOff - targetOff) * ds;
+          const laneTheta = Math.atan2(laneInfo.dirY, laneInfo.dirX);
+          const turnFade = latMode === 'wideLeft' ? 1.0 : clamp((0.55 - Math.abs(angleDiff(desiredTheta, laneTheta))) / 0.25, 0, 1);
+          if (turnFade > 0.01) {
+            const alignFade = clamp((laneInfo.absProj - 0.35) / 0.4, 0, 1) * turnFade;
+            const stanley = pullOut
+              ? Math.atan2(-1.45 * eLat, Math.max(2.0, Math.max(0, s.v)))
+              : Math.atan2(-0.72 * eLat, Math.max(4.0, Math.max(0, s.v)));
+            const blendTheta = laneTheta + stanley;
+            desiredTheta = desiredTheta + angleDiff(blendTheta, desiredTheta) * alignFade;
+          }
+        }
+      }
+
+      const deltaRef = clamp(
+        angleDiff(desiredTheta, s.theta) * (pullOut ? 1.25 : 0.95),
+        -VEHICLE_PARAMS.maxSteer,
+        VEHICLE_PARAMS.maxSteer
+      );
+      const srCmd = clamp(
+        (deltaRef - s.delta) / (pullOut ? 0.24 : 0.38),
+        -VEHICLE_PARAMS.maxSteerRate,
+        VEHICLE_PARAMS.maxSteerRate
+      );
+
+      let aCmd;
+      if (brakeOverride !== null) {
+        aCmd = brakeOverride;
+      } else {
+        const curv = Math.abs(Math.tan(deltaRef)) / s.wheelbase;
+        const vCurv = Math.sqrt(maxLatAccel / Math.max(curv, 0.01));
+        let vRef = Math.min(targetSpeed * speedScale, vCurv);
+
+        if (ruleW >= 0.55 && activeStopLines && activeStopLines.length > 0) {
+          for (let i = 0; i < activeStopLines.length; i++) {
+            const sl = activeStopLines[i];
+            const dx = s.x - sl.x;
+            const dy = s.y - sl.y;
+            const lat = Math.abs(-dx * sl.ny + dy * sl.nx);
+            if (lat > sl.halfWidth + 1.4) continue;
+            const sLine = dx * sl.nx + dy * sl.ny;
+            if (sLine < 0.5) {
+              const vStop = Math.sqrt(2.0 * 1.9 * Math.max(0, -2.2 - sLine));
+              if (vStop < vRef) vRef = vStop;
+            }
+          }
+        }
+
+        if (preparedObs && preparedObs.length > 0) {
+          const tNow = t * dt;
+          for (let i = 0; i < preparedObs.length; i++) {
+            const o = preparedObs[i];
+            if (!o.isSameDir || o.isStalled || o.isPhantom) continue;
+            const ox = o.x + o.vx * tNow;
+            const oy = o.y + o.vy * tNow;
+            const dx = ox - s.x;
+            const dy = oy - s.y;
+            const along = dx * cosT + dy * sinT;
+            const lat = -dx * sinT + dy * cosT;
+            if (along > 0.5 && along < 24.0 && Math.abs(lat) < 2.2) {
+              const vLeadSafe = Math.max(0, o.v + (along - 4.4 - 2.6) / 1.25);
+              if (vLeadSafe < vRef) vRef = vLeadSafe;
+            }
+          }
+        }
+
+        aCmd = clamp((vRef - s.v) * 1.45, VEHICLE_PARAMS.maxBrake, maxAccelCap);
+        if (pullOut && Math.abs(deltaRef - s.delta) > 0.18 && s.v < 3.5) {
+          aCmd = Math.min(aCmd, 0.5);
+        }
+      }
+
+      this.candAccel[base + t] = aCmd;
+      this.candSteer[base + t] = srCmd;
+      stepKinematics(s, aCmd, srCmd, dt, VEHICLE_PARAMS, false, targetSpeed + 1.5, false);
+    }
+  }
+
+  seedConstantCandidate(k, egoDelta, accel, targetDelta) {
+    const base = k * this.T;
+    let curDelta = egoDelta;
+    for (let t = 0; t < this.T; t++) {
+      this.candAccel[base + t] = accel;
+      const sr = clamp((targetDelta - curDelta) / 0.36, -VEHICLE_PARAMS.maxSteerRate, VEHICLE_PARAMS.maxSteerRate);
+      this.candSteer[base + t] = sr;
+      curDelta = clamp(curDelta + sr * this.dt, -VEHICLE_PARAMS.maxSteer, VEHICLE_PARAMS.maxSteer);
+    }
+  }
+
+  seedStructuredCandidates(ego, flowField, costmap, preparedObs, activeStopLines, driverParams, allowReverse, localTarget, allowOncomingBorrow) {
     const egoDelta = ego.delta;
-    let guidedSeed = { a: -0.8, targetDelta: -0.58 };
+
+    // 0-7: Informed closed-loop Ackermann rollouts following FlowField + Lane + Traffic Lights + IDM
+    this.rolloutGuidedSeed(0, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, { latMode: 'keep', speedScale: 1.0 });
+    this.rolloutGuidedSeed(1, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, { latMode: 'keep', speedScale: 0.72 });
+    this.rolloutGuidedSeed(2, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, { latMode: 'keep', brakeOverride: -2.4 });
+    this.rolloutGuidedSeed(3, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, { latMode: 'keep', brakeOverride: -5.6 });
+    this.rolloutGuidedSeed(4, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, { latMode: 'inner', latOffset: 2.6, speedScale: 0.95 });
+    this.rolloutGuidedSeed(5, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, { latMode: 'outer', latOffset: 1.6, speedScale: 0.95 });
+    this.rolloutGuidedSeed(6, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, { latMode: 'wideLeft', latOffset: 5.5, speedScale: allowOncomingBorrow ? 0.80 : 0.65, maxAccelCap: 2.2, useUndir: allowOncomingBorrow, pullOut: true });
+    this.rolloutGuidedSeed(7, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, { latMode: 'keep', speedScale: 1.06, maxAccelCap: 3.2 });
+
+    // 8: Guided Hybrid A* recovery arc (if active) else S-curve gentle-accel left pull-out
     if (localTarget) {
       const segDir = allowReverse ? -1 : 1;
       const L = ego.wheelbase || VEHICLE_PARAMS.wheelbase;
@@ -84,34 +259,33 @@ export class MPPIPlanner {
         -VEHICLE_PARAMS.maxSteer,
         VEHICLE_PARAMS.maxSteer
       );
-      guidedSeed = { a: allowReverse ? -1.7 : 2.0, targetDelta: guidedDelta };
-    }
-
-    const specs = [
-      { a: 0.9, targetDelta: egoDelta },        // 0: keep heading cruise
-      { a: -2.0, targetDelta: egoDelta },       // 1: gentle brake
-      { a: -5.8, targetDelta: egoDelta * 0.5 }, // 2: hard brake
-      { a: 1.4, targetDelta: 0.0 },             // 3: straighten & accelerate
-      { a: 0.4, targetDelta: -0.22 },           // 4: gentle left
-      { a: 0.4, targetDelta: 0.22 },            // 5: gentle right
-      { a: 0.0, targetDelta: -0.44 },           // 6: medium left
-      { a: 0.0, targetDelta: 0.44 },            // 7: medium right
-      guidedSeed,                               // 8: sharp left OR guided Hybrid A* recovery arc
-      { a: allowReverse ? -1.6 : -0.8, targetDelta: allowReverse ? -0.54 : 0.58 },   // 9: rev left or sharp right
-      { a: allowReverse ? -1.6 : -3.2, targetDelta: allowReverse ? 0.0 : -0.45 },    // 10: rev straight or brake+left
-      { a: allowReverse ? -1.6 : -7.0, targetDelta: allowReverse ? 0.54 : 0.0 },     // 11: rev right or straight stop
-    ];
-
-    for (let k = 0; k < this.seedCount; k++) {
-      const spec = specs[k];
-      const base = k * this.T;
+      this.seedConstantCandidate(8, egoDelta, allowReverse ? -1.7 : 2.0, guidedDelta);
+    } else {
+      const base8 = 8 * this.T;
       let curDelta = egoDelta;
       for (let t = 0; t < this.T; t++) {
-        this.candAccel[base + t] = spec.a;
-        const sr = clamp((spec.targetDelta - curDelta) / 0.36, -VEHICLE_PARAMS.maxSteerRate, VEHICLE_PARAMS.maxSteerRate);
-        this.candSteer[base + t] = sr;
+        const targetDelta = t < 8 ? -0.56 : 0.26;
+        const a = t < 3 ? 0.6 : t < 8 ? 1.7 : 1.5;
+        this.candAccel[base8 + t] = a;
+        const sr = clamp((targetDelta - curDelta) / 0.24, -VEHICLE_PARAMS.maxSteerRate, VEHICLE_PARAMS.maxSteerRate);
+        this.candSteer[base8 + t] = sr;
         curDelta = clamp(curDelta + sr * this.dt, -VEHICLE_PARAMS.maxSteer, VEHICLE_PARAMS.maxSteer);
       }
+    }
+
+    // 9: Warm-start smooth hold (or Reverse-Left if reverse cusp active)
+    if (allowReverse) {
+      this.seedConstantCandidate(9, egoDelta, -1.6, -0.54);
+      this.seedConstantCandidate(10, egoDelta, -1.6, 0.0);
+      this.seedConstantCandidate(11, egoDelta, -1.6, 0.54);
+    } else {
+      const base9 = 9 * this.T;
+      for (let t = 0; t < this.T; t++) {
+        this.candAccel[base9 + t] = this.uAccel[t];
+        this.candSteer[base9 + t] = this.uSteer[t];
+      }
+      this.seedConstantCandidate(10, egoDelta, -3.2, -0.45);
+      this.seedConstantCandidate(11, egoDelta, -7.0, 0.0);
     }
   }
 
@@ -122,7 +296,7 @@ export class MPPIPlanner {
       const base = k * T;
       let ea = 0;
       let es = 0;
-      const spreadScale = k > K - 18 ? 1.55 : 1.0; // wider exploratory tail
+      const spreadScale = k > K - 18 ? 1.8 : 1.0; // wider exploratory tail
       for (let t = 0; t < T; t++) {
         ea = arAlpha * ea + randn(this.rng) * scale;
         es = arAlpha * es + randn(this.rng) * scale;
@@ -132,7 +306,7 @@ export class MPPIPlanner {
     }
   }
 
-  evaluateSequence(ego, accelArr, steerArr, offset, flowField, costmap, preparedObs, driverParams, outX, outY, outOffset, startDist, allowReverse, localTarget, patienceRelief = 0, activeStopLines = null, stalledAhead = false, trafficLights = null) {
+  evaluateSequence(ego, accelArr, steerArr, offset, flowField, costmap, preparedObs, driverParams, outX, outY, outOffset, startDist, allowReverse, localTarget, patienceRelief = 0, activeStopLines = null, allowOncomingBorrow = false, trafficLights = null) {
     const s = this._state;
     s.x = ego.x;
     s.y = ego.y;
@@ -161,8 +335,8 @@ export class MPPIPlanner {
     let hadCollision = false;
     let borrowedLane = false;
 
-    const effRuleW = stalledAhead
-      ? ruleW * clamp(0.14 - 0.05 * patienceRelief, 0.08, 0.16)
+    const effRuleW = allowOncomingBorrow
+      ? ruleW * clamp(0.06 - 0.02 * patienceRelief, 0.03, 0.07)
       : ruleW;
 
     const useLocalTarget = Boolean(localTarget);
@@ -184,11 +358,11 @@ export class MPPIPlanner {
         hadCollision = true;
       } else {
         const sc = costmap.sampleSoftCost(s.x, s.y, s.theta);
-        cost += effRuleW * sc * (allowReverse ? 0.12 : 0.42);
-        if (sc > 24.0 && wd > 1.8) borrowedLane = true;
+        cost += effRuleW * sc * (allowReverse ? 0.12 : 0.78);
+        if (sc > 38.0 && wd > 1.8) borrowedLane = true;
       }
 
-      // 1b. Non-rail traffic-light stop-line soft barrier (NEVER discounted by stalledAhead!)
+      // 1b. Non-rail traffic-light stop-line soft barrier (NEVER discounted by allowOncomingBorrow!)
       if (trafficLights && activeStopLines && activeStopLines.length > 0) {
         const stopCost = trafficLights.evaluateStopLinesAtStep(s.x, s.y, s.v, activeStopLines, ruleW);
         if (stopCost > 0) {
@@ -231,7 +405,11 @@ export class MPPIPlanner {
       // 5. Comfort (relaxed during tight Hybrid A* recovery so driver willingly uses full-lock steering)
       const effComfortW = useLocalTarget ? comfortW * 0.22 : comfortW;
       const da = s.a - prevA;
-      cost += effComfortW * (0.35 * aCmd * aCmd + 1.35 * da * da + 1.65 * srCmd * srCmd + 0.32 * s.latAcc * s.latAcc);
+      cost += effComfortW * (0.35 * aCmd * aCmd + 1.35 * da * da + 2.35 * srCmd * srCmd + 0.32 * s.latAcc * s.latAcc);
+      if (t === 0) {
+        const dsr = srCmd - this.lastSteerRate;
+        cost += effComfortW * 3.6 * dsr * dsr;
+      }
 
       // 6. Intermediate mild progress nudge (undirected channel while bypassing a stalled car)
       if ((t & 3) === 3 && t < T - 1) {
@@ -240,7 +418,7 @@ export class MPPIPlanner {
           cost += (ld - localStartDist) * 2.2;
         } else {
           const fd =
-            stalledAhead && flowField.sampleUndirectedDist
+            allowOncomingBorrow && flowField.sampleUndirectedDist
               ? flowField.sampleUndirectedDist(s.x, s.y)
               : flowField.sampleDist(s.x, s.y);
           cost += (fd - startDist) * 2.2;
@@ -257,7 +435,7 @@ export class MPPIPlanner {
       }
     } else {
       const endDist =
-        stalledAhead && flowField.sampleUndirectedDist
+        allowOncomingBorrow && flowField.sampleUndirectedDist
           ? flowField.sampleUndirectedDist(s.x, s.y)
           : flowField.sampleDist(s.x, s.y);
       cost += (endDist - startDist) * 26.0;
@@ -280,15 +458,27 @@ export class MPPIPlanner {
     const exportSamples = opts.exportSamples !== undefined ? Boolean(opts.exportSamples) : true;
     const activeStopLines = opts.activeStopLines || null;
     const stalledAhead = Boolean(opts.stalledAhead);
+    const allowOncomingBorrow = opts.allowOncomingBorrow !== undefined ? Boolean(opts.allowOncomingBorrow) : stalledAhead;
     const trafficLights = opts.trafficLights || null;
+    const planDt = opts.planDt !== undefined ? opts.planDt : 0.0667;
 
-    this.shiftWarmStart();
-    this.seedStructuredCandidates(ego, allowReverse, localTarget);
-    this.sampleColoredNoiseCandidates(2.1, 0.56);
-
+    this.shiftWarmStart(planDt);
     const preparedObs = preparePredictedObstacles(allObstacles, patienceRelief, ego, costmap);
+    this.seedStructuredCandidates(
+      ego,
+      flowField,
+      costmap,
+      preparedObs,
+      activeStopLines,
+      driverParams,
+      allowReverse,
+      localTarget,
+      allowOncomingBorrow
+    );
+    this.sampleColoredNoiseCandidates(1.55, 0.28);
+
     const startDist =
-      stalledAhead && !localTarget && flowField.sampleUndirectedDist
+      allowOncomingBorrow && !localTarget && flowField.sampleUndirectedDist
         ? flowField.sampleUndirectedDist(ego.x, ego.y)
         : flowField.sampleDist(ego.x, ego.y);
 
@@ -315,7 +505,7 @@ export class MPPIPlanner {
         localTarget,
         patienceRelief,
         activeStopLines,
-        stalledAhead,
+        allowOncomingBorrow,
         trafficLights
       );
       this.costs[k] = res.cost;
@@ -385,7 +575,7 @@ export class MPPIPlanner {
       localTarget,
       patienceRelief,
       activeStopLines,
-      stalledAhead,
+      allowOncomingBorrow,
       trafficLights
     );
 
@@ -450,6 +640,7 @@ export class MPPIPlanner {
     this.lastSamples = samples;
     this.lastBestTraj = chosenTraj;
     this.lastMode = mode;
+    this.lastSteerRate = this.uSteer[0];
 
     const computeMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
     return {
