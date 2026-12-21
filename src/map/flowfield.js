@@ -70,24 +70,83 @@ class MinHeap {
   }
 }
 
+function allocFloat32(len, useShared) {
+  if (useShared && typeof SharedArrayBuffer !== 'undefined') {
+    return new Float32Array(new SharedArrayBuffer(len * 4));
+  }
+  return new Float32Array(len);
+}
+
+export function flowFieldCacheKey(goalX, goalY, goalRadius = 4.5) {
+  return `${Math.round(goalX)},${Math.round(goalY)},${Math.round(goalRadius * 10)}`;
+}
+
 export class FlowField {
-  constructor(costmap, goalX, goalY, goalRadius = 4.0) {
+  constructor(costmap, goalX, goalY, goalRadius = 4.0, options = {}) {
     this.costmap = costmap;
+    if (options && options.hydrated) {
+      const d = options.hydrated;
+      this.gridW = d.gridW;
+      this.gridH = d.gridH;
+      this.cellSize = d.cellSize;
+      this.goalX = d.goalX;
+      this.goalY = d.goalY;
+      this.goalRadius = d.goalRadius;
+      this.dist = d.dist;
+      this.undirDist = d.undirDist;
+      this.gradX = d.gradX;
+      this.gradY = d.gradY;
+      this.undirGradX = d.undirGradX;
+      this.undirGradY = d.undirGradY;
+      this.maxFiniteDist = d.maxFiniteDist;
+      this.maxFiniteUndirDist = d.maxFiniteUndirDist;
+      return;
+    }
+
     this.gridW = costmap.gridW;
     this.gridH = costmap.gridH;
     this.cellSize = costmap.cellSize;
     this.goalX = goalX;
     this.goalY = goalY;
     this.goalRadius = goalRadius;
-    this.dist = new Float32Array(this.gridW * this.gridH);
-    this.undirDist = new Float32Array(this.gridW * this.gridH);
-    this.gradX = new Float32Array(this.gridW * this.gridH);
-    this.gradY = new Float32Array(this.gridW * this.gridH);
-    this.undirGradX = new Float32Array(this.gridW * this.gridH);
-    this.undirGradY = new Float32Array(this.gridW * this.gridH);
+    const useShared = Boolean(
+      (options && options.useSharedBuffer !== undefined ? options.useSharedBuffer : costmap.useSharedBuffer) &&
+        typeof SharedArrayBuffer !== 'undefined'
+    );
+    const n = this.gridW * this.gridH;
+    this.dist = allocFloat32(n, useShared);
+    this.undirDist = allocFloat32(n, useShared);
+    this.gradX = allocFloat32(n, useShared);
+    this.gradY = allocFloat32(n, useShared);
+    this.undirGradX = allocFloat32(n, useShared);
+    this.undirGradY = allocFloat32(n, useShared);
     this.maxFiniteDist = 1;
     this.maxFiniteUndirDist = 1;
     this.compute();
+  }
+
+  serialize(cacheKey = null) {
+    return {
+      cacheKey: cacheKey || flowFieldCacheKey(this.goalX, this.goalY, this.goalRadius),
+      gridW: this.gridW,
+      gridH: this.gridH,
+      cellSize: this.cellSize,
+      goalX: this.goalX,
+      goalY: this.goalY,
+      goalRadius: this.goalRadius,
+      dist: this.dist,
+      undirDist: this.undirDist,
+      gradX: this.gradX,
+      gradY: this.gradY,
+      undirGradX: this.undirGradX,
+      undirGradY: this.undirGradY,
+      maxFiniteDist: this.maxFiniteDist,
+      maxFiniteUndirDist: this.maxFiniteUndirDist,
+    };
+  }
+
+  static fromSerialized(costmap, data) {
+    return new FlowField(costmap, data.goalX, data.goalY, data.goalRadius, { hydrated: data });
   }
 
   runDijkstra(distArr, useDirected) {
@@ -349,15 +408,24 @@ export function buildFlowField(costmap, goalX, goalY, goalRadius = 4.0) {
   return new FlowField(costmap, goalX, goalY, goalRadius);
 }
 
+export function registerCachedFlowField(costmap, key, ff) {
+  if (!costmap.flowFieldCache) {
+    costmap.flowFieldCache = new Map();
+  }
+  if (key) costmap.flowFieldCache.set(key, ff);
+  costmap.flowFieldCache.set(flowFieldCacheKey(ff.goalX, ff.goalY, ff.goalRadius), ff);
+  return ff;
+}
+
 export function getCachedFlowField(costmap, goalX, goalY, goalRadius = 4.5) {
   if (!costmap.flowFieldCache) {
     costmap.flowFieldCache = new Map();
   }
-  const key = `${Math.round(goalX)},${Math.round(goalY)},${Math.round(goalRadius * 10)}`;
+  const key = flowFieldCacheKey(goalX, goalY, goalRadius);
   let ff = costmap.flowFieldCache.get(key);
   if (!ff) {
     ff = new FlowField(costmap, goalX, goalY, goalRadius);
-    costmap.flowFieldCache.set(key, ff);
+    registerCachedFlowField(costmap, key, ff);
   }
   return ff;
 }

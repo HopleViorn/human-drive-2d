@@ -1,0 +1,504 @@
+import { CostMap } from '../map/costmap.js';
+import {
+  FlowField,
+  flowFieldCacheKey,
+  getCachedFlowField,
+  registerCachedFlowField,
+} from '../map/flowfield.js';
+import { TrafficLightManager } from '../sim/trafficLights.js';
+import { Vehicle } from '../sim/vehicle.js';
+import { AgentController } from '../ai/agentController.js';
+import { SpatialGrid } from '../core/spatialGrid.js';
+import { attachWorkerSelf } from './workerBridge.js';
+import {
+  VEH_STRIDE,
+  RES_STRIDE,
+  TRAJ_MAX_PTS,
+  TRAJ_STRIDE,
+  STALL_STRIDE,
+  MAX_STALLED,
+  FLAG_EGO,
+  FLAG_WAITING_RED,
+  FLAG_WRONG_WAY,
+  FLAG_ACTIVE,
+  FLAG_BORROWED_LANE,
+  FLAG_PHANTOM_ACTIVE,
+  modeToId,
+  createDynamicBuffers,
+  writeVehicleToBuf,
+  readVehicleFromBuf,
+} from './protocol.js';
+
+const idStrCache = ['ego'];
+function getCachedIdStr(num) {
+  let s = idStrCache[num];
+  if (s === undefined) {
+    s = num === 0 ? 'ego' : `agent-${num}`;
+    idStrCache[num] = s;
+  }
+  return s;
+}
+
+let workerId = 0;
+let useShared = false;
+let maxAgents = 256;
+let costmap = null;
+let trafficLights = null;
+let flowFields = new Map();
+let buffers = null;
+let spatialGrid = null;
+let vehicleProxies = [];
+let stalledProxies = [];
+const activeVehList = [];
+const activeStallList = [];
+const redWaitSet = new Set();
+const ownedAgents = new Map();
+let sortedOwned = [];
+
+function rebuildSortedOwned() {
+  sortedOwned = Array.from(ownedAgents.values()).sort((a, b) => a.slotIdx - b.slotIdx);
+}
+
+function allocProxies(count) {
+  vehicleProxies = new Array(count);
+  for (let i = 0; i < count; i++) {
+    vehicleProxies[i] = new Vehicle({ id: 'ego', maxTrail: 1 });
+  }
+  stalledProxies = new Array(MAX_STALLED);
+  for (let i = 0; i < MAX_STALLED; i++) {
+    stalledProxies[i] = new Vehicle({ id: `stall-${i}`, isStalled: true, maxTrail: 1 });
+  }
+}
+
+function lookupFlowField(key, x, y, radius = 4.5) {
+  if (key && flowFields.has(key)) return flowFields.get(key);
+  if (key && costmap.flowFieldCache && costmap.flowFieldCache.has(key)) {
+    const ff = costmap.flowFieldCache.get(key);
+    flowFields.set(key, ff);
+    return ff;
+  }
+  const ckey = flowFieldCacheKey(x, y, radius);
+  if (costmap.flowFieldCache && costmap.flowFieldCache.has(ckey)) {
+    const ff = costmap.flowFieldCache.get(ckey);
+    flowFields.set(ckey, ff);
+    return ff;
+  }
+  const ff = getCachedFlowField(costmap, x, y, radius);
+  if (key) flowFields.set(key, ff);
+  flowFields.set(ckey, ff);
+  return ff;
+}
+
+function packTrajectory(trajBuf, trajLenBuf, slotIdx, bestTraj) {
+  if (!bestTraj || bestTraj.length === 0) {
+    trajLenBuf[slotIdx] = 0;
+    return;
+  }
+  const base = slotIdx * TRAJ_STRIDE;
+  const n = bestTraj.length;
+  if (n <= TRAJ_MAX_PTS) {
+    for (let i = 0; i < n; i++) {
+      trajBuf[base + i * 2] = bestTraj[i][0];
+      trajBuf[base + i * 2 + 1] = bestTraj[i][1];
+    }
+    trajLenBuf[slotIdx] = n;
+    return;
+  }
+  for (let i = 0; i < TRAJ_MAX_PTS; i++) {
+    const src = Math.round((i * (n - 1)) / (TRAJ_MAX_PTS - 1));
+    trajBuf[base + i * 2] = bestTraj[src][0];
+    trajBuf[base + i * 2 + 1] = bestTraj[src][1];
+  }
+  trajLenBuf[slotIdx] = TRAJ_MAX_PTS;
+}
+
+function handleInit(msg, reply) {
+  workerId = msg.workerId;
+  useShared = Boolean(msg.useShared && typeof SharedArrayBuffer !== 'undefined');
+  maxAgents = msg.maxAgents;
+  costmap = CostMap.fromSerialized(msg.costmapData);
+  trafficLights = new TrafficLightManager({ trafficLights: msg.trafficLightsConfig || [] });
+  trafficLights.setEnabled(msg.trafficLightsEnabled !== false);
+  flowFields = new Map();
+  ownedAgents.clear();
+  sortedOwned = [];
+  buffers = useShared ? msg.buffers : createDynamicBuffers(maxAgents, false);
+  spatialGrid = new SpatialGrid(costmap.worldWidth, costmap.worldHeight, 16, maxAgents);
+  allocProxies(maxAgents);
+  reply({ type: 'initDone', workerId });
+}
+
+function handleBuildFlowFields(msg, reply) {
+  const tasks = msg.tasks || [];
+  const items = new Array(tasks.length);
+  for (let i = 0; i < tasks.length; i++) {
+    const t = tasks[i];
+    const ff = new FlowField(costmap, t.x, t.y, t.radius, { useSharedBuffer: useShared });
+    registerCachedFlowField(costmap, t.key, ff);
+    flowFields.set(t.key, ff);
+    flowFields.set(flowFieldCacheKey(ff.goalX, ff.goalY, ff.goalRadius), ff);
+    items[i] = ff.serialize(t.key);
+  }
+  reply({ type: 'flowFieldsBuilt', workerId, items });
+}
+
+function handleRegisterFlowFields(msg, reply) {
+  const items = msg.items || [];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    const ff = FlowField.fromSerialized(costmap, item);
+    registerCachedFlowField(costmap, item.cacheKey, ff);
+    flowFields.set(item.cacheKey, ff);
+    flowFields.set(flowFieldCacheKey(ff.goalX, ff.goalY, ff.goalRadius), ff);
+  }
+  reply({ type: 'flowFieldsRegistered', workerId });
+}
+
+function applySyncOps(ops) {
+  if (!ops || ops.length === 0) return;
+  let dirty = false;
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i];
+    switch (op.kind) {
+      case 'add': {
+        const veh = new Vehicle(op.vehicle);
+        const ff = lookupFlowField(op.flowFieldKey, op.goal.x, op.goal.y, op.goal.radius || 4.5);
+        const ctrl = new AgentController({
+          vehicle: veh,
+          isEgo: Boolean(op.isEgo),
+          presetId: op.presetId,
+          driverParams: op.driverParams,
+          seed: op.seed,
+          planSlot: op.planSlot,
+          routeIndex: op.routeIndex !== undefined ? op.routeIndex : -1,
+          costmap,
+          goal: op.goal,
+          goalNodeIndex: op.goalNodeIndex !== undefined ? op.goalNodeIndex : -1,
+          flowField: ff,
+          initialVehicles: [],
+          stalledCars: [],
+        });
+        ctrl.baseRuleWeight = op.baseRuleWeight !== undefined ? op.baseRuleWeight : ctrl.driverParams.ruleWeight;
+        ctrl.progressAnchor = { x: veh.x, y: veh.y, t: op.simTime || 0 };
+        ownedAgents.set(op.slotIdx, {
+          slotIdx: op.slotIdx,
+          id: veh.id,
+          idNum: op.idNum,
+          controller: ctrl,
+        });
+        dirty = true;
+        break;
+      }
+      case 'remove': {
+        if (ownedAgents.delete(op.slotIdx)) dirty = true;
+        break;
+      }
+      case 'setGoal': {
+        const entry = ownedAgents.get(op.slotIdx);
+        if (!entry) break;
+        const ff = lookupFlowField(op.flowFieldKey, op.x, op.y, op.radius || 4.5);
+        const ctrl = entry.controller;
+        ctrl.goal = { x: ff.goalX, y: ff.goalY, radius: op.radius || 4.5 };
+        ctrl.goalNodeIndex = op.goalNodeIndex !== undefined ? op.goalNodeIndex : -1;
+        ctrl.flowField = ff;
+        ctrl.hybridPath = [];
+        ctrl.hybridCursor = 0;
+        ctrl.hybridTimer = 0;
+        ctrl.stuckStartPos = null;
+        ctrl.ruleWaitSec = 0;
+        ctrl.lastRuleCtx = null;
+        ctrl.activeJunctionState = null;
+        ctrl.progressAnchor = { x: ctrl.vehicle.x, y: ctrl.vehicle.y, t: op.simTime || 0 };
+        break;
+      }
+      case 'relocate': {
+        const entry = ownedAgents.get(op.slotIdx);
+        if (!entry) break;
+        const ctrl = entry.controller;
+        const v = ctrl.vehicle;
+        v.x = op.x;
+        v.y = op.y;
+        v.theta = op.theta;
+        v.v = op.v;
+        v.delta = 0;
+        v.a = 0;
+        v.prevA = 0;
+        v.jerk = 0;
+        v.latAcc = 0;
+        v.turnSignal = 0;
+        v.trail = [];
+        ctrl.stuckTotalSec = 0;
+        ctrl.patienceAccum = 0;
+        ctrl.ruleWaitSec = 0;
+        ctrl.waitingAtRedLight = false;
+        ctrl.mppi.reset(op.mppiSeed !== undefined ? op.mppiSeed : ctrl.seed + 101);
+        ctrl.perception.reset(ctrl.seed + 17);
+        const ff = lookupFlowField(op.flowFieldKey, op.goal.x, op.goal.y, op.goal.radius || 4.5);
+        ctrl.goal = { x: ff.goalX, y: ff.goalY, radius: op.goal.radius || 4.5 };
+        ctrl.goalNodeIndex = op.goalNodeIndex !== undefined ? op.goalNodeIndex : -1;
+        ctrl.flowField = ff;
+        ctrl.hybridPath = [];
+        ctrl.hybridCursor = 0;
+        ctrl.hybridTimer = 0;
+        ctrl.stuckStartPos = null;
+        ctrl.lastRuleCtx = null;
+        ctrl.activeJunctionState = null;
+        ctrl.progressAnchor = { x: v.x, y: v.y, t: op.simTime || 0 };
+        break;
+      }
+      case 'setParams': {
+        const entry = ownedAgents.get(op.slotIdx);
+        if (!entry) break;
+        const ctrl = entry.controller;
+        if (op.presetId !== undefined) ctrl.presetId = op.presetId;
+        if (op.driverParams) ctrl.driverParams = { ...op.driverParams };
+        if (op.ruleWeight !== undefined) ctrl.driverParams.ruleWeight = op.ruleWeight;
+        if (op.baseRuleWeight !== undefined) ctrl.baseRuleWeight = op.baseRuleWeight;
+        break;
+      }
+      case 'setPlanSlot': {
+        const entry = ownedAgents.get(op.slotIdx);
+        if (!entry) break;
+        entry.controller.planSlot = op.planSlot;
+        break;
+      }
+      case 'setTrafficLightsEnabled': {
+        trafficLights.setEnabled(Boolean(op.enabled));
+        if (!op.enabled) {
+          for (let j = 0; j < sortedOwned.length; j++) {
+            const c = sortedOwned[j].controller;
+            c.waitingAtRedLight = false;
+            c.activeStopLines = [];
+          }
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  if (dirty) rebuildSortedOwned();
+}
+
+function handleStep(msg, reply) {
+  const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  if (msg.ops && msg.ops.length > 0) applySyncOps(msg.ops);
+
+  const highWater = msg.vehicleCount;
+  const stalledCount = msg.stalledCount;
+  const simTime = msg.simTime;
+  const dt = msg.dt;
+  const planDt = msg.planDt;
+  const slot = msg.slot;
+  const egoHoldAtGoal = Boolean(msg.egoHoldAtGoal);
+  const inspectedSlot = msg.inspectedSlot;
+  const exportAllPlans = Boolean(msg.exportAllPlans);
+  const exportInspectedOverlay = msg.exportInspectedOverlay !== false;
+
+  if (!useShared) {
+    buffers.inVeh.set(msg.inVeh);
+    buffers.idNums.set(msg.idNums);
+    buffers.redWait.set(msg.redWait);
+    if (stalledCount > 0 && msg.stalled) {
+      buffers.stalled.set(msg.stalled);
+    }
+  }
+
+  const inVeh = buffers.inVeh;
+  const outVeh = buffers.outVeh;
+  const idNums = buffers.idNums;
+  const redWait = buffers.redWait;
+  const stalledBuf = buffers.stalled;
+  const resBuf = buffers.res;
+  const trajBuf = buffers.traj;
+  const trajLenBuf = buffers.trajLen;
+
+  activeVehList.length = 0;
+  redWaitSet.clear();
+  for (let i = 0; i < highWater; i++) {
+    const flags = inVeh[i * VEH_STRIDE + 15];
+    if (!(flags & FLAG_ACTIVE)) continue;
+    const proxy = vehicleProxies[i];
+    readVehicleFromBuf(inVeh, i, proxy);
+    const idStr = getCachedIdStr(idNums[i]);
+    proxy.id = idStr;
+    proxy.isEgo = Boolean(flags & FLAG_EGO);
+    proxy.isStalled = false;
+    activeVehList.push(proxy);
+    if (redWait[i] === 1) redWaitSet.add(idStr);
+  }
+
+  activeStallList.length = 0;
+  for (let i = 0; i < stalledCount; i++) {
+    const o = i * STALL_STRIDE;
+    const sp = stalledProxies[i];
+    sp.x = stalledBuf[o];
+    sp.y = stalledBuf[o + 1];
+    sp.theta = stalledBuf[o + 2];
+    sp.length = stalledBuf[o + 3];
+    sp.width = stalledBuf[o + 4];
+    sp.circleOffset = stalledBuf[o + 5];
+    sp.circleRadius = stalledBuf[o + 6];
+    sp.id = `stall-${stalledBuf[o + 7] | 0}`;
+    activeStallList.push(sp);
+  }
+
+  spatialGrid.rebuild(activeVehList, activeVehList.length);
+
+  let planCount = 0;
+  let planMsSum = 0;
+  let inspectedOverlay = null;
+
+  for (let i = 0; i < sortedOwned.length; i++) {
+    const entry = sortedOwned[i];
+    const slotIdx = entry.slotIdx;
+    const ctrl = entry.controller;
+    ctrl.waitingAtRedLight = redWaitSet.has(entry.id);
+
+    let plannedThisStep = false;
+    let borrowedLane = false;
+    let phantomActive = false;
+
+    if (ctrl.planSlot === slot) {
+      const isEgoHold = ctrl.isEgo && egoHoldAtGoal;
+      const pRes = ctrl.planStep(simTime, planDt, costmap, activeVehList, activeStallList, {
+        holdAtGoal: isEgoHold,
+        exportSamples: slotIdx === inspectedSlot,
+        trafficLights,
+        redLightWaitSet: redWaitSet,
+        spatialGrid,
+      });
+      plannedThisStep = true;
+      borrowedLane = Boolean(pRes.borrowedLane);
+      phantomActive = Boolean(pRes.phantomActive);
+      if (pRes.computeMs > 0) {
+        planCount++;
+        planMsSum += pRes.computeMs;
+      }
+    }
+
+    const wrongWay = ctrl.physicsStep(dt, costmap, activeVehList, activeStallList, spatialGrid);
+
+    let outFlags = FLAG_ACTIVE;
+    if (ctrl.isEgo) outFlags |= FLAG_EGO;
+    if (ctrl.waitingAtRedLight) outFlags |= FLAG_WAITING_RED;
+    if (wrongWay) outFlags |= FLAG_WRONG_WAY;
+    if (borrowedLane) outFlags |= FLAG_BORROWED_LANE;
+    if (phantomActive) outFlags |= FLAG_PHANTOM_ACTIVE;
+
+    writeVehicleToBuf(outVeh, slotIdx, ctrl.vehicle, outFlags);
+
+    const rOff = slotIdx * RES_STRIDE;
+    resBuf[rOff] = modeToId(ctrl.mode);
+    resBuf[rOff + 1] = ctrl.lastPlanMs;
+    resBuf[rOff + 2] = ctrl.stuckTotalSec;
+    resBuf[rOff + 3] = ctrl.hybridTriggers;
+    resBuf[rOff + 4] = ctrl.phantomTriggers;
+    resBuf[rOff + 5] = plannedThisStep ? 1 : 0;
+    resBuf[rOff + 6] = ctrl.flowField.goalX;
+    resBuf[rOff + 7] = ctrl.flowField.goalY;
+
+    if (exportAllPlans && plannedThisStep) {
+      packTrajectory(trajBuf, trajLenBuf, slotIdx, ctrl.mppi.lastBestTraj);
+    }
+
+    if (exportInspectedOverlay && slotIdx === inspectedSlot) {
+      const lp = ctrl.lastPerception;
+      inspectedOverlay = {
+        slotIdx,
+        mode: ctrl.mode,
+        lastPlanMs: ctrl.lastPlanMs,
+        lastSamples: ctrl.mppi.lastSamples,
+        lastBestTraj: ctrl.mppi.lastBestTraj,
+        hybridPath: ctrl.hybridPath,
+        trail: ctrl.vehicle.trail,
+        lastPerception: {
+          eye: lp.eye,
+          polygon: lp.polygon,
+          phantoms: lp.phantoms,
+          allObstacles: lp.allObstacles,
+          visibleIds: Array.from(lp.visibleIds),
+        },
+      };
+    }
+  }
+
+  const workerMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
+
+  if (!useShared) {
+    const n = sortedOwned.length;
+    const slots = new Int32Array(n);
+    const veh = new Float32Array(n * VEH_STRIDE);
+    const res = new Float32Array(n * RES_STRIDE);
+    const trajLen = new Uint8Array(n);
+    const traj = exportAllPlans ? new Float32Array(n * TRAJ_STRIDE) : null;
+    for (let i = 0; i < n; i++) {
+      const sIdx = sortedOwned[i].slotIdx;
+      slots[i] = sIdx;
+      veh.set(outVeh.subarray(sIdx * VEH_STRIDE, (sIdx + 1) * VEH_STRIDE), i * VEH_STRIDE);
+      res.set(resBuf.subarray(sIdx * RES_STRIDE, (sIdx + 1) * RES_STRIDE), i * RES_STRIDE);
+      trajLen[i] = trajLenBuf[sIdx];
+      if (traj) {
+        traj.set(trajBuf.subarray(sIdx * TRAJ_STRIDE, (sIdx + 1) * TRAJ_STRIDE), i * TRAJ_STRIDE);
+      }
+    }
+    const transfers = [slots.buffer, veh.buffer, res.buffer, trajLen.buffer];
+    if (traj) transfers.push(traj.buffer);
+    reply(
+      {
+        type: 'stepDone',
+        workerId,
+        workerMs,
+        planCount,
+        planMsSum,
+        inspectedOverlay,
+        shardOut: { slots, veh, res, trajLen, traj },
+      },
+      transfers
+    );
+    return;
+  }
+
+  reply({
+    type: 'stepDone',
+    workerId,
+    workerMs,
+    planCount,
+    planMsSum,
+    inspectedOverlay,
+    shardOut: null,
+  });
+}
+
+attachWorkerSelf((msg, reply) => {
+  if (!msg || !msg.type) return;
+  try {
+    switch (msg.type) {
+      case 'init':
+        handleInit(msg, reply);
+        break;
+      case 'buildFlowFields':
+        handleBuildFlowFields(msg, reply);
+        break;
+      case 'registerFlowFields':
+        handleRegisterFlowFields(msg, reply);
+        break;
+      case 'syncAgents':
+        applySyncOps(msg.ops);
+        reply({ type: 'syncDone', workerId });
+        break;
+      case 'step':
+        handleStep(msg, reply);
+        break;
+      default:
+        break;
+    }
+  } catch (err) {
+    reply({
+      type: 'error',
+      workerId,
+      message: err && err.message ? err.message : String(err),
+      stack: err && err.stack ? err.stack : '',
+    });
+  }
+});

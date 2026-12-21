@@ -12,7 +12,7 @@ const PERSONALITY_COLORS = {
 };
 
 export class TrafficManager {
-  constructor(scenario, costmap, seed = 2026) {
+  constructor(scenario, costmap, seed = 2026, options = {}) {
     this.scenario = scenario;
     this.costmap = costmap;
     this.seed = seed;
@@ -28,17 +28,19 @@ export class TrafficManager {
     this.respawnTimer = 0;
 
     // Prewarm shared FlowField cache for exit portals, network nodes, or routes
-    if (this.isPortalMode) {
-      for (const p of scenario.exitPortals) {
-        getCachedFlowField(costmap, p.x, p.y, 5.2);
-      }
-    } else if (this.isNetworkMode) {
-      for (const n of scenario.networkNodes) {
-        getCachedFlowField(costmap, n.x, n.y, 5.0);
-      }
-    } else {
-      for (const r of scenario.npcRoutes || []) {
-        getCachedFlowField(costmap, r.goal.x, r.goal.y, 4.8);
+    if (!options || !options.skipFlowFieldPrewarm) {
+      if (this.isPortalMode) {
+        for (const p of scenario.exitPortals) {
+          getCachedFlowField(costmap, p.x, p.y, 5.2);
+        }
+      } else if (this.isNetworkMode) {
+        for (const n of scenario.networkNodes) {
+          getCachedFlowField(costmap, n.x, n.y, 5.0);
+        }
+      } else {
+        for (const r of scenario.npcRoutes || []) {
+          getCachedFlowField(costmap, r.goal.x, r.goal.y, 4.8);
+        }
       }
     }
   }
@@ -213,13 +215,27 @@ export class TrafficManager {
       if (simTime === 0) {
         const pool = [...(this.scenario.interiorSpawns || []), ...this.scenario.entryPortals];
         const order = this.shuffleIndices(pool.length);
+        const minClear = this.targetCount >= 80 ? 10.5 : 13.5;
         for (let idx = 0; idx < order.length && this.agents.length < this.targetCount; idx++) {
           const start = pool[order[idx]];
-          if (!this.canSpawnAt(start.x, start.y, egoVeh, stalledCars, 13.5)) continue;
+          if (!this.canSpawnAt(start.x, start.y, egoVeh, stalledCars, minClear)) continue;
           const pick = this.pickForwardExit(start.x, start.y, start.theta);
           this.agents.push(
             this.createUnifiedAgent(start, pick.node, null, egoVeh, stalledCars, -1, pick.index, simTime, planInterval, 0.72, 6.2)
           );
+        }
+        if (this.agents.length < this.targetCount && this.scenario.extraSpawns && this.scenario.extraSpawns.length > 0) {
+          const extras = this.scenario.extraSpawns;
+          const eOrder = this.shuffleIndices(extras.length);
+          const extraClear = this.targetCount > 80 ? 10.5 : 12.0;
+          for (let idx = 0; idx < eOrder.length && this.agents.length < this.targetCount; idx++) {
+            const start = extras[eOrder[idx]];
+            if (!this.canSpawnAt(start.x, start.y, egoVeh, stalledCars, extraClear)) continue;
+            const pick = this.pickForwardExit(start.x, start.y, start.theta);
+            this.agents.push(
+              this.createUnifiedAgent(start, pick.node, null, egoVeh, stalledCars, -1, pick.index, simTime, planInterval, 0.72, 6.2)
+            );
+          }
         }
         return;
       }
@@ -234,6 +250,22 @@ export class TrafficManager {
         this.agents.push(
           this.createUnifiedAgent(entry, pick.node, null, egoVeh, stalledCars, -1, pick.index, simTime, planInterval, 0.68, 5.8)
         );
+      }
+      if (this.targetCount - this.agents.length > 20) {
+        const fallback = this.scenario.extraSpawns && this.scenario.extraSpawns.length > 0
+          ? this.scenario.extraSpawns
+          : (this.scenario.interiorSpawns || []);
+        if (fallback.length > 0) {
+          const fOrder = this.shuffleIndices(fallback.length);
+          for (let idx = 0; idx < fOrder.length && this.agents.length < this.targetCount; idx++) {
+            const start = fallback[fOrder[idx]];
+            if (!this.canSpawnAt(start.x, start.y, egoVeh, stalledCars, 12.5)) continue;
+            const pick = this.pickForwardExit(start.x, start.y, start.theta);
+            this.agents.push(
+              this.createUnifiedAgent(start, pick.node, null, egoVeh, stalledCars, -1, pick.index, simTime, planInterval, 0.68, 5.8)
+            );
+          }
+        }
       }
       return;
     }

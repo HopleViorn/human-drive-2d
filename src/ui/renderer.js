@@ -506,6 +506,9 @@ export class SimulationRenderer {
     ctx.scale(this.scale, this.scale);
 
     const inspected = world.getInspectedAgent();
+    const allAgents = world.getAllAgents();
+    const vb = this.getVisibleWorldBounds(12);
+    const fastMode = allAgents.length > 60;
 
     // 1. Optional Flow Field vector arrows (for inspected agent's goal)
     if (this.layers.flowField) {
@@ -537,7 +540,7 @@ export class SimulationRenderer {
 
     // 6. Optional planned trajectory polylines for ALL background agents
     if (this.layers.allPlans) {
-      this.drawAllAgentPlans(ctx, world.getAllAgents(), inspected.vehicle.id);
+      this.drawAllAgentPlans(ctx, allAgents, inspected.vehicle.id, vb);
     }
 
     // 7. Optional full MPPI rollout fan + chosen trajectory + Hybrid A* path for inspected agent
@@ -559,18 +562,20 @@ export class SimulationRenderer {
 
     // 9. Vehicles: Stalled -> Background Agents -> Ego (always crisp on top)
     for (let i = 0; i < world.stalledCars.length; i++) {
-      this.drawVehicle(ctx, world.stalledCars[i], world.simTime, true, 1.0);
+      this.drawVehicle(ctx, world.stalledCars[i], world.simTime, true, 1.0, fastMode);
     }
-    const bgAgents = world.trafficManager.agents;
     const visIds = inspected.lastPerception.visibleIds;
-    for (let i = 0; i < bgAgents.length; i++) {
-      const v = bgAgents[i].vehicle;
+    for (let i = 0; i < allAgents.length; i++) {
+      const a = allAgents[i];
+      if (a.isEgo) continue;
+      const v = a.vehicle;
+      if (v.x < vb.minX || v.x > vb.maxX || v.y < vb.minY || v.y > vb.maxY) continue;
       const isSelf = v.id === inspected.vehicle.id;
       const alpha = !this.layers.perception || isSelf || visIds.has(v.id) ? 1.0 : 0.46;
-      this.drawVehicle(ctx, v, world.simTime, false, alpha);
+      this.drawVehicle(ctx, v, world.simTime, false, alpha, fastMode);
     }
     const egoAlpha = !this.layers.perception || inspected.isEgo || visIds.has('ego') ? 1.0 : 0.55;
-    this.drawVehicle(ctx, world.ego, world.simTime, false, egoAlpha);
+    this.drawVehicle(ctx, world.ego, world.simTime, false, egoAlpha, fastMode);
 
     ctx.restore();
   }
@@ -787,7 +792,7 @@ export class SimulationRenderer {
     ctx.restore();
   }
 
-  drawAllAgentPlans(ctx, allAgents, inspectedId) {
+  drawAllAgentPlans(ctx, allAgents, inspectedId, vb = null) {
     ctx.save();
     ctx.lineWidth = 0.28;
     ctx.lineCap = 'round';
@@ -795,8 +800,15 @@ export class SimulationRenderer {
     for (let i = 0; i < allAgents.length; i++) {
       const agent = allAgents[i];
       if (agent.vehicle.id === inspectedId) continue;
-      const best = agent.mppi.lastBestTraj;
+      const best = agent.mppi && agent.mppi.lastBestTraj;
       if (!best || best.length < 2) continue;
+      if (vb) {
+        const p0 = best[0];
+        const p1 = best[best.length - 1];
+        const out0 = p0[0] < vb.minX || p0[0] > vb.maxX || p0[1] < vb.minY || p0[1] > vb.maxY;
+        const out1 = p1[0] < vb.minX || p1[0] > vb.maxX || p1[1] < vb.minY || p1[1] > vb.maxY;
+        if (out0 && out1) continue;
+      }
       ctx.strokeStyle = agent.vehicle.color;
       ctx.beginPath();
       ctx.moveTo(best[0][0], best[0][1]);
@@ -867,7 +879,7 @@ export class SimulationRenderer {
     }
   }
 
-  drawVehicle(ctx, v, simTime, isStalled = false, alpha = 1.0) {
+  drawVehicle(ctx, v, simTime, isStalled = false, alpha = 1.0, fastMode = false) {
     const hl = v.length * 0.5;
     const hw = v.width * 0.5;
 
@@ -932,18 +944,20 @@ export class SimulationRenderer {
 
     const braking = !isStalled && v.a < -0.55;
     ctx.fillStyle = braking ? '#ff2d55' : 'rgba(185, 28, 28, 0.55)';
-    if (braking) {
+    if (braking && !fastMode) {
       ctx.shadowColor = '#ff2d55';
       ctx.shadowBlur = 5;
     }
     ctx.fillRect(-hl - 0.04, -hw + 0.26, 0.2, 0.38);
     ctx.fillRect(-hl - 0.04, hw - 0.64, 0.2, 0.38);
-    ctx.shadowBlur = 0;
+    if (braking && !fastMode) ctx.shadowBlur = 0;
 
     if (isStalled && Math.floor(simTime * 2.8) % 2 === 0) {
       ctx.fillStyle = '#fde047';
-      ctx.shadowColor = '#f59e0b';
-      ctx.shadowBlur = 7;
+      if (!fastMode) {
+        ctx.shadowColor = '#f59e0b';
+        ctx.shadowBlur = 7;
+      }
       for (const sx of [-hl + 0.12, hl - 0.12]) {
         for (const sy of [-hw + 0.15, hw - 0.15]) {
           ctx.beginPath();
@@ -951,7 +965,7 @@ export class SimulationRenderer {
           ctx.fill();
         }
       }
-      ctx.shadowBlur = 0;
+      if (!fastMode) ctx.shadowBlur = 0;
     }
 
     if (!isStalled && v.turnSignal !== 0 && Math.floor(simTime * 3.5) % 2 === 0) {

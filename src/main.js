@@ -1,6 +1,7 @@
 import { DRIVER_PRESETS, SLIDER_META } from './core/presets.js';
 import { getScenarioMeta } from './map/scenarios.js';
 import { SimulationWorld } from './sim/world.js';
+import { ParallelSimulationWorld } from './parallel/parallelWorld.js';
 import { SimulationRenderer } from './ui/renderer.js';
 
 const canvas = document.getElementById('simCanvas');
@@ -10,6 +11,7 @@ const descEl = document.getElementById('scenarioDesc');
 
 const telMode = document.getElementById('telMode');
 const telTarget = document.getElementById('telTarget');
+const telEngine = document.getElementById('telEngine');
 const telAgents = document.getElementById('telAgents');
 const telSpeed = document.getElementById('telSpeed');
 const telSteer = document.getElementById('telSteer');
@@ -41,12 +43,7 @@ const presetButtonsEl = document.getElementById('presetButtons');
 const presetNoteEl = document.getElementById('presetNote');
 const slidersEl = document.getElementById('sliders');
 
-const world = new SimulationWorld({
-  scenarioId: 'urban_grid',
-  presetId: 'balanced',
-  autoRotateGoal: true,
-  seed: 2026,
-});
+let world = null;
 const renderer = new SimulationRenderer(canvas);
 
 let running = true;
@@ -54,6 +51,8 @@ let activeTool = 'goal';
 let draggingStallId = null;
 let dragMoved = false;
 let toastTimer = null;
+let loadingScenario = false;
+let stepping = false;
 const sliderInputs = new Map();
 const sliderValues = new Map();
 
@@ -95,12 +94,19 @@ function buildScenarioTabs() {
     btn.dataset.scenario = m.id;
     btn.textContent = m.shortName;
     btn.title = m.name;
-    btn.addEventListener('click', () => {
-      world.loadScenario(m.id, world.seed);
-      renderer.resetCamera(world);
-      syncFollowUi();
-      syncScenarioUi();
-      showToast(`已切换：${m.name}（${world.stats.totalAgents} 辆同算法车）`);
+    btn.addEventListener('click', async () => {
+      if (!world || loadingScenario) return;
+      loadingScenario = true;
+      showToast(`正在并行加载：${m.name}…`);
+      try {
+        await world.loadScenario(m.id, world.seed);
+        renderer.resetCamera(world);
+        syncFollowUi();
+        syncScenarioUi();
+        showToast(`已切换：${m.name}（${world.stats.totalAgents} 辆 · ${world.stats.loadMs ? world.stats.loadMs.toFixed(0) + 'ms' : '就绪'}）`);
+      } finally {
+        loadingScenario = false;
+      }
     });
     scenarioTabsEl.appendChild(btn);
   }
@@ -192,10 +198,11 @@ function syncSlidersFromWorld() {
   }
 }
 
-agentCountSlider.addEventListener('input', () => {
+agentCountSlider.addEventListener('input', async () => {
+  if (!world || loadingScenario) return;
   const target = Number(agentCountSlider.value);
   agentCountVal.textContent = String(target);
-  const actual = world.setAgentCount(target);
+  const actual = await world.setAgentCount(target);
   showToast(`已调整目标车数：${target}（当前在场 ${actual} 辆）`);
 });
 
@@ -322,26 +329,35 @@ const toggleRun = () => {
 btnPlayPause.addEventListener('click', toggleRun);
 if (btnHudPlayPause) btnHudPlayPause.addEventListener('click', toggleRun);
 
-btnReset.addEventListener('click', () => {
-  world.loadScenario(world.scenarioId, world.seed, Number(agentCountSlider.value));
-  renderer.resetCamera(world);
-  syncFollowUi();
-  syncScenarioUi();
-  showToast('已重置当前场景');
+btnReset.addEventListener('click', async () => {
+  if (!world || loadingScenario) return;
+  loadingScenario = true;
+  showToast('正在重置场景…');
+  try {
+    await world.loadScenario(world.scenarioId, world.seed, Number(agentCountSlider.value));
+    renderer.resetCamera(world);
+    syncFollowUi();
+    syncScenarioUi();
+    showToast('已重置当前场景');
+  } finally {
+    loadingScenario = false;
+  }
 });
 
 btnClearStalls.addEventListener('click', () => {
-  const n = world.stalledCars.length;
-  world.stalledCars = [];
+  if (!world) return;
+  const n = world.clearStalledCars ? world.clearStalledCars() : world.stalledCars.length;
+  if (!world.clearStalledCars) world.stalledCars = [];
   showToast(n > 0 ? `已清除 ${n} 辆障碍车` : '当前没有障碍车');
 });
 
-function handleTapAction(clientX, clientY) {
+async function handleTapAction(clientX, clientY) {
+  if (!world || loadingScenario) return;
   const p = renderer.screenToWorld(clientX, clientY);
   if (p.x < 0 || p.y < 0 || p.x > world.costmap.worldWidth || p.y > world.costmap.worldHeight) return;
 
   if (activeTool === 'goal') {
-    const ok = world.setGoal(p.x, p.y, world.scenario.networkNodes ? 5.5 : 4.5);
+    const ok = await world.setGoal(p.x, p.y, world.scenario.networkNodes?.length ? 5.5 : 4.5);
     showToast(ok ? '已更新主车目标并重算 2D 流场' : '此处为建筑/中心岛，请选择道路');
     return;
   }
@@ -532,6 +548,11 @@ function updateTelemetry() {
   else if (inspected.mode === '到达目标') telMode.classList.add('ok');
 
   telTarget.textContent = inspected.isEgo ? '主车' : inspected.vehicle.id;
+  if (telEngine) {
+    const label = s.engineLabel || '1T';
+    const stepMs = s.lastStepWallMs !== undefined ? s.lastStepWallMs : s.framePlanMs;
+    telEngine.textContent = `${label} ${stepMs.toFixed(1)}ms`;
+  }
   telAgents.textContent = String(s.totalAgents);
   telSpeed.textContent = inspected.vehicle.v.toFixed(1);
   telSteer.textContent = `${((inspected.vehicle.delta * 180) / Math.PI).toFixed(1)}°`;
@@ -542,41 +563,81 @@ function updateTelemetry() {
   telGoals.textContent = `${s.goalsReached + s.npcTripsCompleted}`;
 }
 
-buildScenarioTabs();
-syncScenarioUi();
-buildPresetButtons();
-buildSliders();
-renderer.resize(world);
-
-let accumulator = 0;
+let simAccum = 0;
 let lastFrameTime = performance.now();
 let telAccum = 0;
+
+function pumpSimulation(frameDt) {
+  if (!running || !world || loadingScenario || stepping) return;
+  simAccum += frameDt;
+  if (simAccum < world.fixedDt) return;
+  stepping = true;
+  (async () => {
+    try {
+      let steps = 0;
+      const stepDt = world.fixedDt;
+      while (running && !loadingScenario && simAccum >= stepDt && steps < 2) {
+        await world.step();
+        simAccum -= stepDt;
+        steps++;
+      }
+      if (simAccum > stepDt * 3) simAccum = stepDt;
+    } catch (err) {
+      console.error('Simulation step error:', err);
+    } finally {
+      stepping = false;
+    }
+  })();
+}
 
 function loop(now) {
   const frameDt = Math.min((now - lastFrameTime) / 1000, 0.06);
   lastFrameTime = now;
 
-  if (running) {
-    accumulator += frameDt;
-    const stepDt = world.fixedDt;
-    let steps = 0;
-    while (accumulator >= stepDt && steps < 4) {
-      world.step();
-      accumulator -= stepDt;
-      steps++;
+  if (world) {
+    pumpSimulation(frameDt);
+    renderer.render(world);
+
+    telAccum += frameDt;
+    if (telAccum >= 0.08) {
+      telAccum = 0;
+      updateTelemetry();
     }
-  }
-
-  renderer.render(world);
-
-  telAccum += frameDt;
-  if (telAccum >= 0.08) {
-    telAccum = 0;
-    updateTelemetry();
   }
 
   requestAnimationFrame(loop);
 }
 
-updateTelemetry();
-requestAnimationFrame(loop);
+async function initApp() {
+  try {
+    world = await ParallelSimulationWorld.create({
+      scenarioId: 'urban_grid',
+      presetId: 'balanced',
+      autoRotateGoal: true,
+      seed: 2026,
+    });
+  } catch (err) {
+    console.warn('Parallel worker engine unavailable, falling back to single-thread SimulationWorld:', err);
+    world = new SimulationWorld({
+      scenarioId: 'urban_grid',
+      presetId: 'balanced',
+      autoRotateGoal: true,
+      seed: 2026,
+    });
+  }
+
+  buildScenarioTabs();
+  syncScenarioUi();
+  buildPresetButtons();
+  buildSliders();
+  renderer.resize(world);
+  updateTelemetry();
+  lastFrameTime = performance.now();
+  requestAnimationFrame(loop);
+  if (world.stats.engineLabel) {
+    const modeNote = world.stats.useSharedBuffer ? '零拷贝 SAB' : 'postMessage 兼容';
+    showToast(`已启动 ${world.stats.workerCount} 线程 (${modeNote})`);
+  }
+}
+
+initApp();

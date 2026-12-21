@@ -16,6 +16,7 @@ export class HumanPerception {
     this.lastPerceived = [];
     this.lastVisibleIds = new Set();
     this._culledSegs = [];
+    this._nearbyBuf = [];
   }
 
   reset(seed = 42) {
@@ -103,7 +104,7 @@ export class HumanPerception {
     return segs;
   }
 
-  update(simTime, dt, ego, npcs, stalledCars, driverParams, trafficLights = null) {
+  update(simTime, dt, ego, npcs, stalledCars, driverParams, trafficLights = null, spatialGrid = null) {
     const eye = this.getEyePosition(ego);
     const buildingSegs = this.collectLocalBuildingSegments(eye.x, eye.y, this.maxRange);
     const halfFov = this.fovRad * 0.5;
@@ -135,8 +136,11 @@ export class HumanPerception {
     // 2. Determine currently visible vehicles (forward FOV + short rear mirror bubble)
     const nowVisible = new Map();
     const visibleIds = new Set();
+    const vehList = spatialGrid
+      ? spatialGrid.queryRadius(eye.x, eye.y, this.maxRange + 1.0, this._nearbyBuf)
+      : npcs;
     for (let group = 0; group < 2; group++) {
-      const list = group === 0 ? npcs : stalledCars;
+      const list = group === 0 ? vehList : stalledCars;
       for (let i = 0; i < list.length; i++) {
         const v = list[i];
         if (v.id === ego.id) continue;

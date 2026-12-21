@@ -5,7 +5,9 @@
   "type": "module",
   "description": "Zero-dependency 2D non-rail human-like autonomous driving demo: Dijkstra Flow Field + Human Perception (FOV/Delay/Phantom Obstacles) + DSF + Informed Colored-Noise MPPI (Ackermann) + Hybrid A* recovery.",
   "scripts": {
+    "dev": "node tools/serve.mjs",
     "test": "node --test tests/*.test.mjs",
-    "verify": "node tools/headless-verify.mjs"
+    "verify": "node tools/headless-verify.mjs",
+    "bench": "node tools/bench-parallel.mjs"
   }
 }

@@ -1,31 +1,79 @@
 import { clamp, pointInPolygon, polygonEdges } from '../core/math.js';
 
+function allocArray(Ctor, len, useShared) {
+  if (useShared && typeof SharedArrayBuffer !== 'undefined') {
+    return new Ctor(new SharedArrayBuffer(len * Ctor.BYTES_PER_ELEMENT));
+  }
+  return new Ctor(len);
+}
+
 export class CostMap {
-  constructor(scenario) {
+  constructor(scenario, options = {}) {
+    if (options && options.hydrated) {
+      const d = options.hydrated;
+      this.worldWidth = d.worldWidth;
+      this.worldHeight = d.worldHeight;
+      this.cellSize = d.cellSize;
+      this.gridW = d.gridW;
+      this.gridH = d.gridH;
+      this.useSharedBuffer = Boolean(d.useSharedBuffer);
+
+      this.walkable = d.walkable;
+      this.isBuilding = d.isBuilding;
+      this.isOpenZone = d.isOpenZone;
+      this.wallDist = d.wallDist;
+      this.staticSoftCost = d.staticSoftCost;
+
+      this.roadIsTwoWay = d.roadIsTwoWay;
+      this.roadDirX = d.roadDirX;
+      this.roadDirY = d.roadDirY;
+      this.roadSignedOffset = d.roadSignedOffset;
+      this.roadHalfWidth = d.roadHalfWidth;
+      this.roadDividerPenalty = d.roadDividerPenalty;
+      this.roadLanesPerDir = d.roadLanesPerDir;
+      this.roadIsSolid = d.roadIsSolid;
+      this.junctionCenterCost = d.junctionCenterCost;
+      this.junctionFlowFactor = d.junctionFlowFactor;
+
+      this.junctionCcwZones = d.junctionCcwZones || [];
+      this.islands = d.islands || [];
+      this.roundabouts = d.roundabouts || [];
+      this.junctions = d.junctions || [];
+      this._junctionResolver = null;
+
+      this.occlusionSegments = d.occlusionSegments || [];
+      this.buildingBodies = d.buildingBodies || [];
+      this.buildingPolygons = d.buildingPolygons || [];
+      this.flowFieldCache = new Map();
+      return;
+    }
+
     this.worldWidth = scenario.worldWidth;
     this.worldHeight = scenario.worldHeight;
     this.cellSize = scenario.cellSize || 1.0;
     this.gridW = Math.round(this.worldWidth / this.cellSize);
     this.gridH = Math.round(this.worldHeight / this.cellSize);
+    this.useSharedBuffer = Boolean(options && options.useSharedBuffer && typeof SharedArrayBuffer !== 'undefined');
     const n = this.gridW * this.gridH;
+    const shared = this.useSharedBuffer;
 
-    this.walkable = new Uint8Array(n);
-    this.isBuilding = new Uint8Array(n);
-    this.isOpenZone = new Uint8Array(n);
-    this.wallDist = new Float32Array(n);
-    this.staticSoftCost = new Float32Array(n);
+    this.walkable = allocArray(Uint8Array, n, shared);
+    this.isBuilding = allocArray(Uint8Array, n, shared);
+    this.isOpenZone = allocArray(Uint8Array, n, shared);
+    this.wallDist = allocArray(Float32Array, n, shared);
+    this.staticSoftCost = allocArray(Float32Array, n, shared);
 
     // Heading-aware soft lane metadata (only set where a single road branch covers the cell)
-    this.roadIsTwoWay = new Uint8Array(n);
-    this.roadDirX = new Float32Array(n);
-    this.roadDirY = new Float32Array(n);
-    this.roadSignedOffset = new Float32Array(n);
-    this.roadHalfWidth = new Float32Array(n);
-    this.roadDividerPenalty = new Float32Array(n);
-    this.roadLanesPerDir = new Uint8Array(n);
-    this.roadIsSolid = new Uint8Array(n);
-    this.junctionCenterCost = new Float32Array(n);
-    this.junctionFlowFactor = new Float32Array(n);
+    this.roadIsTwoWay = allocArray(Uint8Array, n, shared);
+    this.roadDirX = allocArray(Float32Array, n, shared);
+    this.roadDirY = allocArray(Float32Array, n, shared);
+    this.roadSignedOffset = allocArray(Float32Array, n, shared);
+    this.roadHalfWidth = allocArray(Float32Array, n, shared);
+    this.roadDividerPenalty = allocArray(Float32Array, n, shared);
+    this.roadLanesPerDir = allocArray(Uint8Array, n, shared);
+    this.roadIsSolid = allocArray(Uint8Array, n, shared);
+    this.junctionCenterCost = allocArray(Float32Array, n, shared);
+    this.junctionFlowFactor = allocArray(Float32Array, n, shared);
     this.junctionFlowFactor.fill(1.0);
     this.junctionCcwZones = [];
     this.islands = scenario.islands || [];
@@ -38,6 +86,43 @@ export class CostMap {
     this.buildingPolygons = scenario.buildings || [];
     this.flowFieldCache = new Map();
     this.build(scenario);
+  }
+
+  serialize() {
+    return {
+      worldWidth: this.worldWidth,
+      worldHeight: this.worldHeight,
+      cellSize: this.cellSize,
+      gridW: this.gridW,
+      gridH: this.gridH,
+      useSharedBuffer: this.useSharedBuffer,
+      walkable: this.walkable,
+      isBuilding: this.isBuilding,
+      isOpenZone: this.isOpenZone,
+      wallDist: this.wallDist,
+      staticSoftCost: this.staticSoftCost,
+      roadIsTwoWay: this.roadIsTwoWay,
+      roadDirX: this.roadDirX,
+      roadDirY: this.roadDirY,
+      roadSignedOffset: this.roadSignedOffset,
+      roadHalfWidth: this.roadHalfWidth,
+      roadDividerPenalty: this.roadDividerPenalty,
+      roadLanesPerDir: this.roadLanesPerDir,
+      roadIsSolid: this.roadIsSolid,
+      junctionCenterCost: this.junctionCenterCost,
+      junctionFlowFactor: this.junctionFlowFactor,
+      junctionCcwZones: this.junctionCcwZones,
+      islands: this.islands,
+      roundabouts: this.roundabouts,
+      junctions: this.junctions,
+      occlusionSegments: this.occlusionSegments,
+      buildingBodies: this.buildingBodies,
+      buildingPolygons: this.buildingPolygons,
+    };
+  }
+
+  static fromSerialized(data) {
+    return new CostMap(null, { hydrated: data });
   }
 
   idx(gx, gy) {

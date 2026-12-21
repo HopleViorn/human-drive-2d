@@ -44,6 +44,8 @@ export class AgentController {
     this.lastPlanMs = 0;
     this.phantomTriggers = 0;
     this.hybridTriggers = 0;
+    this._aebBuf = [];
+    this._stallBuf = [];
     this.lastPerception = this.perception.update(
       0,
       1 / 60,
@@ -102,7 +104,7 @@ export class AgentController {
     return this.hybridPath[lookIdx];
   }
 
-  checkStallAndRecovery(simTime, dt, distGoal, costmap, allVehicles, stalledCars) {
+  checkStallAndRecovery(simTime, dt, distGoal, costmap, allVehicles, stalledCars, spatialGrid = null) {
     if (this.hybridPath.length > 0) {
       this.hybridTimer += dt;
       const v = this.vehicle;
@@ -219,8 +221,11 @@ export class AgentController {
     ) {
       const staticObs = [];
       for (let i = 0; i < stalledCars.length; i++) staticObs.push(stalledCars[i]);
-      for (let i = 0; i < allVehicles.length; i++) {
-        const other = allVehicles[i];
+      const candVehicles = spatialGrid
+        ? spatialGrid.queryRadius(this.vehicle.x, this.vehicle.y, 22.5, this._stallBuf)
+        : allVehicles;
+      for (let i = 0; i < candVehicles.length; i++) {
+        const other = candVehicles[i];
         if (other.id !== this.vehicle.id && other.v < 1.0 && Math.hypot(other.x - this.vehicle.x, other.y - this.vehicle.y) < 22) {
           staticObs.push(other);
         }
@@ -250,6 +255,7 @@ export class AgentController {
     const exportSamples = Boolean(opts.exportSamples);
     const trafficLights = opts.trafficLights || null;
     const redLightWaitSet = opts.redLightWaitSet || null;
+    const spatialGrid = opts.spatialGrid || null;
 
     this.lastPerception = this.perception.update(
       simTime,
@@ -258,7 +264,8 @@ export class AgentController {
       allVehicles,
       stalledCars,
       this.driverParams,
-      trafficLights
+      trafficLights,
+      spatialGrid
     );
 
     this.activeStopLines = trafficLights
@@ -347,7 +354,7 @@ export class AgentController {
       this.ruleWaitSec = Math.max(0, this.ruleWaitSec - planDt * 2.0);
     }
 
-    this.checkStallAndRecovery(simTime, planDt, distGoal, costmap, allVehicles, stalledCars);
+    this.checkStallAndRecovery(simTime, planDt, distGoal, costmap, allVehicles, stalledCars, spatialGrid);
     const updatedLocalTarget = this.getActiveLocalTarget();
     const updatedAllowReverse = Boolean(updatedLocalTarget && updatedLocalTarget.dir < 0);
     this.allowReverse = updatedAllowReverse;
@@ -392,7 +399,7 @@ export class AgentController {
     return { ...res, waitingRed: this.waitingAtRedLight };
   }
 
-  applySafetyShield(accelCmd, allVehicles, stalledCars) {
+  applySafetyShield(accelCmd, allVehicles, stalledCars, spatialGrid = null) {
     const ego = this.vehicle;
     const v = ego.v;
     const fx = Math.cos(ego.theta);
@@ -404,8 +411,11 @@ export class AgentController {
     if (this.allowReverse) {
       if (v >= -0.15) return accelCmd;
       let outRev = accelCmd;
+      const revVehicles = spatialGrid
+        ? spatialGrid.queryRadius(ego.x, ego.y, 7.5, this._aebBuf)
+        : allVehicles;
       for (let group = 0; group < 2; group++) {
-        const list = group === 0 ? allVehicles : stalledCars;
+        const list = group === 0 ? revVehicles : stalledCars;
         if (!list) continue;
         for (let i = 0; i < list.length; i++) {
           const other = list[i];
@@ -430,9 +440,12 @@ export class AgentController {
     const eOff = ego.circleOffset !== undefined ? ego.circleOffset : VEHICLE_PARAMS.circleOffset;
     const eRad = ego.circleRadius !== undefined ? ego.circleRadius : VEHICLE_PARAMS.circleRadius;
     const horizons = [0.15, 0.35, 0.55, 0.75];
+    const fwdVehicles = spatialGrid
+      ? spatialGrid.queryRadius(ego.x, ego.y, 12.0, this._aebBuf)
+      : allVehicles;
 
     for (let group = 0; group < 2; group++) {
-      const list = group === 0 ? allVehicles : stalledCars;
+      const list = group === 0 ? fwdVehicles : stalledCars;
       if (!list) continue;
       for (let i = 0; i < list.length; i++) {
         const other = list[i];
@@ -550,9 +563,9 @@ export class AgentController {
     return outAccel;
   }
 
-  physicsStep(dt, costmap, allVehicles = null, stalledCars = null) {
+  physicsStep(dt, costmap, allVehicles = null, stalledCars = null, spatialGrid = null) {
     const safeAccel = allVehicles
-      ? this.applySafetyShield(this.currentCmd.accel, allVehicles, stalledCars)
+      ? this.applySafetyShield(this.currentCmd.accel, allVehicles, stalledCars, spatialGrid)
       : this.currentCmd.accel;
 
     this.vehicle.step(

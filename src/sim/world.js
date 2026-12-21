@@ -1,5 +1,6 @@
 import { obbIntersect, twoCircleMinDist } from '../core/math.js';
 import { DRIVER_PRESETS } from '../core/presets.js';
+import { SpatialGrid } from '../core/spatialGrid.js';
 import { createScenario } from '../map/scenarios.js';
 import { CostMap } from '../map/costmap.js';
 import { getCachedFlowField } from '../map/flowfield.js';
@@ -90,6 +91,8 @@ export class SimulationWorld {
 
     this.trafficManager = new TrafficManager(this.scenario, this.costmap, this.seed);
     this.trafficLights = new TrafficLightManager(this.scenario);
+    this.spatialGrid = new SpatialGrid(this.costmap.worldWidth, this.costmap.worldHeight, 16, Math.max(64, desiredTotal + 32));
+    this._queryBuf = [];
     this.trafficManager.seedInitial(this.egoController, this.stalledCars, desiredTotal - 1, this.planInterval);
     this.trafficManager.reassignPlanSlots(this.planInterval);
 
@@ -345,11 +348,14 @@ export class SimulationWorld {
       }
     }
 
-    // 2. Pairwise OBB check across ALL active agents (Ego + background fleet)
+    // 2. Pairwise OBB check across ALL active agents via SpatialGrid
+    this.spatialGrid.rebuild(allVehicles);
     for (let i = 0; i < allVehicles.length; i++) {
       const a = allVehicles[i];
-      for (let j = i + 1; j < allVehicles.length; j++) {
-        const b = allVehicles[j];
+      const nearby = this.spatialGrid.queryRadius(a.x, a.y, 5.5, this._queryBuf);
+      for (let j = 0; j < nearby.length; j++) {
+        const b = nearby[j];
+        if (!(a.id < b.id)) continue;
         const dx = a.x - b.x;
         const dy = a.y - b.y;
         if (dx * dx + dy * dy > 26) continue;
@@ -378,6 +384,7 @@ export class SimulationWorld {
 
     const allAgents = this.getAllAgents();
     const allVehicles = allAgents.map((a) => a.vehicle);
+    this.spatialGrid.rebuild(allVehicles);
     this.stats.totalAgents = allAgents.length;
 
     // 2. Check Ego goal arrival
@@ -420,10 +427,10 @@ export class SimulationWorld {
           if (nextRedSet.has(v.id) || v.v >= 2.2 || a.driverParams.ruleWeight < 0.65) continue;
           const fx = Math.cos(v.theta);
           const fy = Math.sin(v.theta);
-          for (let j = 0; j < allAgents.length; j++) {
-            if (i === j) continue;
-            const ov = allAgents[j].vehicle;
-            if (!nextRedSet.has(ov.id)) continue;
+          const nearby = this.spatialGrid.queryRadius(v.x, v.y, 13.0, this._queryBuf);
+          for (let j = 0; j < nearby.length; j++) {
+            const ov = nearby[j];
+            if (ov.id === v.id || !nextRedSet.has(ov.id)) continue;
             const dx = ov.x - v.x;
             const dy = ov.y - v.y;
             const along = dx * fx + dy * fy;
@@ -470,6 +477,7 @@ export class SimulationWorld {
         exportSamples: agent.vehicle.id === inspectedId,
         trafficLights: this.trafficLights,
         redLightWaitSet: this.redLightWaitSet,
+        spatialGrid: this.spatialGrid,
       });
 
       if (this.trafficLights && this.trafficLights.enabled && this.redLightWaitSet.has(agent.vehicle.id)) {
@@ -505,7 +513,7 @@ export class SimulationWorld {
 
     // 4. Step 60Hz kinematics + unified AEB safety shield for ALL agents
     for (let i = 0; i < allAgents.length; i++) {
-      const wrongWay = allAgents[i].physicsStep(dt, this.costmap, allVehicles, this.stalledCars);
+      const wrongWay = allAgents[i].physicsStep(dt, this.costmap, allVehicles, this.stalledCars, this.spatialGrid);
       if (Math.abs(allAgents[i].vehicle.v) > 1.0) {
         this.stats.movingFrames++;
         if (wrongWay) this.stats.wrongWayFrames++;

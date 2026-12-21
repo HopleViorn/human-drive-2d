@@ -30,6 +30,7 @@
         <div class="telemetry-bar">
           <span class="chip mode" id="telMode">MPPI 巡航</span>
           <span class="chip">观察 <b id="telTarget">主车</b></span>
+          <span class="chip">引擎 <b id="telEngine">init</b></span>
           <span class="chip">车数 <b id="telAgents">22</b></span>
           <span class="chip">车速 <b id="telSpeed">0.0</b> m/s</span>
           <span class="chip">前轮 <b id="telSteer">0.0°</b></span>
@@ -70,7 +71,7 @@
               <span>总 Agent 数量（含主车）</span>
               <b id="agentCountVal">22</b>
             </div>
-            <input type="range" id="agentCountSlider" min="1" max="36" step="1" value="22" />
+            <input type="range" id="agentCountSlider" min="1" max="250" step="1" value="22" />
           </div>
           <div class="legend-row">
             <span><i style="background:#0ea5e9"></i>主车</span>

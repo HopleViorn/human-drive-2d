@@ -107,6 +107,69 @@ function makeLaneSeg(x1, y1, x2, y2, width, isDividerSolid = false, lanesPerDir 
   };
 }
 
+function make4Legs(ewHalf, nsHalf, ewLpd, nsLpd, vDx = 0, vDy = 1) {
+  return [
+    { dirX: 1, dirY: 0, halfRoad: ewHalf, lanesPerDir: ewLpd, mouthDist: nsHalf + 1.6 },
+    { dirX: -1, dirY: 0, halfRoad: ewHalf, lanesPerDir: ewLpd, mouthDist: nsHalf + 1.6 },
+    { dirX: vDx, dirY: vDy, halfRoad: nsHalf, lanesPerDir: nsLpd, mouthDist: ewHalf + 1.6 },
+    { dirX: -vDx, dirY: -vDy, halfRoad: nsHalf, lanesPerDir: nsLpd, mouthDist: ewHalf + 1.6 },
+  ];
+}
+
+function generateLaneSpawns(lanes, stalledCars = [], egoStart = null, spacing = 14.0, endMargin = 8.0) {
+  const spawns = [];
+  for (let i = 0; i < lanes.length; i++) {
+    const lane = lanes[i];
+    const dx = lane.x2 - lane.x1;
+    const dy = lane.y2 - lane.y1;
+    const len = Math.hypot(dx, dy);
+    if (len < 12.0) continue;
+
+    const ux = dx / len;
+    const uy = dy / len;
+    const rx = -lane.dirY;
+    const ry = lane.dirX;
+    const hw = lane.width * 0.5;
+    const lpd = lane.lanesPerDir || 1;
+    const offs = lpd >= 2 ? [hw * 0.25, hw * 0.75] : [hw * 0.5];
+    const fwdTheta = Math.atan2(lane.dirY, lane.dirX);
+    const revTheta = Math.atan2(-lane.dirY, -lane.dirX);
+
+    const sPositions = [];
+    if (len < endMargin * 2) {
+      sPositions.push(len * 0.5);
+    } else {
+      for (let s = endMargin; s <= len - endMargin + 1e-3; s += spacing) {
+        sPositions.push(s);
+      }
+    }
+
+    for (let si = 0; si < sPositions.length; si++) {
+      const s = sPositions[si];
+      const cx = lane.x1 + ux * s;
+      const cy = lane.y1 + uy * s;
+      for (let oi = 0; oi < offs.length; oi++) {
+        const off = offs[oi];
+        const fx = cx + rx * off;
+        const fy = cy + ry * off;
+        const bx = cx - rx * off;
+        const by = cy - ry * off;
+
+        let okF = !egoStart || (fx - egoStart.x) ** 2 + (fy - egoStart.y) ** 2 >= 81.0;
+        let okB = !egoStart || (bx - egoStart.x) ** 2 + (by - egoStart.y) ** 2 >= 81.0;
+        for (let k = 0; k < stalledCars.length && (okF || okB); k++) {
+          const sc = stalledCars[k];
+          if (okF && (fx - sc.x) ** 2 + (fy - sc.y) ** 2 < 81.0) okF = false;
+          if (okB && (bx - sc.x) ** 2 + (by - sc.y) ** 2 < 81.0) okB = false;
+        }
+        if (okF) spawns.push({ label: `L${i}F${si}_${oi}`, x: fx, y: fy, theta: fwdTheta });
+        if (okB) spawns.push({ label: `L${i}B${si}_${oi}`, x: bx, y: by, theta: revTheta });
+      }
+    }
+  }
+  return spawns;
+}
+
 function makeSignal(cx, cy, ewHalfRoad, nsHalfRoad, ewLanesPerDir, nsLanesPerDir, phaseOffset = 0, label = '') {
   const stopBack = 1.8;
   return {
@@ -291,12 +354,6 @@ function buildUrbanGridScenario() {
   ];
 
   // Soft turning-path guide metadata for ALL 11 urban intersections (zero rails — soft reward only!)
-  const make4Legs = (ewHalf, nsHalf, ewLpd, nsLpd, vDx = 0, vDy = 1) => [
-    { dirX: 1, dirY: 0, halfRoad: ewHalf, lanesPerDir: ewLpd, mouthDist: nsHalf + 1.6 },
-    { dirX: -1, dirY: 0, halfRoad: ewHalf, lanesPerDir: ewLpd, mouthDist: nsHalf + 1.6 },
-    { dirX: vDx, dirY: vDy, halfRoad: nsHalf, lanesPerDir: nsLpd, mouthDist: ewHalf + 1.6 },
-    { dirX: -vDx, dirY: -vDy, halfRoad: nsHalf, lanesPerDir: nsLpd, mouthDist: ewHalf + 1.6 },
-  ];
   const junctions = [
     { x: 46, y: 36, boxRadius: 8.8, legs: make4Legs(H_SIDE_W * 0.5, V_SIDE_W * 0.5, 1, 1) },
     { x: v1X(36), y: 36, boxRadius: 8.8, legs: make4Legs(H_SIDE_W * 0.5, V_SIDE_W * 0.5, 1, 1, v1Dx, v1Dy) },
@@ -576,7 +633,7 @@ function buildUrbanGridScenario() {
     worldHeight: H,
     cellSize: CELL_SIZE,
     defaultAgentCount: 22,
-    maxAgentCount: 36,
+    maxAgentCount: 200,
     roadPolygons,
     openZones,
     islands,
@@ -593,7 +650,265 @@ function buildUrbanGridScenario() {
     entryPortals,
     exitPortals,
     interiorSpawns,
+    extraSpawns: generateLaneSpawns(lanes, stalledCars, egoStart, 12.5, 6.0),
     networkNodes,
+    npcRoutes: [],
+    cornerCheckZone: null,
+  };
+}
+
+export function buildParametricCityScenario(opts = {}) {
+  const id = opts.id || 'mega_city';
+  const name = opts.name || '大型城市路网 (200+)';
+  const shortName = opts.shortName || '大型城市';
+  const cols = Math.max(2, Math.round(opts.cols || 5));
+  const rows = Math.max(2, Math.round(opts.rows || 4));
+  const spacingX = opts.spacingX || 100;
+  const spacingY = opts.spacingY || 96;
+  const marginX = opts.marginX || 40;
+  const marginY = opts.marginY || 36;
+  const defaultAgentCount = opts.defaultAgentCount || 120;
+  const maxAgentCount = opts.maxAgentCount || 250;
+  const cellSize = opts.cellSize || 1.0;
+
+  const H_SIDE_W = 11.4;
+  const H_MAIN_W = 15.2;
+  const V_SIDE_W = 11.4;
+  const V_MAIN_W = 15.2;
+
+  const W = marginX * 2 + (cols - 1) * spacingX;
+  const H = marginY * 2 + (rows - 1) * spacingY;
+
+  const xs = [];
+  const vWidths = [];
+  const vLpds = [];
+  for (let c = 0; c < cols; c++) {
+    xs.push(marginX + c * spacingX);
+    const isMain = cols >= 3 ? (c === 1 || c === cols - 2) : c === 0;
+    vWidths.push(isMain ? V_MAIN_W : V_SIDE_W);
+    vLpds.push(isMain ? 2 : 1);
+  }
+
+  const ys = [];
+  const hWidths = [];
+  const hLpds = [];
+  for (let r = 0; r < rows; r++) {
+    ys.push(marginY + r * spacingY);
+    const isMain = rows >= 3 ? (r === 1 || r === rows - 2) : r === 0;
+    hWidths.push(isMain ? H_MAIN_W : H_SIDE_W);
+    hLpds.push(isMain ? 2 : 1);
+  }
+
+  const roadPolygons = [];
+  for (let r = 0; r < rows; r++) {
+    roadPolygons.push(makeSegmentRoad(-6, ys[r], W + 6, ys[r], hWidths[r]).polygon);
+  }
+  for (let c = 0; c < cols; c++) {
+    roadPolygons.push(makeSegmentRoad(xs[c], -6, xs[c], H + 6, vWidths[c]).polygon);
+  }
+
+  const openZones = [];
+  const junctionCenters = [];
+  const junctions = [];
+  const trafficLights = [];
+  const lanes = [];
+
+  for (let r = 0; r < rows; r++) {
+    const ewW = hWidths[r];
+    const ewHalf = ewW * 0.5;
+    const ewLpd = hLpds[r];
+    const isHMain = ewLpd >= 2;
+    for (let c = 0; c < cols; c++) {
+      const nsW = vWidths[c];
+      const nsHalf = nsW * 0.5;
+      const nsLpd = vLpds[c];
+      const isVMain = nsLpd >= 2;
+      const cx = xs[c];
+      const cy = ys[r];
+
+      openZones.push(rectanglePolygon(cx, cy, nsW + 4.8, ewW + 4.8, 0));
+      junctionCenters.push({
+        x: cx,
+        y: cy,
+        radius: 2.8,
+        cost: 9.5,
+        flowMul: 1.8,
+        ccwRadius: isHMain || isVMain ? 8.4 : 7.5,
+        ccwGain: 3.0,
+      });
+      junctions.push({
+        x: cx,
+        y: cy,
+        boxRadius: Math.max(ewHalf, nsHalf) + (isHMain || isVMain ? 3.4 : 3.1),
+        legs: make4Legs(ewHalf, nsHalf, ewLpd, nsLpd),
+      });
+
+      if ((isHMain && isVMain) || ((isHMain || isVMain) && (r + c) % 2 === 0)) {
+        const phaseOffset = (c * 2.6 + r * 4.0) % 18.0;
+        trafficLights.push(makeSignal(cx, cy, ewHalf, nsHalf, ewLpd, nsLpd, phaseOffset, `J${r}_${c}`));
+      }
+    }
+  }
+
+  // Horizontal lanes trimmed cleanly outside intersections
+  for (let r = 0; r < rows; r++) {
+    const y = ys[r];
+    const w = hWidths[r];
+    const lpd = hLpds[r];
+    const isSolid = lpd >= 2;
+    let xStart = 0;
+    for (let c = 0; c < cols; c++) {
+      const pad = vWidths[c] * 0.5 + 4.3;
+      const xEnd = xs[c] - pad;
+      if (xEnd - xStart >= 4) lanes.push(makeLaneSeg(xStart, y, xEnd, y, w, isSolid, lpd));
+      xStart = xs[c] + pad;
+    }
+    if (W - xStart >= 4) lanes.push(makeLaneSeg(xStart, y, W, y, w, isSolid, lpd));
+  }
+
+  // Vertical lanes trimmed cleanly outside intersections
+  for (let c = 0; c < cols; c++) {
+    const x = xs[c];
+    const w = vWidths[c];
+    const lpd = vLpds[c];
+    const isSolid = lpd >= 2;
+    let yStart = 0;
+    for (let r = 0; r < rows; r++) {
+      const pad = hWidths[r] * 0.5 + 4.3;
+      const yEnd = ys[r] - pad;
+      if (yEnd - yStart >= 4) lanes.push(makeLaneSeg(x, yStart, x, yEnd, w, isSolid, lpd));
+      yStart = ys[r] + pad;
+    }
+    if (H - yStart >= 4) lanes.push(makeLaneSeg(x, yStart, x, H, w, isSolid, lpd));
+  }
+
+  // Buildings inset >= 3.3m from every road curb
+  const xBands = [[3, xs[0] - vWidths[0] * 0.5 - 3.3]];
+  for (let c = 0; c < cols - 1; c++) {
+    xBands.push([xs[c] + vWidths[c] * 0.5 + 3.3, xs[c + 1] - vWidths[c + 1] * 0.5 - 3.3]);
+  }
+  xBands.push([xs[cols - 1] + vWidths[cols - 1] * 0.5 + 3.3, W - 3]);
+
+  const yBands = [[3, ys[0] - hWidths[0] * 0.5 - 3.3]];
+  for (let r = 0; r < rows - 1; r++) {
+    yBands.push([ys[r] + hWidths[r] * 0.5 + 3.3, ys[r + 1] - hWidths[r + 1] * 0.5 - 3.3]);
+  }
+  yBands.push([ys[rows - 1] + hWidths[rows - 1] * 0.5 + 3.3, H - 3]);
+
+  const buildings = [];
+  for (let yi = 0; yi < yBands.length; yi++) {
+    const [y1, y2] = yBands[yi];
+    if (y2 - y1 < 8) continue;
+    for (let xi = 0; xi < xBands.length; xi++) {
+      const [x1, x2] = xBands[xi];
+      if (x2 - x1 < 8) continue;
+      buildings.push(rectPolyFromBounds(x1, y1, x2, y2));
+    }
+  }
+
+  // Boundary entry & exit portals across all rows and cols
+  const entryPortals = [];
+  const exitPortals = [];
+  for (let r = 0; r < rows; r++) {
+    const y = ys[r];
+    const hw = hWidths[r] * 0.5;
+    const lpd = hLpds[r];
+    const offs = lpd >= 2 ? [hw * 0.25, hw * 0.75] : [hw * 0.5];
+    for (let oi = 0; oi < offs.length; oi++) {
+      const off = offs[oi];
+      entryPortals.push({ label: `W${r}_${oi}`, x: 12, y: y + off, theta: 0 });
+      entryPortals.push({ label: `E${r}_${oi}`, x: W - 12, y: y - off, theta: Math.PI });
+    }
+    exitPortals.push({ label: `EX_E${r}`, x: W - 12, y: y + hw * 0.5, theta: 0 });
+    exitPortals.push({ label: `EX_W${r}`, x: 12, y: y - hw * 0.5, theta: Math.PI });
+  }
+  for (let c = 0; c < cols; c++) {
+    const x = xs[c];
+    const hw = vWidths[c] * 0.5;
+    const lpd = vLpds[c];
+    const offs = lpd >= 2 ? [hw * 0.25, hw * 0.75] : [hw * 0.5];
+    for (let oi = 0; oi < offs.length; oi++) {
+      const off = offs[oi];
+      entryPortals.push({ label: `N${c}_${oi}`, x: x - off, y: 10, theta: Math.PI * 0.5 });
+      entryPortals.push({ label: `S${c}_${oi}`, x: x + off, y: H - 10, theta: -Math.PI * 0.5 });
+    }
+    exitPortals.push({ label: `EX_S${c}`, x: x - hw * 0.5, y: H - 10, theta: Math.PI * 0.5 });
+    exitPortals.push({ label: `EX_N${c}`, x: x + hw * 0.5, y: 10, theta: -Math.PI * 0.5 });
+  }
+
+  const egoRow = Math.min(1, rows - 1);
+  const egoHw = hWidths[egoRow] * 0.5;
+  const egoOff = hLpds[egoRow] >= 2 ? egoHw * 0.75 : egoHw * 0.5;
+  const egoStart = { x: 14, y: ys[egoRow] + egoOff, theta: 0 };
+  const goal = { x: xs[cols - 1] - Math.min(45, spacingX * 0.45), y: ys[egoRow] + egoOff, radius: 5.5 };
+
+  const stalledCars = [];
+  if (cols >= 3 && rows >= 3) {
+    const sr = Math.min(1, rows - 1);
+    const sHw = hWidths[sr] * 0.5;
+    const sOff = hLpds[sr] >= 2 ? sHw * 0.75 : sHw * 0.5;
+    stalledCars.push({
+      id: 'stall-mega-1',
+      x: (xs[0] + xs[1]) * 0.5,
+      y: ys[sr] + sOff,
+      theta: 0,
+      length: 4.5,
+      width: 1.95,
+    });
+    const sr2 = Math.max(0, rows - 2);
+    const s2Hw = hWidths[sr2] * 0.5;
+    const s2Off = hLpds[sr2] >= 2 ? s2Hw * 0.75 : s2Hw * 0.5;
+    stalledCars.push({
+      id: 'stall-mega-2',
+      x: (xs[cols - 2] + xs[cols - 1]) * 0.5,
+      y: ys[sr2] - s2Off,
+      theta: Math.PI,
+      length: 4.5,
+      width: 1.95,
+    });
+  }
+
+  const interiorSpawns = generateLaneSpawns(lanes, stalledCars, egoStart, 13.0, 7.0);
+
+  const exitPoints = [];
+  for (let r = 0; r < rows; r++) {
+    const hw = hWidths[r] * 0.5;
+    const off = hLpds[r] >= 2 ? hw * 0.75 : hw * 0.5;
+    for (let c = 0; c < cols - 1; c++) {
+      const mx = (xs[c] + xs[c + 1]) * 0.5;
+      exitPoints.push({ label: `H${r}_${c}_E`, x: mx, y: ys[r] + off, theta: 0 });
+      exitPoints.push({ label: `H${r}_${c}_W`, x: mx, y: ys[r] - off, theta: Math.PI });
+    }
+  }
+
+  return {
+    id,
+    name,
+    shortName,
+    description: `${W}×${H}m 参数化网格城市（${cols}×${rows} 路口、${trafficLights.length} 处红绿灯、${entryPortals.length} 入口/${exitPortals.length} 出口）：支持 200+ 辆全栈统一算法车并行运行，并可按行列数扩展至更大规模。`,
+    worldWidth: W,
+    worldHeight: H,
+    cellSize,
+    defaultAgentCount,
+    maxAgentCount,
+    roadPolygons,
+    openZones,
+    islands: [],
+    roundabouts: [],
+    junctionCenters,
+    junctions,
+    trafficLights,
+    buildings,
+    lanes,
+    stalledCars,
+    egoStart,
+    goal,
+    exitPoints,
+    entryPortals,
+    exitPortals,
+    interiorSpawns,
+    extraSpawns: [],
+    networkNodes: [],
     npcRoutes: [],
     cornerCheckZone: null,
   };
@@ -923,6 +1238,7 @@ function buildPlazaChaosScenario() {
 
 export const SCENARIO_LIST = [
   buildUrbanGridScenario,
+  buildParametricCityScenario,
   buildFiveWayScenario,
   buildStalledOvertakeScenario,
   buildBlindIntersectionScenario,
@@ -933,6 +1249,8 @@ export function createScenario(id = 'five_way') {
   switch (id) {
     case 'urban_grid':
       return buildUrbanGridScenario();
+    case 'mega_city':
+      return buildParametricCityScenario();
     case 'stalled_overtake':
       return buildStalledOvertakeScenario();
     case 'blind_intersection':
