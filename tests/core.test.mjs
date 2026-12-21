@@ -477,3 +477,260 @@ test('Red-light stopped vehicles maintain straight headings in urban_grid', () =
   assert.ok(meanErr < 3.5, `Expected mean red-light heading error < 3.5 deg, got ${meanErr.toFixed(2)} deg`);
   assert.ok(pctOver10 < 5.0, `Expected < 5% red-light stops > 10 deg crooked, got ${pctOver10.toFixed(1)}%`);
 });
+
+test('Oncoming car waits in its own lane when facing a borrowing car', () => {
+  const world = new SimulationWorld({ scenarioId: 'urban_grid', presetId: 'balanced', agentCount: 1, autoRotateGoal: false, seed: 2026 });
+  world.setTrafficLightsEnabled(false);
+  // Ego (WB) already mid-borrow in EB lane passing stall-net-2 at (198,201.15)
+  world.ego.x = 204;
+  world.ego.y = 206.8;
+  world.ego.theta = Math.PI;
+  world.ego.v = 6.0;
+  world.setGoal(12, 201.15, 5.2);
+
+  // Oncoming EB car in its own legal lane (y=206.85)
+  const onc = new Vehicle({ id: 'oncoming', x: 182, y: 206.85, theta: 0, v: 7.5 });
+  const cOnc = new AgentController({
+    vehicle: onc,
+    isEgo: false,
+    presetId: 'balanced',
+    driverParams: { ...DRIVER_PRESETS.balanced },
+    seed: 99,
+    planSlot: 1,
+    costmap: world.costmap,
+    goal: { x: 348, y: 206.85, radius: 5.2 },
+    flowField: getCachedFlowField(world.costmap, 348, 206.85, 5.2),
+    initialVehicles: [world.ego],
+    stalledCars: world.stalledCars,
+  });
+  world.trafficManager.agents = [cOnc];
+  world.trafficManager.targetCount = 1;
+
+  let oncWrongFrames = 0;
+  let minOncY = Infinity;
+  let minOncV = Infinity;
+  for (let i = 0; i < 60 * 6; i++) {
+    world.step();
+    if (world.costmap.isWrongWay(onc.x, onc.y, onc.theta)) oncWrongFrames++;
+    if (onc.y < minOncY) minOncY = onc.y;
+    if (onc.v < minOncV) minOncV = onc.v;
+  }
+  assert.equal(world.stats.allAgentCollisions, 0, 'Head-on borrow yield must have zero collisions');
+  assert.equal(oncWrongFrames, 0, `Expected oncoming car to never swerve into wrong-way lane, got ${oncWrongFrames} frames`);
+  assert.ok(minOncY > 204.2, `Expected oncoming car to stay in EB lane (y > 204.2), got minY=${minOncY.toFixed(2)}`);
+  assert.ok(minOncV < 4.5, `Expected oncoming car to slow down in-lane for borrower, got minV=${minOncV.toFixed(2)}`);
+});
+
+test('Borrowing car waits in its own lane for oncoming traffic before overtaking', () => {
+  const world = new SimulationWorld({ scenarioId: 'urban_grid', presetId: 'balanced', agentCount: 1, autoRotateGoal: false, seed: 2026 });
+  world.setTrafficLightsEnabled(false);
+  // Ego (WB) approaching stall-net-2 at (198, 201.15)
+  world.ego.x = 222;
+  world.ego.y = 201.15;
+  world.ego.theta = Math.PI;
+  world.ego.v = 7.0;
+  world.setGoal(12, 201.15, 5.2);
+
+  const onc = new Vehicle({ id: 'oncoming', x: 168, y: 206.85, theta: 0, v: 7.0 });
+  const cOnc = new AgentController({
+    vehicle: onc,
+    isEgo: false,
+    presetId: 'balanced',
+    driverParams: { ...DRIVER_PRESETS.balanced },
+    seed: 99,
+    planSlot: 1,
+    costmap: world.costmap,
+    goal: { x: 348, y: 206.85, radius: 5.2 },
+    flowField: getCachedFlowField(world.costmap, 348, 206.85, 5.2),
+    initialVehicles: [world.ego],
+    stalledCars: world.stalledCars,
+  });
+  world.trafficManager.agents = [cOnc];
+  world.trafficManager.targetCount = 1;
+
+  let oncWrongFrames = 0;
+  let borrowedTooEarly = false;
+  for (let i = 0; i < 60 * 16; i++) {
+    world.step();
+    if (world.costmap.isWrongWay(onc.x, onc.y, onc.theta)) oncWrongFrames++;
+    if (onc.x < world.ego.x && world.ego.y > 203.8) {
+      borrowedTooEarly = true;
+    }
+  }
+  assert.equal(world.stats.allAgentCollisions, 0, 'Pre-borrow yield and overtake must have zero collisions');
+  assert.equal(oncWrongFrames, 0, `Expected oncoming car to stay in own lane, got ${oncWrongFrames} wrong-way frames`);
+  assert.equal(borrowedTooEarly, false, 'Expected WB car to wait in own lane until EB oncoming car passed');
+  assert.ok(world.ego.x < 190, `Expected WB car to smoothly borrow and pass stall-net-2 after oncoming cleared, ended at x=${world.ego.x.toFixed(1)}`);
+});
+
+test('Yield speed, not lane when encountering a crossing vehicle at intersection', () => {
+  const world = new SimulationWorld({ scenarioId: 'urban_grid', presetId: 'balanced', agentCount: 1, autoRotateGoal: false, seed: 2026 });
+  world.setTrafficLightsEnabled(false);
+  world.stalledCars = [];
+  world.ego.x = 32;
+  world.ego.y = 38.85;
+  world.ego.theta = 0;
+  world.ego.v = 7.5;
+  world.setGoal(348, 38.85, 5.2);
+
+  const cr = new Vehicle({ id: 'crosser', x: 43.15, y: 35.0, theta: Math.PI * 0.5, v: 4.5 });
+  const cCr = new AgentController({
+    vehicle: cr,
+    isEgo: false,
+    presetId: 'aggressive',
+    driverParams: { ...DRIVER_PRESETS.aggressive },
+    seed: 77,
+    planSlot: 1,
+    costmap: world.costmap,
+    goal: { x: 43.15, y: 230, radius: 5.2 },
+    flowField: getCachedFlowField(world.costmap, 43.15, 230, 5.2),
+    initialVehicles: [world.ego],
+    stalledCars: [],
+  });
+  world.trafficManager.agents = [cCr];
+  world.trafficManager.targetCount = 1;
+
+  let wrongFrames = 0;
+  let maxAbsLaneErr = 0;
+  let minEgoV = Infinity;
+  const tmp = {};
+  for (let i = 0; i < 60 * 5; i++) {
+    world.step();
+    if (world.costmap.isWrongWay(world.ego.x, world.ego.y, world.ego.theta)) wrongFrames++;
+    world.costmap.sampleLaneInfo(world.ego.x, world.ego.y, world.ego.theta, tmp);
+    if (tmp.onRoad) maxAbsLaneErr = Math.max(maxAbsLaneErr, Math.abs(tmp.laneErr));
+    if (world.ego.v < minEgoV) minEgoV = world.ego.v;
+  }
+  assert.equal(world.stats.allAgentCollisions, 0, 'Crossing yield must have zero collisions');
+  assert.equal(wrongFrames, 0, `Expected 0 wrong-way frames during crossing yield, got ${wrongFrames}`);
+  assert.ok(maxAbsLaneErr < 0.75, `Expected Ego to stay in lane (max |laneErr| < 0.75m), got ${maxAbsLaneErr.toFixed(3)}m`);
+  assert.ok(minEgoV < 5.0, `Expected Ego to slow down for crossing car, got minV=${minEgoV.toFixed(2)}`);
+});
+
+test('Yield speed, not lane behind a slow lead vehicle on a 2-lane road', () => {
+  const world = new SimulationWorld({ scenarioId: 'urban_grid', presetId: 'balanced', agentCount: 1, autoRotateGoal: false, seed: 2026 });
+  world.setTrafficLightsEnabled(false);
+  world.stalledCars = [];
+  world.ego.x = 70;
+  world.ego.y = 38.85;
+  world.ego.theta = 0;
+  world.ego.v = 8.0;
+  world.setGoal(348, 38.85, 5.2);
+
+  const slowCar = new Vehicle({ id: 'slow', x: 92, y: 38.85, theta: 0, v: 0.2 });
+  const cSlow = new AgentController({
+    vehicle: slowCar,
+    isEgo: false,
+    presetId: 'cautious',
+    driverParams: { ...DRIVER_PRESETS.cautious, targetSpeed: 1.0 },
+    seed: 55,
+    planSlot: 1,
+    costmap: world.costmap,
+    goal: { x: 348, y: 38.85, radius: 5.2 },
+    flowField: getCachedFlowField(world.costmap, 348, 38.85, 5.2),
+    initialVehicles: [world.ego],
+    stalledCars: [],
+  });
+  world.trafficManager.agents = [cSlow];
+  world.trafficManager.targetCount = 1;
+
+  let wrongFrames = 0;
+  for (let i = 0; i < 60 * 6; i++) {
+    world.step();
+    if (world.costmap.isWrongWay(world.ego.x, world.ego.y, world.ego.theta)) wrongFrames++;
+  }
+  assert.equal(world.stats.allAgentCollisions, 0, 'Slow-lead following must have zero collisions');
+  assert.equal(wrongFrames, 0, `Expected Ego to stay in own lane without crossing centerline, got ${wrongFrames} wrong-way frames`);
+});
+
+test('Roundabout entry yields to circulating vehicle before entering', () => {
+  const world = new SimulationWorld({ scenarioId: 'urban_grid', presetId: 'balanced', agentCount: 1, autoRotateGoal: false, seed: 2026 });
+  world.setTrafficLightsEnabled(false);
+  world.stalledCars = [];
+  // Ego approaching roundabout (148,120, outerR=21.5) from West on H1
+  world.ego.x = 114;
+  world.ego.y = 121.9;
+  world.ego.theta = 0;
+  world.ego.v = 6.0;
+  world.setGoal(348, 123.8, 5.2);
+
+  // Circulating car inside NW quadrant moving CCW toward West entry
+  const ang = -Math.PI * 0.78;
+  const rCirc = 16.5;
+  const cx = 148 + Math.cos(ang) * rCirc;
+  const cy = 120 + Math.sin(ang) * rCirc;
+  const cTheta = Math.atan2(-(cx - 148), cy - 120);
+  const circ = new Vehicle({ id: 'circ', x: cx, y: cy, theta: cTheta, v: 6.0 });
+  const cCirc = new AgentController({
+    vehicle: circ,
+    isEgo: false,
+    presetId: 'balanced',
+    driverParams: { ...DRIVER_PRESETS.balanced },
+    seed: 88,
+    planSlot: 1,
+    costmap: world.costmap,
+    goal: { x: 145.6, y: 230, radius: 5.2 },
+    flowField: getCachedFlowField(world.costmap, 145.6, 230, 5.2),
+    initialVehicles: [world.ego],
+    stalledCars: [],
+  });
+  world.trafficManager.agents = [cCirc];
+  world.trafficManager.targetCount = 1;
+
+  let enteredWhileBlocked = false;
+  for (let i = 0; i < 60 * 14; i++) {
+    world.step();
+    const dEgo = Math.hypot(world.ego.x - 148, world.ego.y - 120);
+    const dCirc = Math.hypot(circ.x - 148, circ.y - 120);
+    if (dEgo < 20.5 && dCirc < 21.5 && circ.y < 126 && circ.x < 142 && Math.hypot(world.ego.x - circ.x, world.ego.y - circ.y) < 10.0) {
+      enteredWhileBlocked = true;
+    }
+  }
+  assert.equal(world.stats.allAgentCollisions, 0, 'Roundabout yield must have zero collisions');
+  assert.equal(enteredWhileBlocked, false, 'Expected Ego to wait outside r>=20.5m while NW circulating car passed');
+  assert.ok(world.ego.x > 148, `Expected Ego to enter and cross roundabout after yield, ended at x=${world.ego.x.toFixed(1)}`);
+});
+
+test('Left turn at (246,120) yields to oncoming straight vehicle', () => {
+  const world = new SimulationWorld({ scenarioId: 'urban_grid', presetId: 'balanced', agentCount: 1, autoRotateGoal: false, seed: 2026 });
+  world.setTrafficLightsEnabled(false);
+  world.stalledCars = [];
+  // Ego (EB) turning left (North) onto V2 at (246,120)
+  world.ego.x = 224;
+  world.ego.y = 121.9;
+  world.ego.theta = 0;
+  world.ego.v = 6.5;
+  world.setGoal(249.8, 10.0, 5.2);
+
+  // Oncoming straight WB car on H1
+  const onc = new Vehicle({ id: 'wb-straight', x: 266, y: 118.1, theta: Math.PI, v: 7.5 });
+  const cOnc = new AgentController({
+    vehicle: onc,
+    isEgo: false,
+    presetId: 'balanced',
+    driverParams: { ...DRIVER_PRESETS.balanced },
+    seed: 66,
+    planSlot: 1,
+    costmap: world.costmap,
+    goal: { x: 12, y: 116.2, radius: 5.2 },
+    flowField: getCachedFlowField(world.costmap, 12, 116.2, 5.2),
+    initialVehicles: [world.ego],
+    stalledCars: [],
+  });
+  world.trafficManager.agents = [cOnc];
+  world.trafficManager.targetCount = 1;
+
+  let minEgoV = Infinity;
+  let cutInFront = false;
+  for (let i = 0; i < 60 * 12; i++) {
+    world.step();
+    if (world.ego.v < minEgoV) minEgoV = world.ego.v;
+    if (world.ego.y < 119.5 && onc.x > 246 && onc.x < 262) {
+      cutInFront = true;
+    }
+  }
+  assert.equal(world.stats.allAgentCollisions, 0, 'Left-turn yield must have zero collisions');
+  assert.equal(cutInFront, false, 'Expected left-turning Ego to wait until oncoming WB straight car cleared');
+  assert.ok(minEgoV < 4.5, `Expected left-turning Ego to slow/yield for oncoming straight traffic, got minV=${minEgoV.toFixed(2)}`);
+  assert.ok(world.ego.y < 108, `Expected left-turning Ego to finish turning North after yielding, ended at y=${world.ego.y.toFixed(1)}`);
+});

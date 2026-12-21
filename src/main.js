@@ -518,7 +518,17 @@ function updateTelemetry() {
   telMode.textContent = inspected.mode;
   telMode.className = 'chip mode';
   if (inspected.mode === '紧急避障' || inspected.mode === '红灯排队') telMode.classList.add('danger');
-  else if (inspected.mode === '盲区减速' || inspected.mode === '借道绕行' || inspected.mode === '礼让博弈') telMode.classList.add('warn');
+  else if (
+    inspected.mode === '盲区减速' ||
+    inspected.mode === '借道绕行' ||
+    inspected.mode === '礼让博弈' ||
+    inspected.mode === '对向礼让' ||
+    inspected.mode === '借道等待' ||
+    inspected.mode === '环岛让行' ||
+    inspected.mode === '转弯让直' ||
+    inspected.mode === '防堵等待' ||
+    inspected.mode === '让速等待'
+  ) telMode.classList.add('warn');
   else if (inspected.mode === '到达目标') telMode.classList.add('ok');
 
   telTarget.textContent = inspected.isEgo ? '主车' : inspected.vehicle.id;

@@ -8,7 +8,7 @@ function isInOpenZone(costmap, x, y) {
   return costmap.isOpenZone[gy * costmap.gridW + gx] === 1;
 }
 
-export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoState = null, costmap = null) {
+export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoState = null, costmap = null, ruleCtx = null) {
   let candidates = allObstacles;
   if (egoState) {
     const reals = [];
@@ -56,6 +56,9 @@ export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoS
     let latMul = 1.0;
     let isSameDir = false;
     let isParallelAdj = false;
+    let isOncoming = false;
+    let isCrossing = false;
+    let isOncomingIntruder = false;
     if (egoState && !o.isPhantom && !o.isStalled) {
       const dx = o.x - egoState.x;
       const dy = o.y - egoState.y;
@@ -63,33 +66,67 @@ export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoS
       const rightDot = dx * egoRx + dy * egoRy;
       const cosRel = egoFx * cos + egoFy * sin;
       const headingDot = Math.abs(cosRel);
-      const isCrossing = headingDot < 0.75;
+      isCrossing = headingDot < 0.78;
+      isOncoming = cosRel < -0.55;
       const obsInOpen = isInOpenZone(costmap, o.x, o.y);
       isSameDir = cosRel > 0.72;
       isParallelAdj = cosRel > 0.80 && Math.abs(rightDot) > 2.25;
+      isOncomingIntruder = Boolean(
+        isOncoming &&
+          along > -1.0 &&
+          Math.abs(rightDot) < 3.4 &&
+          costmap &&
+          costmap.isWrongWay(o.x, o.y, o.theta)
+      );
 
       if (isParallelAdj) {
         // Confident parallel-lane comfort (including stopped side-by-side red-light queuing!)
         latMul = o.v < 1.8 ? 0.48 : 0.66;
       }
 
-      if (o.v > 0.8) {
-        if ((obsInOpen || egoInOpen) && egoState.v > 3.5 && cosRel < -0.5 && along > 0 && Math.abs(rightDot) < 6.5) {
+      if (isOncoming && along > 0 && Math.abs(rightDot) < 5.0 && (obsInOpen || egoInOpen || (ruleCtx && !ruleCtx.allowOncomingBorrow))) {
+        if (o.v > 0.8 || egoState.v > 3.5) {
           headOnClosing = true;
         }
+      }
 
-        if ((egoState.delta || 0) < -0.14 && cosRel < -0.55 && along > 0 && along < 26 && o.v > 1.2) {
+      if (ruleCtx && ruleCtx.egoApproachingRoundabout && ruleCtx.activeRoundabout) {
+        const rb = ruleCtx.activeRoundabout;
+        const dObs = Math.hypot(o.x - rb.x, o.y - rb.y);
+        if (dObs > rb.islandRadius - 0.5 && dObs < rb.outerRadius + 1.5) {
+          priorityMul = Math.max(priorityMul, 1.85);
+          extraFront = Math.max(extraFront, 2.2);
+        }
+      } else if (ruleCtx && ruleCtx.egoInRoundabout && ruleCtx.activeRoundabout) {
+        const rb = ruleCtx.activeRoundabout;
+        const dObs = Math.hypot(o.x - rb.x, o.y - rb.y);
+        if (dObs >= rb.outerRadius + 0.5) {
+          priorityMul = Math.min(priorityMul, 0.78);
+        }
+      }
+
+      if (o.v > 0.8) {
+        if (
+          ((egoState.delta || 0) < -0.14 || (ruleCtx && ruleCtx.turnType === 'left')) &&
+          isOncoming &&
+          along > 0 &&
+          along < 28 &&
+          o.v > 1.0
+        ) {
           // Left-turn yields to oncoming straight traffic
-          priorityMul = Math.max(priorityMul, 1.65);
-          extraFront = 1.8;
+          priorityMul = Math.max(priorityMul, 1.80);
+          extraFront = Math.max(extraFront, 2.0);
+        } else if (ruleCtx && ruleCtx.turnType === 'right' && isCrossing && obsInOpen && o.v > 1.0) {
+          // Right-turn yields to straight/circulating traffic inside junction
+          priorityMul = Math.max(priorityMul, 1.55);
         } else if ((rightDot > 1.2 && along > -1.2 && isCrossing) || (obsInOpen && !egoInOpen)) {
           // Yield right-of-way to vehicle on our right or already inside the open junction
-          priorityMul = 1.48;
+          priorityMul = Math.max(priorityMul, 1.48);
         } else if (egoInOpen && !obsInOpen && o.v < 2.0) {
           // Already inside junction; gently assert to break symmetric standoff
-          priorityMul = 0.80;
+          priorityMul = Math.min(priorityMul, 0.80);
         } else if (along > 0.5 && rightDot < -1.5 && isCrossing && egoState.v > o.v + 1.0 && !obsInOpen) {
-          priorityMul = 0.92;
+          priorityMul = Math.min(priorityMul, 0.92);
         }
       }
     }
@@ -109,6 +146,9 @@ export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoS
       isPhantom: o.isPhantom,
       isSameDir,
       isParallelAdj,
+      isOncoming,
+      isCrossing,
+      isOncomingIntruder,
       weight: o.weight !== undefined ? o.weight : 1.0,
       cos,
       sin,
@@ -140,7 +180,11 @@ export function evaluateDsfAtStep(egoX, egoY, egoTheta, egoV, preparedObstacles,
 
   for (let i = 0; i < preparedObstacles.length; i++) {
     const o = preparedObstacles[i];
-    const damp = o.isPhantom ? (tFuture < 1.55 ? tFuture : 1.55) : o.isStalled ? 0 : tFuture;
+    let damp = o.isPhantom ? (tFuture < 1.55 ? tFuture : 1.55) : o.isStalled ? 0 : tFuture;
+    if (o.isOncomingIntruder && egoV < 2.4 && tFuture > 1.05) {
+      const vFrac = clamp(Math.max(0, egoV) / 2.4, 0, 1);
+      damp = 1.05 + (tFuture - 1.05) * (0.18 + 0.82 * vFrac);
+    }
     const ox = o.x + o.vx * damp;
     const oy = o.y + o.vy * damp;
 

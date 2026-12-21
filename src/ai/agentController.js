@@ -5,6 +5,7 @@ import { JunctionGuideResolver } from '../map/junctionGuides.js';
 import { HumanPerception } from './perception.js';
 import { MPPIPlanner } from './mppi.js';
 import { planHybridAStar } from './hybridAStar.js';
+import { evaluateTrafficRules } from './trafficRules.js';
 
 export class AgentController {
   constructor(opts) {
@@ -35,6 +36,8 @@ export class AgentController {
     this.progressAnchor = { x: this.vehicle.x, y: this.vehicle.y, t: 0 };
     this.patienceAccum = 0;
     this.stuckTotalSec = 0;
+    this.ruleWaitSec = 0;
+    this.lastRuleCtx = null;
     this.activeJunctionState = null;
 
     this.mode = 'MPPI 巡航';
@@ -63,6 +66,8 @@ export class AgentController {
     this.hybridCursor = 0;
     this.hybridTimer = 0;
     this.stuckStartPos = null;
+    this.ruleWaitSec = 0;
+    this.lastRuleCtx = null;
     this.activeJunctionState = null;
     this.progressAnchor = { x: this.vehicle.x, y: this.vehicle.y, t: simTime };
     return true;
@@ -148,6 +153,13 @@ export class AgentController {
 
     // Queued calmly at a red light (or behind a red-light queue): freeze stuck timers!
     if (this.waitingAtRedLight) {
+      this.progressAnchor.t += dt;
+      this.stuckTotalSec = 0;
+      return;
+    }
+
+    // Waiting politely for traffic rules (oncoming traffic, roundabout, crossing, box-block): freeze stuck timers!
+    if (this.lastRuleCtx && this.lastRuleCtx.hasYieldStop && this.ruleWaitSec < 6.5) {
       this.progressAnchor.t += dt;
       this.stuckTotalSec = 0;
       return;
@@ -253,34 +265,9 @@ export class AgentController {
       ? trafficLights.getActiveStopLinesForAgent(this.vehicle, simTime)
       : [];
 
-    // Check whether a stationary stalled car blocks our lane ahead
-    const lInfo = costmap.sampleLaneInfo
-      ? costmap.sampleLaneInfo(this.vehicle.x, this.vehicle.y, this.vehicle.theta, {})
-      : null;
-    const isMultiLane = Boolean(lInfo && lInfo.onRoad && lInfo.lanesPerDir >= 2);
-    const minAlong = isMultiLane ? -2.5 : -6.5;
-    const maxAlong = isMultiLane ? 22.0 : 24.0;
-    const maxLat = isMultiLane ? 2.25 : 5.0;
-
-    let stalledAhead = false;
     const fx = Math.cos(this.vehicle.theta);
     const fy = Math.sin(this.vehicle.theta);
     const perceived = this.lastPerception.vehicles;
-    for (let i = 0; i < perceived.length; i++) {
-      const o = perceived[i];
-      if (!o.isStalled) continue;
-      const dx = o.x - this.vehicle.x;
-      const dy = o.y - this.vehicle.y;
-      const along = dx * fx + dy * fy;
-      const lat = Math.abs(-dx * fy + dy * fx);
-      if (along > minAlong && along < maxAlong && lat < maxLat) {
-        stalledAhead = true;
-        break;
-      }
-    }
-
-    // On 4-lane boulevards, stay on the legal side of the double-yellow and change to the open parallel lane
-    const allowOncomingBorrow = stalledAhead && !isMultiLane;
 
     // Detect if queued at a red light OR queued behind another car waiting at red
     let waitingRed = false;
@@ -306,11 +293,11 @@ export class AgentController {
     this.waitingAtRedLight = waitingRed;
 
     const distGoal = Math.hypot(this.vehicle.x - this.flowField.goalX, this.vehicle.y - this.flowField.goalY);
-    this.checkStallAndRecovery(simTime, planDt, distGoal, costmap, allVehicles, stalledCars);
-
     if (holdAtGoal) {
       this.allowReverse = false;
       this.waitingAtRedLight = false;
+      this.lastRuleCtx = null;
+      this.ruleWaitSec = 0;
       this.currentCmd = {
         accel: clamp(-this.vehicle.v * 2.2, VEHICLE_PARAMS.maxBrake, 0.2),
         steerRate: clamp(-this.vehicle.delta * 2.0, -VEHICLE_PARAMS.maxSteerRate, VEHICLE_PARAMS.maxSteerRate),
@@ -340,6 +327,34 @@ export class AgentController {
       this.activeJunctionState = null;
     }
 
+    const egoAtGreenLight = Boolean(
+      trafficLights &&
+        trafficLights.enabled &&
+        trafficLights.isPointAtGreenIntersection(this.vehicle.x, this.vehicle.y, this.vehicle, simTime)
+    );
+    const ruleCtx = evaluateTrafficRules(this.vehicle, costmap, perceived, this.driverParams, {
+      turnGuide,
+      activeStopLines: this.activeStopLines,
+      patienceRelief,
+      ruleWaitSec: this.ruleWaitSec,
+      egoAtGreenLight,
+    });
+    this.lastRuleCtx = ruleCtx;
+
+    if (ruleCtx.hasYieldStop && this.vehicle.v < 2.0 && !this.waitingAtRedLight) {
+      this.ruleWaitSec += planDt;
+    } else {
+      this.ruleWaitSec = Math.max(0, this.ruleWaitSec - planDt * 2.0);
+    }
+
+    this.checkStallAndRecovery(simTime, planDt, distGoal, costmap, allVehicles, stalledCars);
+    const updatedLocalTarget = this.getActiveLocalTarget();
+    const updatedAllowReverse = Boolean(updatedLocalTarget && updatedLocalTarget.dir < 0);
+    this.allowReverse = updatedAllowReverse;
+
+    const stalledAhead = ruleCtx.stalledInOwnLane;
+    const allowOncomingBorrow = ruleCtx.allowOncomingBorrow;
+
     const res = this.mppi.plan(
       this.vehicle,
       this.flowField,
@@ -347,10 +362,10 @@ export class AgentController {
       this.lastPerception.allObstacles,
       this.driverParams,
       {
-        allowReverse,
-        localTarget,
+        allowReverse: updatedAllowReverse,
+        localTarget: updatedLocalTarget,
         patienceRelief,
-        hybridActive: Boolean(localTarget),
+        hybridActive: Boolean(updatedLocalTarget),
         exportSamples,
         activeStopLines: this.activeStopLines,
         stalledAhead,
@@ -358,14 +373,20 @@ export class AgentController {
         planDt,
         trafficLights,
         turnGuide,
+        ruleCtx,
       }
     );
 
     this.currentCmd = { accel: res.accelCmd, steerRate: res.steerRateCmd };
-    if (this.waitingAtRedLight && !localTarget && !allowReverse && Math.abs(this.vehicle.v) < 0.35) {
+    if (
+      (this.waitingAtRedLight || ruleCtx.hasYieldStop) &&
+      !updatedLocalTarget &&
+      !updatedAllowReverse &&
+      Math.abs(this.vehicle.v) < 0.35
+    ) {
       this.currentCmd.steerRate = clamp(-this.vehicle.delta * 2.5, -0.8, 0.8);
     }
-    this.mode = this.waitingAtRedLight && !localTarget ? '红灯排队' : res.mode;
+    this.mode = this.waitingAtRedLight && !updatedLocalTarget ? '红灯排队' : res.mode;
     this.lastPlanMs = res.computeMs;
     if (res.phantomActive) this.phantomTriggers++;
     return { ...res, waitingRed: this.waitingAtRedLight };
@@ -542,7 +563,17 @@ export class AgentController {
       this.driverParams.targetSpeed + 1.2,
       this.allowReverse
     );
-    this.vehicle.turnSignal = this.vehicle.delta < -0.18 ? -1 : this.vehicle.delta > 0.18 ? 1 : 0;
+    const guideTurn =
+      this.activeJunctionState && this.activeJunctionState.guide
+        ? this.activeJunctionState.guide.turnType
+        : null;
+    if (guideTurn === 'left' || (this.lastRuleCtx && this.lastRuleCtx.allowOncomingBorrow)) {
+      this.vehicle.turnSignal = -1;
+    } else if (guideTurn === 'right') {
+      this.vehicle.turnSignal = 1;
+    } else {
+      this.vehicle.turnSignal = this.vehicle.delta < -0.18 ? -1 : this.vehicle.delta > 0.18 ? 1 : 0;
+    }
 
     const wrongWayNow = costmap.isWrongWay(this.vehicle.x, this.vehicle.y, this.vehicle.theta);
     if (this.vehicle.trail.length > 0) {
