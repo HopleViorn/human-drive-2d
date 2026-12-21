@@ -89,7 +89,7 @@ export class TrafficLightManager {
     return active;
   }
 
-  evaluateStopLinesAtStep(x, y, v, activeStopLines, ruleWeight) {
+  evaluateStopLinesAtStep(x, y, v, activeStopLines, ruleWeight, theta = null) {
     if (!activeStopLines || activeStopLines.length === 0 || ruleWeight <= 0.05) return 0;
     let total = 0;
     for (let i = 0; i < activeStopLines.length; i++) {
@@ -110,6 +110,13 @@ export class TrafficLightManager {
           const ex = v - (vAllow + 0.25);
           total += ruleWeight * 8.0 * ex * ex;
         }
+      }
+
+      if (theta !== null && s > -22.0 && s <= 0.5) {
+        const hDot = Math.cos(theta) * sl.nx + Math.sin(theta) * sl.ny;
+        const mis = 1.0 - Math.max(-1, Math.min(1, hDot));
+        const alignW = s > -11.0 ? 460.0 : 220.0;
+        total += ruleWeight * alignW * mis;
       }
     }
     return total;

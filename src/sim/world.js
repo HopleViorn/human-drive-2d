@@ -34,8 +34,8 @@ export class SimulationWorld {
     this.loadScenario(this.scenarioId, this.seed, this.requestedAgentCount);
   }
 
-  computePlanInterval(_totalAgents) {
-    return 4; // 15Hz staggered across all agents (well under 16ms frame budget up to 28 agents)
+  computePlanInterval(totalAgents) {
+    return totalAgents > 24 ? 5 : 4;
   }
 
   loadScenario(scenarioId, seed = this.seed, agentCountOverride = null) {
@@ -543,7 +543,9 @@ export class SimulationWorld {
   pickNextExitGoal() {
     const exits = this.scenario.exitPoints;
     if (!exits || exits.length < 2) return;
-    const minDist = this.scenario.networkNodes ? 52 : 32;
+    const minDist = this.scenario.networkNodes
+      ? Math.max(52, Math.min(this.costmap.worldWidth, this.costmap.worldHeight) * 0.35)
+      : 32;
     const fx = Math.cos(this.ego.theta);
     const fy = Math.sin(this.ego.theta);
     const goalRadius = this.scenario.networkNodes ? 5.0 : 4.8;

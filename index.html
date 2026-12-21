@@ -17,6 +17,7 @@
         </div>
       </div>
       <div class="top-actions">
+        <button id="btnFullscreen" class="btn">全屏</button>
         <button id="btnFocusEgo" class="btn">回到主车</button>
         <button id="btnPlayPause" class="btn primary">暂停</button>
         <button id="btnReset" class="btn">重置</button>
@@ -29,7 +30,7 @@
         <div class="telemetry-bar">
           <span class="chip mode" id="telMode">MPPI 巡航</span>
           <span class="chip">观察 <b id="telTarget">主车</b></span>
-          <span class="chip">车数 <b id="telAgents">16</b></span>
+          <span class="chip">车数 <b id="telAgents">22</b></span>
           <span class="chip">车速 <b id="telSpeed">0.0</b> m/s</span>
           <span class="chip">前轮 <b id="telSteer">0.0°</b></span>
           <span class="chip">单车 <b id="telPlanMs">0.0</b> ms</span>
@@ -41,8 +42,16 @@
 
         <div class="canvas-box">
           <canvas id="simCanvas"></canvas>
+          <div class="canvas-hud">
+            <button id="btnHudPlayPause" class="hud-btn hud-fs-only" title="暂停/继续">暂停</button>
+            <button id="btnZoomIn" class="hud-btn" title="放大">+</button>
+            <button id="btnZoomOut" class="hud-btn" title="缩小">−</button>
+            <button id="btnZoomReset" class="hud-btn" title="重置视角">1:1</button>
+            <button id="btnFollow" class="hud-btn" title="跟随当前观察车辆">跟随</button>
+            <button id="btnCanvasFullscreen" class="hud-btn" title="全屏/退出">全屏</button>
+          </div>
           <div id="toast" class="toast" aria-live="polite"></div>
-          <div class="canvas-hint" id="canvasHint">点击道路任意位置 → 重算流场并切换主车目标点</div>
+          <div class="canvas-hint" id="canvasHint">点选道路设目标 · 拖动平移地图 · 滚轮/双指缩放</div>
         </div>
 
         <div class="scenario-desc" id="scenarioDesc"></div>
@@ -59,9 +68,9 @@
           <div class="slider-item">
             <div class="slider-head">
               <span>总 Agent 数量（含主车）</span>
-              <b id="agentCountVal">16</b>
+              <b id="agentCountVal">22</b>
             </div>
-            <input type="range" id="agentCountSlider" min="1" max="28" step="1" value="16" />
+            <input type="range" id="agentCountSlider" min="1" max="36" step="1" value="22" />
           </div>
           <div class="legend-row">
             <span><i style="background:#0ea5e9"></i>主车</span>

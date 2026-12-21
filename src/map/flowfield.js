@@ -165,12 +165,24 @@ export class FlowField {
         const i = y * w + x;
         if (!costmap.walkable[i] || !Number.isFinite(distArr[i])) continue;
         const c = distArr[i];
-        const xl = x > 0 && Number.isFinite(distArr[i - 1]) ? distArr[i - 1] : c + 2.0;
-        const xr = x < w - 1 && Number.isFinite(distArr[i + 1]) ? distArr[i + 1] : c + 2.0;
-        const yu = y > 0 && Number.isFinite(distArr[i - w]) ? distArr[i - w] : c + 2.0;
-        const yd = y < h - 1 && Number.isFinite(distArr[i + w]) ? distArr[i + w] : c + 2.0;
-        const gx = -(xr - xl);
-        const gy = -(yd - yu);
+        let gx = 0;
+        let gy = 0;
+        // Downhill-only 8-neighbor descent (ignores +22x centerline ridges & curb walls)
+        for (let k = 0; k < 8; k++) {
+          const dx = DIRS_8[k][0];
+          const dy = DIRS_8[k][1];
+          const nx = x + dx;
+          const ny = y + dy;
+          if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+          const ni = ny * w + nx;
+          if (!costmap.walkable[ni] || !Number.isFinite(distArr[ni])) continue;
+          const drop = c - distArr[ni];
+          if (drop <= 1e-4) continue;
+          const invL = 1 / DIRS_8[k][2];
+          const weight = drop * invL;
+          gx += dx * invL * weight;
+          gy += dy * invL * weight;
+        }
         const len = Math.hypot(gx, gy);
         if (len > 1e-6) {
           outGX[i] = gx / len;
@@ -184,6 +196,48 @@ export class FlowField {
         }
       }
     }
+
+    // Single lightweight 3x3 direction-agreeing smoothing pass
+    const n = w * h;
+    const tmpX = new Float32Array(n);
+    const tmpY = new Float32Array(n);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = y * w + x;
+        if (!costmap.walkable[i] || !Number.isFinite(distArr[i])) continue;
+        const cx = outGX[i];
+        const cy = outGY[i];
+        let sx = cx * 2.0;
+        let sy = cy * 2.0;
+        for (let oy = -1; oy <= 1; oy++) {
+          const ny = y + oy;
+          if (ny < 0 || ny >= h) continue;
+          for (let ox = -1; ox <= 1; ox++) {
+            if (ox === 0 && oy === 0) continue;
+            const nx = x + ox;
+            if (nx < 0 || nx >= w) continue;
+            const ni = ny * w + nx;
+            if (!costmap.walkable[ni] || !Number.isFinite(distArr[ni])) continue;
+            const gx = outGX[ni];
+            const gy = outGY[ni];
+            if (gx * cx + gy * cy > 0.35) {
+              sx += gx;
+              sy += gy;
+            }
+          }
+        }
+        const len = Math.hypot(sx, sy);
+        if (len > 1e-6) {
+          tmpX[i] = sx / len;
+          tmpY[i] = sy / len;
+        } else {
+          tmpX[i] = cx;
+          tmpY[i] = cy;
+        }
+      }
+    }
+    outGX.set(tmpX);
+    outGY.set(tmpY);
   }
 
   compute() {

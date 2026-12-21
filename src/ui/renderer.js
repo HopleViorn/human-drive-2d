@@ -4,9 +4,18 @@ export class SimulationRenderer {
   constructor(canvas) {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d');
-    this.worldWidth = 180;
-    this.worldHeight = 120;
+    this.worldWidth = 360;
+    this.worldHeight = 240;
     this.scale = 1;
+    this.baseScale = 1;
+    this.zoom = 1.0;
+    this.minZoom = 1.0;
+    this.maxZoom = 6.0;
+    this.camX = 180;
+    this.camY = 120;
+    this.followInspected = false;
+    this.viewW = 0;
+    this.viewH = 0;
     this.offsetX = 0;
     this.offsetY = 0;
     this.dpr = 1;
@@ -20,17 +29,93 @@ export class SimulationRenderer {
     };
     this.bgCanvas = null;
     this.cachedScenarioId = null;
+    this.cachedCamKey = '';
     this.cachedW = 0;
     this.cachedH = 0;
   }
 
-  syncViewport(world = null) {
+  resetCamera(world = null) {
     if (world) {
       this.worldWidth = world.costmap.worldWidth;
       this.worldHeight = world.costmap.worldHeight;
     }
+    this.zoom = 1.0;
+    this.camX = this.worldWidth * 0.5;
+    this.camY = this.worldHeight * 0.5;
+    this.followInspected = false;
+    this.cachedCamKey = '';
+    this.syncViewport(world);
+  }
+
+  clampCamera() {
+    this.zoom = Math.max(this.minZoom, Math.min(this.maxZoom, this.zoom));
+    if (this.zoom <= 1.001) {
+      this.zoom = 1.0;
+      this.camX = this.worldWidth * 0.5;
+      this.camY = this.worldHeight * 0.5;
+      return;
+    }
+    const halfVisW = this.viewW > 0 ? (this.viewW / (this.baseScale * this.zoom)) * 0.5 : this.worldWidth * 0.5;
+    const halfVisH = this.viewH > 0 ? (this.viewH / (this.baseScale * this.zoom)) * 0.5 : this.worldHeight * 0.5;
+    if (halfVisW >= this.worldWidth * 0.5) {
+      this.camX = this.worldWidth * 0.5;
+    } else {
+      this.camX = Math.max(halfVisW, Math.min(this.worldWidth - halfVisW, this.camX));
+    }
+    if (halfVisH >= this.worldHeight * 0.5) {
+      this.camY = this.worldHeight * 0.5;
+    } else {
+      this.camY = Math.max(halfVisH, Math.min(this.worldHeight - halfVisH, this.camY));
+    }
+  }
+
+  panByScreen(dxScreen, dyScreen) {
+    if (this.scale <= 1e-4) return;
+    this.followInspected = false;
+    this.camX -= dxScreen / this.scale;
+    this.camY -= dyScreen / this.scale;
+    this.clampCamera();
+  }
+
+  zoomAtScreen(factor, sx, sy) {
+    if (this.baseScale <= 1e-4 || this.viewW < 10) return;
+    const prevScale = this.baseScale * this.zoom;
+    const wx = (sx - (this.viewW * 0.5 - this.camX * prevScale)) / prevScale;
+    const wy = (sy - (this.viewH * 0.5 - this.camY * prevScale)) / prevScale;
+    this.zoom = Math.max(this.minZoom, Math.min(this.maxZoom, this.zoom * factor));
+    const nextScale = this.baseScale * this.zoom;
+    this.camX = wx - (sx - this.viewW * 0.5) / nextScale;
+    this.camY = wy - (sy - this.viewH * 0.5) / nextScale;
+    this.clampCamera();
+  }
+
+  getVisibleWorldBounds(pad = 10) {
+    if (this.scale <= 1e-4 || this.viewW < 10) {
+      return { minX: 0, maxX: this.worldWidth, minY: 0, maxY: this.worldHeight };
+    }
+    const minX = Math.max(0, (0 - this.offsetX) / this.scale - pad);
+    const maxX = Math.min(this.worldWidth, (this.viewW - this.offsetX) / this.scale + pad);
+    const minY = Math.max(0, (0 - this.offsetY) / this.scale - pad);
+    const maxY = Math.min(this.worldHeight, (this.viewH - this.offsetY) / this.scale + pad);
+    return { minX, maxX, minY, maxY };
+  }
+
+  syncViewport(world = null) {
+    if (world) {
+      const wChanged = world.costmap.worldWidth !== this.worldWidth || world.costmap.worldHeight !== this.worldHeight;
+      this.worldWidth = world.costmap.worldWidth;
+      this.worldHeight = world.costmap.worldHeight;
+      if (wChanged || (this.camX === 0 && this.camY === 0)) {
+        this.camX = this.worldWidth * 0.5;
+        this.camY = this.worldHeight * 0.5;
+        this.zoom = 1.0;
+        this.followInspected = false;
+      }
+    }
     const rect = this.canvas.getBoundingClientRect();
     if (rect.width < 10 || rect.height < 10) return;
+    this.viewW = rect.width;
+    this.viewH = rect.height;
     this.dpr = Math.min(window.devicePixelRatio || 1, 2);
     const pw = Math.round(rect.width * this.dpr);
     const ph = Math.round(rect.height * this.dpr);
@@ -38,16 +123,27 @@ export class SimulationRenderer {
       this.canvas.width = pw;
       this.canvas.height = ph;
       this.cachedScenarioId = null;
+      this.cachedCamKey = '';
     }
     const sx = rect.width / this.worldWidth;
     const sy = rect.height / this.worldHeight;
-    this.scale = Math.min(sx, sy);
-    this.offsetX = (rect.width - this.worldWidth * this.scale) * 0.5;
-    this.offsetY = (rect.height - this.worldHeight * this.scale) * 0.5;
+    this.baseScale = Math.min(sx, sy);
+
+    if (this.followInspected && world) {
+      const target = world.getInspectedAgent().vehicle;
+      this.camX += (target.x - this.camX) * 0.14;
+      this.camY += (target.y - this.camY) * 0.14;
+    }
+
+    this.clampCamera();
+    this.scale = this.baseScale * this.zoom;
+    this.offsetX = rect.width * 0.5 - this.camX * this.scale;
+    this.offsetY = rect.height * 0.5 - this.camY * this.scale;
   }
 
   resize(world = null) {
     this.cachedScenarioId = null;
+    this.cachedCamKey = '';
     this.syncViewport(world);
   }
 
@@ -70,33 +166,44 @@ export class SimulationRenderer {
 
   buildStaticLayer(world) {
     this.syncViewport(world);
-    const rect = this.canvas.getBoundingClientRect();
-    if (rect.width < 10 || rect.height < 10) return;
+    if (this.viewW < 10 || this.viewH < 10) return;
 
-    const bg = document.createElement('canvas');
-    bg.width = this.canvas.width;
-    bg.height = this.canvas.height;
-    const ctx = bg.getContext('2d');
+    if (!this.bgCanvas || this.bgCanvas.width !== this.canvas.width || this.bgCanvas.height !== this.canvas.height) {
+      this.bgCanvas = document.createElement('canvas');
+      this.bgCanvas.width = this.canvas.width;
+      this.bgCanvas.height = this.canvas.height;
+    }
+    const ctx = this.bgCanvas.getContext('2d');
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
 
     ctx.fillStyle = '#0f172a';
-    ctx.fillRect(0, 0, rect.width, rect.height);
+    ctx.fillRect(0, 0, this.viewW, this.viewH);
 
     ctx.save();
     ctx.translate(this.offsetX, this.offsetY);
     ctx.scale(this.scale, this.scale);
+    this.drawStaticWorld(ctx, world);
+    ctx.restore();
 
+    this.cachedScenarioId = world.scenario.id;
+    this.cachedW = world.costmap.worldWidth;
+    this.cachedH = world.costmap.worldHeight;
+    this.cachedCamKey = `${world.scenario.id}|${this.canvas.width}x${this.canvas.height}|${this.zoom.toFixed(3)}|${this.camX.toFixed(2)}|${this.camY.toFixed(2)}`;
+  }
+
+  drawStaticWorld(ctx, world) {
     ctx.fillStyle = '#132033';
     ctx.fillRect(0, 0, this.worldWidth, this.worldHeight);
     ctx.strokeStyle = 'rgba(148, 163, 184, 0.06)';
     ctx.lineWidth = 0.25;
-    for (let x = 0; x <= this.worldWidth; x += 15) {
+    const gridStep = this.worldWidth > 200 ? 20 : 15;
+    for (let x = 0; x <= this.worldWidth; x += gridStep) {
       ctx.beginPath();
       ctx.moveTo(x, 0);
       ctx.lineTo(x, this.worldHeight);
       ctx.stroke();
     }
-    for (let y = 0; y <= this.worldHeight; y += 15) {
+    for (let y = 0; y <= this.worldHeight; y += gridStep) {
       ctx.beginPath();
       ctx.moveTo(0, y);
       ctx.lineTo(this.worldWidth, y);
@@ -120,7 +227,7 @@ export class SimulationRenderer {
       this.fillPolygon(ctx, roadPolygons[i]);
     }
 
-    // Open intersections / plazas (subtle tint, zero rails!)
+    // Open intersections / plazas / roundabout ring
     if (openZones) {
       ctx.fillStyle = '#233044';
       for (let i = 0; i < openZones.length; i++) {
@@ -133,25 +240,112 @@ export class SimulationRenderer {
       }
     }
 
-    // Subtle roundabout keep-right island marking at large plazas (radius >= 3.5)
-    const jcList = world.scenario.junctionCenters || [];
-    for (let i = 0; i < jcList.length; i++) {
-      const jc = jcList[i];
-      if ((jc.radius || 0) >= 3.5) {
-        const rInner = jc.radius * 0.68;
+    // True circular roundabouts: dashed 2-lane separator, counterclockwise arrows, yield arcs & landscaped central island
+    const roundabouts = world.scenario.roundabouts || [];
+    for (let i = 0; i < roundabouts.length; i++) {
+      const rb = roundabouts[i];
+      const rMid = (rb.islandRadius + rb.outerRadius) * 0.5;
+
+      // Dashed circular lane divider
+      ctx.save();
+      ctx.strokeStyle = 'rgba(226, 232, 240, 0.45)';
+      ctx.lineWidth = 0.26;
+      ctx.setLineDash([2.2, 2.2]);
+      ctx.beginPath();
+      ctx.arc(rb.x, rb.y, rMid, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // 4 subtle counterclockwise directional arrows on the asphalt ring
+      ctx.fillStyle = 'rgba(226, 232, 240, 0.48)';
+      for (const deg of [45, 135, 225, 315]) {
+        const rad = (deg * Math.PI) / 180;
+        const ax = rb.x + Math.cos(rad) * rMid;
+        const ay = rb.y + Math.sin(rad) * rMid;
+        // Unit CCW tangent in y-down coords: (sin(rad), -cos(rad))
+        const tx = Math.sin(rad);
+        const ty = -Math.cos(rad);
         ctx.save();
-        ctx.fillStyle = 'rgba(30, 41, 59, 0.72)';
+        ctx.translate(ax, ay);
+        ctx.rotate(Math.atan2(ty, tx));
         ctx.beginPath();
-        ctx.arc(jc.x, jc.y, rInner, 0, Math.PI * 2);
+        ctx.moveTo(1.9, 0);
+        ctx.lineTo(-0.7, -1.15);
+        ctx.lineTo(-0.2, -0.38);
+        ctx.lineTo(-1.8, -0.38);
+        ctx.lineTo(-1.8, 0.38);
+        ctx.lineTo(-0.2, 0.38);
+        ctx.lineTo(-0.7, 1.15);
+        ctx.closePath();
         ctx.fill();
-        ctx.strokeStyle = 'rgba(226, 232, 240, 0.28)';
-        ctx.lineWidth = 0.24;
-        ctx.setLineDash([1.1, 1.0]);
-        ctx.beginPath();
-        ctx.arc(jc.x, jc.y, jc.radius + 0.5, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.setLineDash([]);
         ctx.restore();
+      }
+
+      // Dashed yield arcs at the 4 road mouths (H1 & V1)
+      ctx.strokeStyle = 'rgba(248, 250, 252, 0.72)';
+      ctx.lineWidth = 0.42;
+      ctx.setLineDash([1.1, 0.9]);
+      for (const deg of [0, 90, 180, 270]) {
+        const center = (deg * Math.PI) / 180;
+        ctx.beginPath();
+        ctx.arc(rb.x, rb.y, rb.outerRadius + 0.4, center - 0.32, center + 0.32);
+        ctx.stroke();
+      }
+      ctx.setLineDash([]);
+
+      // Curbed landscaped central island (shadow -> stone curb -> emerald park -> inner ring)
+      ctx.save();
+      ctx.translate(0.9, 1.1);
+      ctx.fillStyle = 'rgba(2, 6, 23, 0.48)';
+      ctx.beginPath();
+      ctx.arc(rb.x, rb.y, rb.islandRadius, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+
+      ctx.fillStyle = '#475569';
+      ctx.strokeStyle = '#64748b';
+      ctx.lineWidth = 0.48;
+      ctx.beginPath();
+      ctx.arc(rb.x, rb.y, rb.islandRadius, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#133629';
+      ctx.beginPath();
+      ctx.arc(rb.x, rb.y, rb.islandRadius - 0.9, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#1a4a38';
+      ctx.strokeStyle = 'rgba(52, 211, 153, 0.35)';
+      ctx.lineWidth = 0.3;
+      ctx.beginPath();
+      ctx.arc(rb.x, rb.y, rb.islandRadius * 0.52, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Subtle roundabout keep-right island marking at large non-island plazas (radius >= 3.5)
+    if (roundabouts.length === 0) {
+      const jcList = world.scenario.junctionCenters || [];
+      for (let i = 0; i < jcList.length; i++) {
+        const jc = jcList[i];
+        if ((jc.radius || 0) >= 3.5) {
+          const rInner = jc.radius * 0.68;
+          ctx.save();
+          ctx.fillStyle = 'rgba(30, 41, 59, 0.72)';
+          ctx.beginPath();
+          ctx.arc(jc.x, jc.y, rInner, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = 'rgba(226, 232, 240, 0.28)';
+          ctx.lineWidth = 0.24;
+          ctx.setLineDash([1.1, 1.0]);
+          ctx.beginPath();
+          ctx.arc(jc.x, jc.y, jc.radius + 0.5, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.restore();
+        }
       }
     }
 
@@ -263,12 +457,6 @@ export class SimulationRenderer {
         ctx.restore();
       }
     }
-
-    ctx.restore();
-    this.bgCanvas = bg;
-    this.cachedScenarioId = world.scenario.id;
-    this.cachedW = world.costmap.worldWidth;
-    this.cachedH = world.costmap.worldHeight;
   }
 
   fillPolygon(ctx, poly) {
@@ -294,13 +482,15 @@ export class SimulationRenderer {
   }
 
   render(world) {
-    const rect = this.canvas.getBoundingClientRect();
-    if (rect.width < 10 || rect.height < 10) return;
+    this.syncViewport(world);
+    if (this.viewW < 10 || this.viewH < 10) return;
 
+    const camKey = `${world.scenario.id}|${this.canvas.width}x${this.canvas.height}|${this.zoom.toFixed(3)}|${this.camX.toFixed(2)}|${this.camY.toFixed(2)}`;
     if (
       this.cachedScenarioId !== world.scenario.id ||
       this.cachedW !== world.costmap.worldWidth ||
       this.cachedH !== world.costmap.worldHeight ||
+      this.cachedCamKey !== camKey ||
       !this.bgCanvas
     ) {
       this.buildStaticLayer(world);
@@ -386,15 +576,18 @@ export class SimulationRenderer {
   }
 
   drawFlowField(ctx, ff, costmap) {
-    const step = costmap.worldWidth > 140 ? 6 : 4;
+    const step = costmap.worldWidth > 260 ? (this.zoom > 2.0 ? 6 : 10) : costmap.worldWidth > 140 ? 6 : 4;
+    const vb = this.getVisibleWorldBounds(step);
+    const startX = Math.max(3, Math.floor(vb.minX / step) * step);
+    const startY = Math.max(3, Math.floor(vb.minY / step) * step);
     ctx.strokeStyle = 'rgba(56, 189, 248, 0.36)';
     ctx.fillStyle = 'rgba(56, 189, 248, 0.42)';
-    ctx.lineWidth = 0.22;
-    for (let y = 3; y < costmap.worldHeight; y += step) {
-      for (let x = 3; x < costmap.worldWidth; x += step) {
+    ctx.lineWidth = Math.max(0.18, 0.24 / Math.max(1, this.zoom * 0.65));
+    for (let y = startY; y <= vb.maxY; y += step) {
+      for (let x = startX; x <= vb.maxX; x += step) {
         if (!costmap.isWalkableWorld(x, y)) continue;
         const g = ff.sampleGradient(x, y);
-        const len = costmap.worldWidth > 140 ? 2.1 : 1.65;
+        const len = step >= 10 ? 3.2 : costmap.worldWidth > 140 ? 2.1 : 1.65;
         const ex = x + g.x * len;
         const ey = y + g.y * len;
         ctx.beginPath();
@@ -403,10 +596,11 @@ export class SimulationRenderer {
         ctx.stroke();
 
         const ang = Math.atan2(g.y, g.x);
+        const head = len * 0.36;
         ctx.beginPath();
         ctx.moveTo(ex, ey);
-        ctx.lineTo(ex - Math.cos(ang - 0.55) * 0.72, ey - Math.sin(ang - 0.55) * 0.72);
-        ctx.lineTo(ex - Math.cos(ang + 0.55) * 0.72, ey - Math.sin(ang + 0.55) * 0.72);
+        ctx.lineTo(ex - Math.cos(ang - 0.55) * head, ey - Math.sin(ang - 0.55) * head);
+        ctx.lineTo(ex - Math.cos(ang + 0.55) * head, ey - Math.sin(ang + 0.55) * head);
         ctx.closePath();
         ctx.fill();
       }
@@ -414,7 +608,12 @@ export class SimulationRenderer {
   }
 
   drawDsfHeatmap(ctx, world, inspected) {
-    const step = world.costmap.worldWidth > 140 ? 2.5 : 2.0;
+    const step = world.costmap.worldWidth > 260 ? (this.zoom > 1.8 ? 2.5 : 3.5) : world.costmap.worldWidth > 140 ? 2.5 : 2.0;
+    const vb = this.getVisibleWorldBounds(6);
+    const gxMin = Math.max(0, Math.floor(vb.minX / step));
+    const gxMax = Math.min(Math.floor(world.costmap.worldWidth / step) - 1, Math.ceil(vb.maxX / step));
+    const gyMin = Math.max(0, Math.floor(vb.minY / step));
+    const gyMax = Math.min(Math.floor(world.costmap.worldHeight / step) - 1, Math.ceil(vb.maxY / step));
     const grid = computeDsfGridForRender(
       world.costmap.worldWidth,
       world.costmap.worldHeight,
@@ -422,8 +621,8 @@ export class SimulationRenderer {
       inspected.lastPerception.allObstacles,
       inspected.driverParams.safetyScale
     );
-    for (let gy = 0; gy < grid.rows; gy++) {
-      for (let gx = 0; gx < grid.cols; gx++) {
+    for (let gy = gyMin; gy <= gyMax; gy++) {
+      for (let gx = gxMin; gx <= gxMax; gx++) {
         const val = grid.values[gy * grid.cols + gx];
         if (val < 0.14) continue;
         const wx = gx * step;

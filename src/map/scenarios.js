@@ -207,319 +207,382 @@ function rectPolyFromBounds(x1, y1, x2, y2) {
 }
 
 function buildUrbanGridScenario() {
-  const W = 180;
-  const H = 120;
+  const W = 360;
+  const H = 240;
   const H_SIDE_W = 11.4; // 2-lane side horizontal avenues (H0, H2)
   const H_MAIN_W = 15.2; // 4-lane Central Blvd (H1)
   const V_SIDE_W = 11.4; // 2-lane vertical streets (V0, V1, V3)
   const V_MAIN_W = 15.2; // 4-lane Mid-East Ave (V2)
   const DW = 11.4;       // 2-lane diagonal bypass
 
-  // Skewed V1 helper: connects (72, -4) to (80, 124)
-  const v1X = (y) => 72 + (8 * (y + 4)) / 128;
+  // Skewed V1 helper: connects (140, -6) to (156, 246); passes through (148, 120)
+  const v1X = (y) => 140 + (16 * (y + 6)) / 252;
+  const v1Len = Math.hypot(16, 252);
+  const v1Dx = 16 / v1Len;
+  const v1Dy = 252 / v1Len;
+  const diagLen = Math.hypot(72, -84);
+  const diagDx = 72 / diagLen;
+  const diagDy = -84 / diagLen;
 
-  // Road corridor polygons
+  // Road corridor polygons (real-scale ~60-85m clear blocks between intersections)
   const roadPolygons = [
     // 3 horizontal avenues (H1 is 4-lane arterial)
-    makeSegmentRoad(-4, 20, W + 4, 20, H_SIDE_W).polygon,
-    makeSegmentRoad(-4, 60, W + 4, 60, H_MAIN_W).polygon,
-    makeSegmentRoad(-4, 100, W + 4, 100, H_SIDE_W).polygon,
+    makeSegmentRoad(-6, 36, W + 6, 36, H_SIDE_W).polygon,
+    makeSegmentRoad(-6, 120, W + 6, 120, H_MAIN_W).polygon,
+    makeSegmentRoad(-6, 204, W + 6, 204, H_SIDE_W).polygon,
     // 4 vertical / skewed cross streets (V2 is 4-lane arterial)
-    makeSegmentRoad(24, -4, 24, H + 4, V_SIDE_W).polygon,
-    makeSegmentRoad(v1X(-4), -4, v1X(H + 4), H + 4, V_SIDE_W).polygon,
-    makeSegmentRoad(124, -4, 124, H + 4, V_MAIN_W).polygon,
-    makeSegmentRoad(160, -4, 160, H + 4, V_SIDE_W).polygon,
-    // Diagonal bypass (124,60) -> (160,20)
-    makeSegmentRoad(124, 60, 160, 20, DW).polygon,
+    makeSegmentRoad(46, -6, 46, H + 6, V_SIDE_W).polygon,
+    makeSegmentRoad(v1X(-6), -6, v1X(H + 6), H + 6, V_SIDE_W).polygon,
+    makeSegmentRoad(246, -6, 246, H + 6, V_MAIN_W).polygon,
+    makeSegmentRoad(318, -6, 318, H + 6, V_SIDE_W).polygon,
+    // Diagonal bypass (246,120) -> (318,36)
+    makeSegmentRoad(246, 120, 318, 36, DW).polygon,
   ];
 
-  // Central octagonal plaza centered at (76, 60)
-  const plazaAngles = [0, 45, 90, 135, 180, 225, 270, 315];
-  const plazaPoly = makeRegularPolygon(76, 60, 14.2, plazaAngles);
-  roadPolygons.push(plazaPoly);
+  // Central circular roundabout centered at (148, 120) with physical curbed central island
+  const rbX = 148;
+  const rbY = 120;
+  const rbOuterR = 21.5;
+  const rbIslandR = 9.5;
+  const rbOuterAngles = [];
+  for (let i = 0; i < 32; i++) rbOuterAngles.push((i * 360) / 32);
+  const roundaboutOuterPoly = makeRegularPolygon(rbX, rbY, rbOuterR, rbOuterAngles);
+  roadPolygons.push(roundaboutOuterPoly);
 
-  // ALL intersections are rail-free openZones (zero conflicting directional lane bias)
-  const openZones = [plazaPoly];
+  const rbIslandAngles = [];
+  for (let i = 0; i < 24; i++) rbIslandAngles.push((i * 360) / 24);
+  const roundaboutIslandPoly = makeRegularPolygon(rbX, rbY, rbIslandR, rbIslandAngles);
+
+  const islands = [{ x: rbX, y: rbY, radius: rbIslandR, polygon: roundaboutIslandPoly }];
+  const roundabouts = [{ x: rbX, y: rbY, islandRadius: rbIslandR, outerRadius: rbOuterR, lanes: 2 }];
+
+  // ALL intersections + roundabout roadway are rail-free openZones (zero conflicting lane bias)
+  const openZones = [roundaboutOuterPoly];
   const intersections = [
-    { x: 24, y: 20, w: 16.4, h: 16.4 },
-    { x: v1X(20), y: 20, w: 16.4, h: 16.4 },
-    { x: 124, y: 20, w: 19.6, h: 16.4 },
-    { x: 160, y: 20, w: 16.4, h: 16.4 },
-    { x: 24, y: 60, w: 16.4, h: 19.6 },
-    { x: 124, y: 60, w: 20.0, h: 20.0 },
-    { x: 160, y: 60, w: 16.4, h: 19.6 },
-    { x: 24, y: 100, w: 16.4, h: 16.4 },
-    { x: v1X(100), y: 100, w: 16.4, h: 16.4 },
-    { x: 124, y: 100, w: 19.6, h: 16.4 },
-    { x: 160, y: 100, w: 16.4, h: 16.4 },
+    { x: 46, y: 36, w: 16.4, h: 16.4 },
+    { x: v1X(36), y: 36, w: 16.4, h: 16.4 },
+    { x: 246, y: 36, w: 19.6, h: 16.4 },
+    { x: 318, y: 36, w: 16.4, h: 16.4 },
+    { x: 46, y: 120, w: 16.4, h: 19.6 },
+    { x: 246, y: 120, w: 20.0, h: 20.0 },
+    { x: 318, y: 120, w: 16.4, h: 19.6 },
+    { x: 46, y: 204, w: 16.4, h: 16.4 },
+    { x: v1X(204), y: 204, w: 16.4, h: 16.4 },
+    { x: 246, y: 204, w: 19.6, h: 16.4 },
+    { x: 318, y: 204, w: 16.4, h: 16.4 },
   ];
   for (const it of intersections) {
     openZones.push(rectanglePolygon(it.x, it.y, it.w, it.h, 0));
   }
 
-  // Gentle keep-right mounds at exact centers of 4-way intersections + central octagonal plaza roundabout mound
+  // Gentle keep-right mounds + counterclockwise keep-right bias at ALL 11 intersections (roundabout handled via roundabouts[])
   const junctionCenters = [
-    { x: 24, y: 20, radius: 2.5, cost: 8.0, flowMul: 1.4 },
-    { x: 124, y: 20, radius: 2.5, cost: 8.0, flowMul: 1.4 },
-    { x: 24, y: 60, radius: 2.5, cost: 8.0, flowMul: 1.4 },
-    { x: 124, y: 60, radius: 2.5, cost: 8.0, flowMul: 1.4 },
-    { x: 160, y: 60, radius: 2.5, cost: 8.0, flowMul: 1.4 },
-    { x: 24, y: 100, radius: 2.5, cost: 8.0, flowMul: 1.4 },
-    { x: 124, y: 100, radius: 2.5, cost: 8.0, flowMul: 1.4 },
-    { x: 160, y: 100, radius: 2.5, cost: 8.0, flowMul: 1.4 },
-    { x: 76, y: 60, radius: 4.2, cost: 11.0, flowMul: 1.9 },
+    { x: 46, y: 36, radius: 2.8, cost: 9.5, flowMul: 1.8, ccwRadius: 7.5, ccwGain: 3.0 },
+    { x: v1X(36), y: 36, radius: 2.8, cost: 9.5, flowMul: 1.8, ccwRadius: 7.5, ccwGain: 3.0 },
+    { x: 246, y: 36, radius: 2.8, cost: 9.5, flowMul: 1.8, ccwRadius: 8.0, ccwGain: 3.0 },
+    { x: 318, y: 36, radius: 2.8, cost: 9.5, flowMul: 1.8, ccwRadius: 7.5, ccwGain: 3.0 },
+    { x: 46, y: 120, radius: 2.8, cost: 9.5, flowMul: 1.8, ccwRadius: 8.0, ccwGain: 3.0 },
+    { x: 246, y: 120, radius: 2.8, cost: 9.5, flowMul: 1.8, ccwRadius: 8.8, ccwGain: 3.0 },
+    { x: 318, y: 120, radius: 2.8, cost: 9.5, flowMul: 1.8, ccwRadius: 8.0, ccwGain: 3.0 },
+    { x: 46, y: 204, radius: 2.8, cost: 9.5, flowMul: 1.8, ccwRadius: 7.5, ccwGain: 3.0 },
+    { x: v1X(204), y: 204, radius: 2.8, cost: 9.5, flowMul: 1.8, ccwRadius: 7.5, ccwGain: 3.0 },
+    { x: 246, y: 204, radius: 2.8, cost: 9.5, flowMul: 1.8, ccwRadius: 8.0, ccwGain: 3.0 },
+    { x: 318, y: 204, radius: 2.8, cost: 9.5, flowMul: 1.8, ccwRadius: 7.5, ccwGain: 3.0 },
+  ];
+
+  // Soft turning-path guide metadata for ALL 11 urban intersections (zero rails — soft reward only!)
+  const make4Legs = (ewHalf, nsHalf, ewLpd, nsLpd, vDx = 0, vDy = 1) => [
+    { dirX: 1, dirY: 0, halfRoad: ewHalf, lanesPerDir: ewLpd, mouthDist: nsHalf + 1.6 },
+    { dirX: -1, dirY: 0, halfRoad: ewHalf, lanesPerDir: ewLpd, mouthDist: nsHalf + 1.6 },
+    { dirX: vDx, dirY: vDy, halfRoad: nsHalf, lanesPerDir: nsLpd, mouthDist: ewHalf + 1.6 },
+    { dirX: -vDx, dirY: -vDy, halfRoad: nsHalf, lanesPerDir: nsLpd, mouthDist: ewHalf + 1.6 },
+  ];
+  const junctions = [
+    { x: 46, y: 36, boxRadius: 8.8, legs: make4Legs(H_SIDE_W * 0.5, V_SIDE_W * 0.5, 1, 1) },
+    { x: v1X(36), y: 36, boxRadius: 8.8, legs: make4Legs(H_SIDE_W * 0.5, V_SIDE_W * 0.5, 1, 1, v1Dx, v1Dy) },
+    { x: 246, y: 36, boxRadius: 10.6, legs: make4Legs(H_SIDE_W * 0.5, V_MAIN_W * 0.5, 1, 2) },
+    {
+      x: 318, y: 36, boxRadius: 9.2,
+      legs: [
+        ...make4Legs(H_SIDE_W * 0.5, V_SIDE_W * 0.5, 1, 1),
+        { dirX: -diagDx, dirY: -diagDy, halfRoad: DW * 0.5, lanesPerDir: 1, mouthDist: 9.5 },
+      ],
+    },
+    { x: 46, y: 120, boxRadius: 10.6, legs: make4Legs(H_MAIN_W * 0.5, V_SIDE_W * 0.5, 2, 1) },
+    {
+      x: 246, y: 120, boxRadius: 11.4,
+      legs: [
+        ...make4Legs(H_MAIN_W * 0.5, V_MAIN_W * 0.5, 2, 2),
+        { dirX: diagDx, dirY: diagDy, halfRoad: DW * 0.5, lanesPerDir: 1, mouthDist: 11.2 },
+      ],
+    },
+    { x: 318, y: 120, boxRadius: 10.6, legs: make4Legs(H_MAIN_W * 0.5, V_SIDE_W * 0.5, 2, 1) },
+    { x: 46, y: 204, boxRadius: 8.8, legs: make4Legs(H_SIDE_W * 0.5, V_SIDE_W * 0.5, 1, 1) },
+    { x: v1X(204), y: 204, boxRadius: 8.8, legs: make4Legs(H_SIDE_W * 0.5, V_SIDE_W * 0.5, 1, 1, v1Dx, v1Dy) },
+    { x: 246, y: 204, boxRadius: 10.6, legs: make4Legs(H_SIDE_W * 0.5, V_MAIN_W * 0.5, 1, 2) },
+    { x: 318, y: 204, boxRadius: 8.8, legs: make4Legs(H_SIDE_W * 0.5, V_SIDE_W * 0.5, 1, 1) },
   ];
 
   // Hybrid Signalized City: 5 major arterial intersections with green-wave offsets
   const trafficLights = [
-    makeSignal(24, 60, H_MAIN_W * 0.5, V_SIDE_W * 0.5, 2, 1, 0.0, '西中十字'),
-    makeSignal(124, 60, H_MAIN_W * 0.5, V_MAIN_W * 0.5, 2, 2, 5.0, '主干道枢纽'),
-    makeSignal(160, 60, H_MAIN_W * 0.5, V_SIDE_W * 0.5, 2, 1, 0.8, '东中十字'),
-    makeSignal(124, 20, H_SIDE_W * 0.5, V_MAIN_W * 0.5, 1, 2, 2.0, '北东二街口'),
-    makeSignal(124, 100, H_SIDE_W * 0.5, V_MAIN_W * 0.5, 1, 2, 2.0, '南东二街口'),
+    makeSignal(46, 120, H_MAIN_W * 0.5, V_SIDE_W * 0.5, 2, 1, 0.0, '西中十字'),
+    makeSignal(246, 120, H_MAIN_W * 0.5, V_MAIN_W * 0.5, 2, 2, 10.4, '主干道枢纽'),
+    makeSignal(318, 120, H_MAIN_W * 0.5, V_SIDE_W * 0.5, 2, 1, 1.4, '东中十字'),
+    makeSignal(246, 36, H_SIDE_W * 0.5, V_MAIN_W * 0.5, 1, 2, 4.0, '北东二街口'),
+    makeSignal(246, 204, H_SIDE_W * 0.5, V_MAIN_W * 0.5, 1, 2, 4.0, '南东二街口'),
   ];
 
-  // Split lane metadata strictly between intersections (soft cost ONLY, never rails!)
+  // Split lane metadata strictly between intersections & outside the roundabout (soft cost ONLY, never rails!)
   const lanes = [
-    // H0 (y = 20, 2-lane)
-    makeLaneSeg(0, 20, 15, 20, H_SIDE_W),
-    makeLaneSeg(33, 20, 64, 20, H_SIDE_W),
-    makeLaneSeg(83, 20, 113, 20, H_SIDE_W),
-    makeLaneSeg(135, 20, 151, 20, H_SIDE_W),
-    makeLaneSeg(169, 20, 180, 20, H_SIDE_W),
-    // H1 (y = 60, 4-lane Central Blvd!)
-    makeLaneSeg(0, 60, 15, 60, H_MAIN_W, true, 2),
-    makeLaneSeg(33, 60, 61, 60, H_MAIN_W, true, 2),
-    makeLaneSeg(91, 60, 113, 60, H_MAIN_W, true, 2),
-    makeLaneSeg(135, 60, 151, 60, H_MAIN_W, true, 2),
-    makeLaneSeg(169, 60, 180, 60, H_MAIN_W, true, 2),
-    // H2 (y = 100, 2-lane)
-    makeLaneSeg(0, 100, 15, 100, H_SIDE_W),
-    makeLaneSeg(33, 100, 69, 100, H_SIDE_W),
-    makeLaneSeg(88, 100, 113, 100, H_SIDE_W),
-    makeLaneSeg(135, 100, 151, 100, H_SIDE_W),
-    makeLaneSeg(169, 100, 180, 100, H_SIDE_W),
-    // V0 (x = 24, 2-lane)
-    makeLaneSeg(24, 0, 24, 11, V_SIDE_W),
-    makeLaneSeg(24, 29, 24, 49, V_SIDE_W),
-    makeLaneSeg(24, 71, 24, 91, V_SIDE_W),
-    makeLaneSeg(24, 109, 24, 120, V_SIDE_W),
-    // V1 (skewed, 2-lane)
-    makeLaneSeg(v1X(0), 0, v1X(11), 11, V_SIDE_W),
-    makeLaneSeg(v1X(29), 29, v1X(45), 45, V_SIDE_W),
-    makeLaneSeg(v1X(75), 75, v1X(91), 91, V_SIDE_W),
-    makeLaneSeg(v1X(109), 109, v1X(120), 120, V_SIDE_W),
-    // V2 (x = 124, 4-lane Mid-East Ave!)
-    makeLaneSeg(124, 0, 124, 11, V_MAIN_W, true, 2),
-    makeLaneSeg(124, 29, 124, 49, V_MAIN_W, true, 2),
-    makeLaneSeg(124, 71, 124, 91, V_MAIN_W, true, 2),
-    makeLaneSeg(124, 109, 124, 120, V_MAIN_W, true, 2),
-    // V3 (x = 160, 2-lane)
-    makeLaneSeg(160, 0, 160, 11, V_SIDE_W),
-    makeLaneSeg(160, 29, 160, 49, V_SIDE_W),
-    makeLaneSeg(160, 71, 160, 91, V_SIDE_W),
-    makeLaneSeg(160, 109, 160, 120, V_SIDE_W),
+    // H0 (y = 36, 2-lane)
+    makeLaneSeg(0, 36, 36, 36, H_SIDE_W),
+    makeLaneSeg(56, 36, 132, 36, H_SIDE_W),
+    makeLaneSeg(153, 36, 234, 36, H_SIDE_W),
+    makeLaneSeg(258, 36, 308, 36, H_SIDE_W),
+    makeLaneSeg(328, 36, W, 36, H_SIDE_W),
+    // H1 (y = 120, 4-lane Central Blvd, trimmed outside roundabout r > 22.5!)
+    makeLaneSeg(0, 120, 36, 120, H_MAIN_W, true, 2),
+    makeLaneSeg(56, 120, 125, 120, H_MAIN_W, true, 2),
+    makeLaneSeg(171, 120, 235, 120, H_MAIN_W, true, 2),
+    makeLaneSeg(257, 120, 308, 120, H_MAIN_W, true, 2),
+    makeLaneSeg(328, 120, W, 120, H_MAIN_W, true, 2),
+    // H2 (y = 204, 2-lane)
+    makeLaneSeg(0, 204, 36, 204, H_SIDE_W),
+    makeLaneSeg(56, 204, 143, 204, H_SIDE_W),
+    makeLaneSeg(164, 204, 234, 204, H_SIDE_W),
+    makeLaneSeg(258, 204, 308, 204, H_SIDE_W),
+    makeLaneSeg(328, 204, W, 204, H_SIDE_W),
+    // V0 (x = 46, 2-lane)
+    makeLaneSeg(46, 0, 46, 26, V_SIDE_W),
+    makeLaneSeg(46, 46, 46, 108, V_SIDE_W),
+    makeLaneSeg(46, 132, 46, 194, V_SIDE_W),
+    makeLaneSeg(46, 214, 46, H, V_SIDE_W),
+    // V1 (skewed, 2-lane, trimmed outside roundabout r > 22.5!)
+    makeLaneSeg(v1X(0), 0, v1X(26), 26, V_SIDE_W),
+    makeLaneSeg(v1X(46), 46, v1X(97), 97, V_SIDE_W),
+    makeLaneSeg(v1X(143), 143, v1X(194), 194, V_SIDE_W),
+    makeLaneSeg(v1X(214), 214, v1X(H), H, V_SIDE_W),
+    // V2 (x = 246, 4-lane Mid-East Ave!)
+    makeLaneSeg(246, 0, 246, 26, V_MAIN_W, true, 2),
+    makeLaneSeg(246, 46, 246, 108, V_MAIN_W, true, 2),
+    makeLaneSeg(246, 132, 246, 194, V_MAIN_W, true, 2),
+    makeLaneSeg(246, 214, 246, H, V_MAIN_W, true, 2),
+    // V3 (x = 318, 2-lane)
+    makeLaneSeg(318, 0, 318, 26, V_SIDE_W),
+    makeLaneSeg(318, 46, 318, 108, V_SIDE_W),
+    makeLaneSeg(318, 132, 318, 194, V_SIDE_W),
+    makeLaneSeg(318, 214, 318, H, V_SIDE_W),
     // Diagonal link trimmed safely outside intersections
-    makeLaneSeg(133.5, 49.4, 152.5, 28.3, DW),
+    makeLaneSeg(257.5, 106.6, 309.5, 45.9, DW),
   ];
 
-  // City blocks inset >= 2.2m from all road curbs (including widened 4-lane H1 & V2)
+  // City blocks inset >= 3.0m from all road curbs & chamfered outside the 21.5m roundabout
   const buildings = [
-    // Inner row N-M (y: 28.2 .. 50.0)
+    // Inner row N-M
     [
-      [32.2, 28.2],
-      [65.5, 28.2],
-      [66.5, 44.0],
-      [60.8, 50.0],
-      [32.2, 50.0],
+      [55, 45],
+      [134, 45],
+      [137, 97],
+      [124, 109],
+      [55, 109],
     ],
     [
-      [82.8, 28.2],
-      [114.0, 28.2],
-      [114.0, 50.0],
-      [90.5, 50.0],
-      [83.8, 44.0],
+      [152, 45],
+      [235, 45],
+      [235, 109],
+      [172, 109],
+      [155, 96],
     ],
     // Triangular blocks flanking diagonal bypass
     [
-      [134.0, 28.2],
-      [140.2, 28.2],
-      [134.0, 35.4],
+      [257, 45],
+      [297, 45],
+      [257, 92],
     ],
     [
-      [151.6, 42.5],
-      [151.6, 50.0],
-      [144.6, 50.0],
+      [309, 62],
+      [309, 109],
+      [269, 109],
     ],
-    // Inner row M-S (y: 70.0 .. 91.8)
+    // Inner row M-S
     [
-      [32.2, 70.0],
-      [60.8, 70.0],
-      [67.5, 76.0],
-      [69.0, 91.8],
-      [32.2, 91.8],
+      [55, 131],
+      [124, 131],
+      [140, 144],
+      [144, 195],
+      [55, 195],
     ],
     [
-      [90.5, 70.0],
-      [114.0, 70.0],
-      [114.0, 91.8],
-      [85.2, 91.8],
-      [84.2, 76.0],
+      [172, 131],
+      [235, 131],
+      [235, 195],
+      [162, 195],
+      [158, 144],
     ],
-    rectPolyFromBounds(134.0, 70.0, 151.6, 91.8),
-    // Outer north strip (y: 2 .. 11.4)
-    rectPolyFromBounds(2.0, 2.0, 15.6, 11.4),
-    rectPolyFromBounds(32.2, 2.0, 63.8, 11.4),
-    rectPolyFromBounds(82.0, 2.0, 114.0, 11.4),
-    rectPolyFromBounds(134.0, 2.0, 151.5, 11.4),
-    // Outer south strip (y: 108.6 .. 118)
-    rectPolyFromBounds(2.0, 108.6, 15.6, 118.0),
-    rectPolyFromBounds(32.2, 108.6, 69.5, 118.0),
-    rectPolyFromBounds(88.5, 108.6, 114.0, 118.0),
-    rectPolyFromBounds(134.0, 108.6, 151.5, 118.0),
+    rectPolyFromBounds(257, 131, 309, 195),
+    // Outer north strip (y: 3 .. 27)
+    rectPolyFromBounds(3, 3, 37, 27),
+    rectPolyFromBounds(55, 3, 133, 27),
+    rectPolyFromBounds(151, 3, 235, 27),
+    rectPolyFromBounds(257, 3, 309, 27),
+    // Outer south strip (y: 213 .. 237)
+    rectPolyFromBounds(3, 213, 37, 237),
+    rectPolyFromBounds(55, 213, 144, 237),
+    rectPolyFromBounds(163, 213, 235, 237),
+    rectPolyFromBounds(257, 213, 309, 237),
     // Outer west & east strips
-    rectPolyFromBounds(2.0, 28.2, 15.6, 50.0),
-    rectPolyFromBounds(2.0, 70.0, 15.6, 91.8),
-    rectPolyFromBounds(168.4, 28.2, 178.0, 50.0),
-    rectPolyFromBounds(168.4, 70.0, 178.0, 91.8),
+    rectPolyFromBounds(3, 45, 37, 109),
+    rectPolyFromBounds(3, 131, 37, 195),
+    rectPolyFromBounds(327, 45, 357, 109),
+    rectPolyFromBounds(327, 131, 357, 195),
   ];
 
   // stall-net-1 blocks outer Eastbound lane on 4-lane H1 -> same-dir lane change!
   // stall-net-2 blocks Westbound lane on 2-lane H2 -> legal oncoming-lane borrow when clear!
   const stalledCars = [
-    { id: 'stall-net-1', x: 47.0, y: 65.6, theta: 0, length: 4.5, width: 1.95 },
-    { id: 'stall-net-2', x: 102.0, y: 97.1, theta: Math.PI, length: 4.5, width: 1.95 },
+    { id: 'stall-net-1', x: 88.0, y: 125.6, theta: 0, length: 4.5, width: 1.95 },
+    { id: 'stall-net-2', x: 198.0, y: 201.15, theta: Math.PI, length: 4.5, width: 1.95 },
   ];
 
   const networkNodes = [
-    { label: '西中入口(外)', x: 8, y: 65.6, theta: 0 },
-    { label: '西北大道', x: 48, y: 17.2, theta: Math.PI },
-    { label: '北中大道', x: 99, y: 22.8, theta: 0 },
-    { label: '东北出口', x: 172, y: 22.8, theta: 0 },
-    { label: '东中出口(内)', x: 172, y: 58.1, theta: Math.PI },
-    { label: '东南出口', x: 172, y: 97.2, theta: Math.PI },
-    { label: '西南出口', x: 8, y: 97.2, theta: Math.PI },
-    { label: '西北出口', x: 8, y: 22.8, theta: 0 },
-    { label: '西街北', x: 21.2, y: 40, theta: Math.PI * 0.5 },
-    { label: '西街南', x: 26.8, y: 80, theta: -Math.PI * 0.5 },
-    { label: '中街北', x: v1X(38) - 2.8, y: 38, theta: Math.atan2(128, 8) },
-    { label: '中街南', x: v1X(82) + 2.8, y: 82, theta: Math.atan2(-128, -8) },
-    { label: '东二街北(内)', x: 122.1, y: 40, theta: Math.PI * 0.5 },
-    { label: '东二街南(外)', x: 129.6, y: 80, theta: -Math.PI * 0.5 },
-    { label: '东环南', x: 157.2, y: 80, theta: Math.PI * 0.5 },
-    { label: '南中段', x: 50, y: 102.8, theta: 0 },
-    { label: '中东大道(外)', x: 103, y: 54.4, theta: Math.PI },
-    { label: '北东短街', x: 142, y: 17.2, theta: Math.PI },
+    { label: '西中入口(外)', x: 14, y: 125.7, theta: 0 },
+    { label: '西北大道', x: 94, y: 33.15, theta: Math.PI },
+    { label: '北中大道', x: 195, y: 38.85, theta: 0 },
+    { label: '东北出口', x: 350, y: 38.85, theta: 0 },
+    { label: '东中出口(内)', x: 350, y: 118.1, theta: Math.PI },
+    { label: '东南出口', x: 350, y: 201.15, theta: Math.PI },
+    { label: '西南出口', x: 14, y: 201.15, theta: Math.PI },
+    { label: '西北出口', x: 14, y: 38.85, theta: 0 },
+    { label: '西街北', x: 43.15, y: 76, theta: Math.PI * 0.5 },
+    { label: '西街南', x: 48.85, y: 162, theta: -Math.PI * 0.5 },
+    { label: '中街北', x: v1X(72) - 2.85, y: 72, theta: Math.atan2(252, 16) },
+    { label: '中街南', x: v1X(168) + 2.85, y: 168, theta: Math.atan2(-252, -16) },
+    { label: '东二街北(内)', x: 244.1, y: 76, theta: Math.PI * 0.5 },
+    { label: '东二街南(外)', x: 251.7, y: 162, theta: -Math.PI * 0.5 },
+    { label: '东环南', x: 315.15, y: 162, theta: Math.PI * 0.5 },
+    { label: '南中段', x: 100, y: 206.85, theta: 0 },
+    { label: '中东大道(外)', x: 205, y: 114.3, theta: Math.PI },
+    { label: '北东短街', x: 282, y: 33.15, theta: Math.PI },
   ];
 
   const entryPortals = [
-    // H0 (y = 20, 2-lane)
-    { label: '西上入口', x: 7, y: 22.85, theta: 0 },
-    { label: '东上入口', x: 173, y: 17.15, theta: Math.PI },
-    // H1 (y = 60, 4-lane)
-    { label: '西中入口(外)', x: 7, y: 65.7, theta: 0 },
-    { label: '西中入口(内)', x: 7, y: 61.9, theta: 0 },
-    { label: '东中入口(外)', x: 173, y: 54.3, theta: Math.PI },
-    { label: '东中入口(内)', x: 173, y: 58.1, theta: Math.PI },
-    // H2 (y = 100, 2-lane)
-    { label: '西下入口', x: 7, y: 102.85, theta: 0 },
-    { label: '东下入口', x: 173, y: 97.15, theta: Math.PI },
-    // V0 (x = 24, 2-lane)
-    { label: '北西入口', x: 21.15, y: 6, theta: Math.PI * 0.5 },
-    { label: '南西入口', x: 26.85, y: 114, theta: -Math.PI * 0.5 },
+    // H0 (y = 36, 2-lane)
+    { label: '西上入口', x: 12, y: 38.85, theta: 0 },
+    { label: '东上入口', x: 348, y: 33.15, theta: Math.PI },
+    // H1 (y = 120, 4-lane)
+    { label: '西中入口(外)', x: 12, y: 125.7, theta: 0 },
+    { label: '西中入口(内)', x: 12, y: 121.9, theta: 0 },
+    { label: '东中入口(外)', x: 348, y: 114.3, theta: Math.PI },
+    { label: '东中入口(内)', x: 348, y: 118.1, theta: Math.PI },
+    // H2 (y = 204, 2-lane)
+    { label: '西下入口', x: 12, y: 206.85, theta: 0 },
+    { label: '东下入口', x: 348, y: 201.15, theta: Math.PI },
+    // V0 (x = 46, 2-lane)
+    { label: '北西入口', x: 43.15, y: 10, theta: Math.PI * 0.5 },
+    { label: '南西入口', x: 48.85, y: 230, theta: -Math.PI * 0.5 },
     // V1 (skewed, 2-lane)
-    { label: '北中入口', x: v1X(6) - 2.85, y: 6, theta: Math.atan2(128, 8) },
-    { label: '南中入口', x: v1X(114) + 2.85, y: 114, theta: Math.atan2(-128, -8) },
-    // V2 (x = 124, 4-lane)
-    { label: '北东二入口(外)', x: 118.3, y: 6, theta: Math.PI * 0.5 },
-    { label: '北东二入口(内)', x: 122.1, y: 6, theta: Math.PI * 0.5 },
-    { label: '南东二入口(内)', x: 125.9, y: 114, theta: -Math.PI * 0.5 },
-    { label: '南东二入口(外)', x: 129.7, y: 114, theta: -Math.PI * 0.5 },
-    // V3 (x = 160, 2-lane)
-    { label: '北东环入口', x: 157.15, y: 6, theta: Math.PI * 0.5 },
-    { label: '南东环入口', x: 162.85, y: 114, theta: -Math.PI * 0.5 },
+    { label: '北中入口', x: v1X(10) - 2.85, y: 10, theta: Math.atan2(252, 16) },
+    { label: '南中入口', x: v1X(230) + 2.85, y: 230, theta: Math.atan2(-252, -16) },
+    // V2 (x = 246, 4-lane)
+    { label: '北东二入口(外)', x: 240.3, y: 10, theta: Math.PI * 0.5 },
+    { label: '北东二入口(内)', x: 244.1, y: 10, theta: Math.PI * 0.5 },
+    { label: '南东二入口(内)', x: 247.9, y: 230, theta: -Math.PI * 0.5 },
+    { label: '南东二入口(外)', x: 251.7, y: 230, theta: -Math.PI * 0.5 },
+    // V3 (x = 318, 2-lane)
+    { label: '北东环入口', x: 315.15, y: 10, theta: Math.PI * 0.5 },
+    { label: '南东环入口', x: 320.85, y: 230, theta: -Math.PI * 0.5 },
   ];
 
   const exitPortals = [
     // H0
-    { label: '东上出口', x: 173, y: 22.85, theta: 0 },
-    { label: '西上出口', x: 7, y: 17.15, theta: Math.PI },
+    { label: '东上出口', x: 348, y: 38.85, theta: 0 },
+    { label: '西上出口', x: 12, y: 33.15, theta: Math.PI },
     // H1 (centered per outbound half-road so both inner & outer lanes reach cleanly)
-    { label: '东中出口', x: 173, y: 63.8, theta: 0 },
-    { label: '西中出口', x: 7, y: 56.2, theta: Math.PI },
+    { label: '东中出口', x: 348, y: 123.8, theta: 0 },
+    { label: '西中出口', x: 12, y: 116.2, theta: Math.PI },
     // H2
-    { label: '东下出口', x: 173, y: 102.85, theta: 0 },
-    { label: '西下出口', x: 7, y: 97.15, theta: Math.PI },
+    { label: '东下出口', x: 348, y: 206.85, theta: 0 },
+    { label: '西下出口', x: 12, y: 201.15, theta: Math.PI },
     // V0
-    { label: '南西出口', x: 21.15, y: 114, theta: Math.PI * 0.5 },
-    { label: '北西出口', x: 26.85, y: 6, theta: -Math.PI * 0.5 },
+    { label: '南西出口', x: 43.15, y: 230, theta: Math.PI * 0.5 },
+    { label: '北西出口', x: 48.85, y: 10, theta: -Math.PI * 0.5 },
     // V1
-    { label: '南中出口', x: v1X(114) - 2.85, y: 114, theta: Math.atan2(128, 8) },
-    { label: '北中出口', x: v1X(6) + 2.85, y: 6, theta: Math.atan2(-128, -8) },
+    { label: '南中出口', x: v1X(230) - 2.85, y: 230, theta: Math.atan2(252, 16) },
+    { label: '北中出口', x: v1X(10) + 2.85, y: 10, theta: Math.atan2(-252, -16) },
     // V2 (centered per outbound half-road)
-    { label: '南东二出口', x: 120.2, y: 114, theta: Math.PI * 0.5 },
-    { label: '北东二出口', x: 127.8, y: 6, theta: -Math.PI * 0.5 },
+    { label: '南东二出口', x: 242.2, y: 230, theta: Math.PI * 0.5 },
+    { label: '北东二出口', x: 249.8, y: 10, theta: -Math.PI * 0.5 },
     // V3
-    { label: '南东环出口', x: 157.15, y: 114, theta: Math.PI * 0.5 },
-    { label: '北东环出口', x: 162.85, y: 6, theta: -Math.PI * 0.5 },
+    { label: '南东环出口', x: 315.15, y: 230, theta: Math.PI * 0.5 },
+    { label: '北东环出口', x: 320.85, y: 10, theta: -Math.PI * 0.5 },
   ];
 
   const interiorSpawns = [
     // H0
-    { label: 'H0西东行', x: 48, y: 22.85, theta: 0 },
-    { label: 'H0中东行', x: 98, y: 22.85, theta: 0 },
-    { label: 'H0中西行', x: 98, y: 17.15, theta: Math.PI },
-    { label: 'H0西西行', x: 48, y: 17.15, theta: Math.PI },
-    // H1 (avoiding stall-net-1 at (47,65.6) and egoStart at (10,65.6))
-    { label: 'H1西西行', x: 48, y: 54.3, theta: Math.PI },
-    { label: 'H1中东行', x: 102, y: 65.7, theta: 0 },
-    { label: 'H1中西行', x: 102, y: 54.3, theta: Math.PI },
-    { label: 'H1东东行', x: 142, y: 61.9, theta: 0 },
-    // H2 (avoiding stall-net-2 at (102,97.1))
-    { label: 'H2西东行', x: 50, y: 102.85, theta: 0 },
-    { label: 'H2西西行', x: 50, y: 97.15, theta: Math.PI },
-    { label: 'H2东东行', x: 142, y: 102.85, theta: 0 },
+    { label: 'H0西东行', x: 90, y: 38.85, theta: 0 },
+    { label: 'H0中东行', x: 192, y: 38.85, theta: 0 },
+    { label: 'H0东东行', x: 282, y: 38.85, theta: 0 },
+    { label: 'H0中西行', x: 192, y: 33.15, theta: Math.PI },
+    { label: 'H0西西行', x: 90, y: 33.15, theta: Math.PI },
+    // H1 (avoiding stall-net-1 at (88,125.6) and egoStart at (14,125.7))
+    { label: 'H1西西行', x: 92, y: 114.3, theta: Math.PI },
+    { label: 'H1西内东行', x: 106, y: 121.9, theta: 0 },
+    { label: 'H1中东行', x: 202, y: 125.7, theta: 0 },
+    { label: 'H1中西行', x: 202, y: 114.3, theta: Math.PI },
+    { label: 'H1东东行', x: 282, y: 121.9, theta: 0 },
+    { label: 'H1东西行', x: 282, y: 118.1, theta: Math.PI },
+    // H2 (avoiding stall-net-2 at (198,201.15))
+    { label: 'H2西东行', x: 94, y: 206.85, theta: 0 },
+    { label: 'H2西西行', x: 94, y: 201.15, theta: Math.PI },
+    { label: 'H2中东行', x: 196, y: 206.85, theta: 0 },
+    { label: 'H2东东行', x: 282, y: 206.85, theta: 0 },
+    { label: 'H2东西行', x: 282, y: 201.15, theta: Math.PI },
     // V0
-    { label: 'V0北南行', x: 21.15, y: 40, theta: Math.PI * 0.5 },
-    { label: 'V0南北行', x: 26.85, y: 80, theta: -Math.PI * 0.5 },
+    { label: 'V0北南行', x: 43.15, y: 76, theta: Math.PI * 0.5 },
+    { label: 'V0南北行', x: 48.85, y: 162, theta: -Math.PI * 0.5 },
     // V1
-    { label: 'V1北南行', x: v1X(38) - 2.85, y: 38, theta: Math.atan2(128, 8) },
+    { label: 'V1北南行', x: v1X(70) - 2.85, y: 70, theta: Math.atan2(252, 16) },
+    { label: 'V1南北行', x: v1X(168) + 2.85, y: 168, theta: Math.atan2(-252, -16) },
     // V2
-    { label: 'V2北南行', x: 118.3, y: 40, theta: Math.PI * 0.5 },
-    { label: 'V2南北行', x: 129.7, y: 80, theta: -Math.PI * 0.5 },
+    { label: 'V2北南行', x: 240.3, y: 76, theta: Math.PI * 0.5 },
+    { label: 'V2南北行', x: 251.7, y: 162, theta: -Math.PI * 0.5 },
     // V3
-    { label: 'V3南南行', x: 157.15, y: 80, theta: Math.PI * 0.5 },
-    { label: 'V3北北行', x: 162.85, y: 40, theta: -Math.PI * 0.5 },
+    { label: 'V3南南行', x: 315.15, y: 162, theta: Math.PI * 0.5 },
+    { label: 'V3北北行', x: 320.85, y: 76, theta: -Math.PI * 0.5 },
   ];
 
   // Interior forward-looping checkpoints for Ego autoRotateGoal (avoids dead-end U-turns)
   const exitPoints = [
-    { label: '东北大道前', x: 146, y: 22.85, theta: 0 },
-    { label: '东环南下段', x: 157.15, y: 84, theta: Math.PI * 0.5 },
-    { label: '南中段西行', x: 46, y: 97.15, theta: Math.PI },
-    { label: '西街北上段', x: 26.85, y: 36, theta: -Math.PI * 0.5 },
-    { label: '中东大道东', x: 105, y: 65.7, theta: 0 },
-    { label: '北中大道西', x: 98, y: 17.15, theta: Math.PI },
-    { label: '东二街南下', x: 118.3, y: 84, theta: Math.PI * 0.5 },
-    { label: '中大道西行', x: 46, y: 54.3, theta: Math.PI },
+    { label: '东二街北上', x: 251.7, y: 78, theta: -Math.PI * 0.5 },
+    { label: '北东大道西', x: 282, y: 33.15, theta: Math.PI },
+    { label: '东环南下段', x: 315.15, y: 164, theta: Math.PI * 0.5 },
+    { label: '南中段西行', x: 96, y: 201.15, theta: Math.PI },
+    { label: '西街北上段', x: 48.85, y: 72, theta: -Math.PI * 0.5 },
+    { label: '中东大道东', x: 206, y: 125.7, theta: 0 },
+    { label: '北中大道西', x: 194, y: 33.15, theta: Math.PI },
+    { label: '东二街南下', x: 240.3, y: 166, theta: Math.PI * 0.5 },
+    { label: '中大道西行', x: 94, y: 114.3, theta: Math.PI },
   ];
 
-  const egoStart = { x: 10, y: 65.6, theta: 0 };
-  const goal = { x: 146, y: 22.85, radius: 5.0 };
+  const egoStart = { x: 14, y: 125.7, theta: 0 };
+  const goal = { x: 251.7, y: 78.0, radius: 5.5 };
 
   return {
     id: 'urban_grid',
     name: '城市互联路网',
     shortName: '城市路网',
-    description: '180×120m 混合控灯路网：5 处主干道十字红绿灯绿波 + 双向四车道主干道（允许同向变道）+ 无灯中心八角广场与斜交口。有向流场引导严格靠右与左转大弯，遇故障车自动破例借道。',
+    description: '360×240m 真实比例尺城市路网：5 处主干道绿波红绿灯 + 双向四车道主干道（允许同向变道与并排排队）+ 中心逆时针双车道标准环岛（含实体中心岛）。全车共享统一非轨道算法栈。',
     worldWidth: W,
     worldHeight: H,
     cellSize: CELL_SIZE,
-    defaultAgentCount: 16,
-    maxAgentCount: 28,
+    defaultAgentCount: 22,
+    maxAgentCount: 36,
     roadPolygons,
     openZones,
+    islands,
+    roundabouts,
     junctionCenters,
+    junctions,
     trafficLights,
     buildings,
     lanes,

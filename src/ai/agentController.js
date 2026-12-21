@@ -1,6 +1,7 @@
 import { clamp, angleDiff } from '../core/math.js';
 import { DRIVER_PRESETS, VEHICLE_PARAMS } from '../core/presets.js';
 import { getCachedFlowField } from '../map/flowfield.js';
+import { JunctionGuideResolver } from '../map/junctionGuides.js';
 import { HumanPerception } from './perception.js';
 import { MPPIPlanner } from './mppi.js';
 import { planHybridAStar } from './hybridAStar.js';
@@ -34,6 +35,7 @@ export class AgentController {
     this.progressAnchor = { x: this.vehicle.x, y: this.vehicle.y, t: 0 };
     this.patienceAccum = 0;
     this.stuckTotalSec = 0;
+    this.activeJunctionState = null;
 
     this.mode = 'MPPI 巡航';
     this.lastPlanMs = 0;
@@ -61,6 +63,7 @@ export class AgentController {
     this.hybridCursor = 0;
     this.hybridTimer = 0;
     this.stuckStartPos = null;
+    this.activeJunctionState = null;
     this.progressAnchor = { x: this.vehicle.x, y: this.vehicle.y, t: simTime };
     return true;
   }
@@ -195,7 +198,13 @@ export class AgentController {
     }
 
     const stuckDur = simTime - this.progressAnchor.t;
-    if (stuckDur > 4.6 && !waitingFastTraffic && (hasNearbySlowObs || costmap.sampleWallDist(this.vehicle.x, this.vehicle.y) < 2.2)) {
+    const gStuck = this.flowField.sampleGradient(this.vehicle.x, this.vehicle.y);
+    const facingAway = fx * gStuck.x + fy * gStuck.y < -0.25;
+    if (
+      stuckDur > 4.6 &&
+      !waitingFastTraffic &&
+      (hasNearbySlowObs || facingAway || costmap.sampleWallDist(this.vehicle.x, this.vehicle.y) < 2.2)
+    ) {
       const staticObs = [];
       for (let i = 0; i < stalledCars.length; i++) staticObs.push(stalledCars[i]);
       for (let i = 0; i < allVehicles.length; i++) {
@@ -316,6 +325,21 @@ export class AgentController {
     this.allowReverse = allowReverse;
     const patienceRelief = clamp((this.patienceAccum - this.driverParams.patienceSec) / 1.5, 0, 1);
 
+    let turnGuide = null;
+    if (!localTarget && !allowReverse && costmap.junctions && costmap.junctions.length > 0) {
+      if (!costmap._junctionResolver) {
+        costmap._junctionResolver = new JunctionGuideResolver(costmap.junctions);
+      }
+      this.activeJunctionState = costmap._junctionResolver.resolveForAgent(
+        this.vehicle,
+        this.flowField,
+        this.activeJunctionState
+      );
+      turnGuide = this.activeJunctionState ? this.activeJunctionState.guide : null;
+    } else {
+      this.activeJunctionState = null;
+    }
+
     const res = this.mppi.plan(
       this.vehicle,
       this.flowField,
@@ -333,10 +357,14 @@ export class AgentController {
         allowOncomingBorrow,
         planDt,
         trafficLights,
+        turnGuide,
       }
     );
 
     this.currentCmd = { accel: res.accelCmd, steerRate: res.steerRateCmd };
+    if (this.waitingAtRedLight && !localTarget && !allowReverse && Math.abs(this.vehicle.v) < 0.35) {
+      this.currentCmd.steerRate = clamp(-this.vehicle.delta * 2.5, -0.8, 0.8);
+    }
     this.mode = this.waitingAtRedLight && !localTarget ? '红灯排队' : res.mode;
     this.lastPlanMs = res.computeMs;
     if (res.phantomActive) this.phantomTriggers++;

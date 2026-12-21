@@ -94,7 +94,11 @@ export class TrafficManager {
     return { index: pick, node: nodes[pick] };
   }
 
-  pickForwardExit(fromX, fromY, fromTheta, minDist = 65) {
+  pickForwardExit(fromX, fromY, fromTheta, minDist = null) {
+    const effMinDist =
+      minDist !== null
+        ? minDist
+        : Math.max(65, Math.min(this.costmap.worldWidth, this.costmap.worldHeight) * 0.45);
     const exits = this.scenario.exitPortals;
     const fx = Math.cos(fromTheta);
     const fy = Math.sin(fromTheta);
@@ -110,7 +114,7 @@ export class TrafficManager {
         farthestD = d;
         farthestIdx = i;
       }
-      if (d < minDist) continue;
+      if (d < effMinDist) continue;
       const ff = getCachedFlowField(this.costmap, p.x, p.y, 5.2);
       const g = ff.sampleGradient(fromX, fromY);
       const dot = g.x * fx + g.y * fy;
@@ -212,7 +216,7 @@ export class TrafficManager {
         for (let idx = 0; idx < order.length && this.agents.length < this.targetCount; idx++) {
           const start = pool[order[idx]];
           if (!this.canSpawnAt(start.x, start.y, egoVeh, stalledCars, 13.5)) continue;
-          const pick = this.pickForwardExit(start.x, start.y, start.theta, 65);
+          const pick = this.pickForwardExit(start.x, start.y, start.theta);
           this.agents.push(
             this.createUnifiedAgent(start, pick.node, null, egoVeh, stalledCars, -1, pick.index, simTime, planInterval, 0.72, 6.2)
           );
@@ -226,7 +230,7 @@ export class TrafficManager {
         const entry = entries[order[idx]];
         if (!this.canSpawnAt(entry.x, entry.y, egoVeh, stalledCars, 15.0)) continue;
         if (this.hasVehicleAheadInLane(entry.x, entry.y, entry.theta, egoVeh, 13.0)) continue;
-        const pick = this.pickForwardExit(entry.x, entry.y, entry.theta, 65);
+        const pick = this.pickForwardExit(entry.x, entry.y, entry.theta);
         this.agents.push(
           this.createUnifiedAgent(entry, pick.node, null, egoVeh, stalledCars, -1, pick.index, simTime, planInterval, 0.68, 5.8)
         );
@@ -325,7 +329,7 @@ export class TrafficManager {
               v.trail = [];
               a.stuckTotalSec = 0;
               a.mppi.reset(a.seed + 101 + Math.floor(simTime * 10));
-              const pick = this.pickForwardExit(node.x, node.y, node.theta, 65);
+              const pick = this.pickForwardExit(node.x, node.y, node.theta);
               a.setGoal(this.costmap, pick.node.x, pick.node.y, 5.2, simTime, pick.index, true);
               relocated = true;
               break;

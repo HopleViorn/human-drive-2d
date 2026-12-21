@@ -20,6 +20,13 @@ const telRedStops = document.getElementById('telRedStops');
 const telGoals = document.getElementById('telGoals');
 const chkTrafficLights = document.getElementById('chkTrafficLights');
 
+const btnFullscreen = document.getElementById('btnFullscreen');
+const btnCanvasFullscreen = document.getElementById('btnCanvasFullscreen');
+const btnHudPlayPause = document.getElementById('btnHudPlayPause');
+const btnZoomIn = document.getElementById('btnZoomIn');
+const btnZoomOut = document.getElementById('btnZoomOut');
+const btnZoomReset = document.getElementById('btnZoomReset');
+const btnFollow = document.getElementById('btnFollow');
 const btnFocusEgo = document.getElementById('btnFocusEgo');
 const btnPlayPause = document.getElementById('btnPlayPause');
 const btnReset = document.getElementById('btnReset');
@@ -50,11 +57,24 @@ let toastTimer = null;
 const sliderInputs = new Map();
 const sliderValues = new Map();
 
+// Unified pointer state for tap vs drag-to-pan vs 2-finger pinch-to-zoom
+const activePointers = new Map();
+let panPointerId = null;
+let panStartX = 0;
+let panStartY = 0;
+let panLastX = 0;
+let panLastY = 0;
+let panMoved = false;
+let pinchedDuringGesture = false;
+let pinchLastDist = 0;
+let pinchLastMidX = 0;
+let pinchLastMidY = 0;
+
 const TOOL_HINTS = {
-  goal: '点击道路任意位置 → 重算流场并切换主车目标点',
-  inspect: '点击任意车辆（含背景车）→ 查看它的视野、DSF 安全场与 MPPI 轨迹簇',
-  place: '点击道路任意位置 → 放置一辆打双闪的障碍故障车',
-  drag: '拖动障碍车实时测试避让 / 轻点障碍车将其移除',
+  goal: '点选道路设目标 · 拖动平移地图 · 滚轮/双指缩放',
+  inspect: '点选车辆观察规划 · 拖动平移 · 滚轮/双指缩放',
+  place: '点选道路放故障车 · 拖动平移 · 滚轮/双指缩放',
+  drag: '拖动/点击障碍车 · 空白处拖动平移 · 滚轮/双指缩放',
 };
 
 function showToast(msg) {
@@ -77,7 +97,8 @@ function buildScenarioTabs() {
     btn.title = m.name;
     btn.addEventListener('click', () => {
       world.loadScenario(m.id, world.seed);
-      renderer.resize(world);
+      renderer.resetCamera(world);
+      syncFollowUi();
       syncScenarioUi();
       showToast(`已切换：${m.name}（${world.stats.totalAgents} 辆同算法车）`);
     });
@@ -202,20 +223,109 @@ if (chkTrafficLights) {
   });
 }
 
+function syncFollowUi() {
+  if (btnFollow) btnFollow.classList.toggle('active', renderer.followInspected);
+}
+
+function syncPlayPauseUi() {
+  const txt = running ? '暂停' : '继续';
+  btnPlayPause.textContent = txt;
+  if (btnHudPlayPause) btnHudPlayPause.textContent = txt;
+}
+
+function syncFullscreenUi(isFs) {
+  const txt = isFs ? '退出全屏' : '全屏';
+  if (btnFullscreen) btnFullscreen.textContent = txt;
+  if (btnCanvasFullscreen) btnCanvasFullscreen.textContent = isFs ? '退出' : '全屏';
+}
+
+function setFullscreen(next) {
+  document.body.classList.toggle('is-fullscreen', next);
+  syncFullscreenUi(next);
+  if (next) {
+    if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
+      document.documentElement.requestFullscreen().catch(() => {});
+    }
+  } else if (document.fullscreenElement && document.exitFullscreen) {
+    document.exitFullscreen().catch(() => {});
+  }
+  requestAnimationFrame(() => renderer.resize(world));
+}
+
+function toggleFullscreen() {
+  setFullscreen(!document.body.classList.contains('is-fullscreen'));
+}
+
+if (btnFullscreen) btnFullscreen.addEventListener('click', toggleFullscreen);
+if (btnCanvasFullscreen) btnCanvasFullscreen.addEventListener('click', toggleFullscreen);
+
+document.addEventListener('fullscreenchange', () => {
+  if (!document.fullscreenElement && document.body.classList.contains('is-fullscreen')) {
+    // Allow CSS fullscreen to remain clean unless user exited browser fullscreen explicitly
+    document.body.classList.remove('is-fullscreen');
+    syncFullscreenUi(false);
+    requestAnimationFrame(() => renderer.resize(world));
+  }
+});
+
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && document.body.classList.contains('is-fullscreen')) {
+    setFullscreen(false);
+  }
+});
+
+if (btnZoomIn) {
+  btnZoomIn.addEventListener('click', () => {
+    const rect = canvas.getBoundingClientRect();
+    renderer.zoomAtScreen(1.35, rect.width * 0.5, rect.height * 0.5);
+  });
+}
+
+if (btnZoomOut) {
+  btnZoomOut.addEventListener('click', () => {
+    const rect = canvas.getBoundingClientRect();
+    renderer.zoomAtScreen(1 / 1.35, rect.width * 0.5, rect.height * 0.5);
+  });
+}
+
+if (btnZoomReset) {
+  btnZoomReset.addEventListener('click', () => {
+    renderer.resetCamera(world);
+    syncFollowUi();
+    showToast('已重置地图视角 (1:1)');
+  });
+}
+
+if (btnFollow) {
+  btnFollow.addEventListener('click', () => {
+    renderer.followInspected = !renderer.followInspected;
+    if (renderer.followInspected && renderer.zoom < 1.8) {
+      const rect = canvas.getBoundingClientRect();
+      renderer.zoomAtScreen(2.2 / renderer.zoom, rect.width * 0.5, rect.height * 0.5);
+      renderer.followInspected = true;
+    }
+    syncFollowUi();
+    showToast(renderer.followInspected ? '已开启跟随观察车辆' : '已取消跟随');
+  });
+}
+
 btnFocusEgo.addEventListener('click', () => {
   world.setInspectedAgent('ego');
   showToast('已切换观察视角至主车');
 });
 
-btnPlayPause.addEventListener('click', () => {
+const toggleRun = () => {
   running = !running;
-  btnPlayPause.textContent = running ? '暂停' : '继续';
+  syncPlayPauseUi();
   showToast(running ? '继续仿真' : '已暂停');
-});
+};
+btnPlayPause.addEventListener('click', toggleRun);
+if (btnHudPlayPause) btnHudPlayPause.addEventListener('click', toggleRun);
 
 btnReset.addEventListener('click', () => {
   world.loadScenario(world.scenarioId, world.seed, Number(agentCountSlider.value));
-  renderer.resize(world);
+  renderer.resetCamera(world);
+  syncFollowUi();
   syncScenarioUi();
   showToast('已重置当前场景');
 });
@@ -226,18 +336,18 @@ btnClearStalls.addEventListener('click', () => {
   showToast(n > 0 ? `已清除 ${n} 辆障碍车` : '当前没有障碍车');
 });
 
-function handlePointerDown(e) {
-  const p = renderer.screenToWorld(e.clientX, e.clientY);
+function handleTapAction(clientX, clientY) {
+  const p = renderer.screenToWorld(clientX, clientY);
   if (p.x < 0 || p.y < 0 || p.x > world.costmap.worldWidth || p.y > world.costmap.worldHeight) return;
 
   if (activeTool === 'goal') {
-    const ok = world.setGoal(p.x, p.y, world.scenario.networkNodes ? 5.0 : 4.5);
-    showToast(ok ? '已更新主车目标并重算 2D 流场' : '此处为建筑或边界，请选择道路');
+    const ok = world.setGoal(p.x, p.y, world.scenario.networkNodes ? 5.5 : 4.5);
+    showToast(ok ? '已更新主车目标并重算 2D 流场' : '此处为建筑/中心岛，请选择道路');
     return;
   }
 
   if (activeTool === 'inspect') {
-    const agent = world.findAnyAgentAt(p.x, p.y, 4.8);
+    const agent = world.findAnyAgentAt(p.x, p.y, 6.0);
     if (agent) {
       world.setInspectedAgent(agent.vehicle.id);
       const label = agent.isEgo ? '主车' : `${agent.vehicle.id} (${DRIVER_PRESETS[agent.presetId].label})`;
@@ -255,34 +365,123 @@ function handlePointerDown(e) {
   }
 
   if (activeTool === 'drag') {
-    const hit = world.findStalledCarAt(p.x, p.y, 4.0);
+    const hit = world.findStalledCarAt(p.x, p.y, 4.5);
     if (hit) {
-      draggingStallId = hit.id;
-      dragMoved = false;
-      canvas.setPointerCapture(e.pointerId);
+      world.removeStalledCar(hit.id);
+      showToast('已移除选中的障碍车');
     } else {
       showToast('未选中障碍车，请先在「放置障碍车」模式添加');
     }
   }
 }
 
+function handlePointerDown(e) {
+  activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  canvas.setPointerCapture(e.pointerId);
+
+  if (activePointers.size === 2) {
+    pinchedDuringGesture = true;
+    draggingStallId = null;
+    panPointerId = null;
+    canvas.classList.remove('is-panning');
+    const pts = Array.from(activePointers.values());
+    pinchLastDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+    pinchLastMidX = (pts[0].x + pts[1].x) * 0.5;
+    pinchLastMidY = (pts[0].y + pts[1].y) * 0.5;
+    return;
+  }
+
+  if (activePointers.size === 1) {
+    pinchedDuringGesture = false;
+    panMoved = false;
+    panStartX = e.clientX;
+    panStartY = e.clientY;
+    panLastX = e.clientX;
+    panLastY = e.clientY;
+
+    if (activeTool === 'drag') {
+      const p = renderer.screenToWorld(e.clientX, e.clientY);
+      const hit = world.findStalledCarAt(p.x, p.y, 4.5);
+      if (hit) {
+        draggingStallId = hit.id;
+        dragMoved = false;
+        panPointerId = null;
+        return;
+      }
+    }
+    panPointerId = e.pointerId;
+  }
+}
+
 function handlePointerMove(e) {
-  if (!draggingStallId) return;
-  const p = renderer.screenToWorld(e.clientX, e.clientY);
-  dragMoved = true;
-  world.moveStalledCar(draggingStallId, p.x, p.y);
+  if (!activePointers.has(e.pointerId)) return;
+  activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+  if (activePointers.size === 2) {
+    const pts = Array.from(activePointers.values());
+    const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+    const midX = (pts[0].x + pts[1].x) * 0.5;
+    const midY = (pts[0].y + pts[1].y) * 0.5;
+    const rect = canvas.getBoundingClientRect();
+    if (pinchLastDist > 8 && dist > 8) {
+      renderer.panByScreen(midX - pinchLastMidX, midY - pinchLastMidY);
+      renderer.zoomAtScreen(dist / pinchLastDist, midX - rect.left, midY - rect.top);
+      syncFollowUi();
+    }
+    pinchLastDist = dist;
+    pinchLastMidX = midX;
+    pinchLastMidY = midY;
+    return;
+  }
+
+  if (draggingStallId) {
+    const p = renderer.screenToWorld(e.clientX, e.clientY);
+    dragMoved = true;
+    world.moveStalledCar(draggingStallId, p.x, p.y);
+    return;
+  }
+
+  if (panPointerId === e.pointerId) {
+    if (!panMoved && Math.hypot(e.clientX - panStartX, e.clientY - panStartY) >= 6) {
+      panMoved = true;
+      canvas.classList.add('is-panning');
+    }
+    if (panMoved) {
+      renderer.panByScreen(e.clientX - panLastX, e.clientY - panLastY);
+      syncFollowUi();
+    }
+    panLastX = e.clientX;
+    panLastY = e.clientY;
+  }
 }
 
 function handlePointerUp(e) {
-  if (!draggingStallId) return;
-  const id = draggingStallId;
-  draggingStallId = null;
+  const wasPanId = panPointerId === e.pointerId;
+  activePointers.delete(e.pointerId);
   if (canvas.hasPointerCapture(e.pointerId)) {
     canvas.releasePointerCapture(e.pointerId);
   }
-  if (!dragMoved) {
-    world.removeStalledCar(id);
-    showToast('已移除选中的障碍车');
+
+  if (activePointers.size < 2) {
+    pinchLastDist = 0;
+  }
+
+  if (draggingStallId) {
+    const id = draggingStallId;
+    draggingStallId = null;
+    if (!dragMoved && !pinchedDuringGesture) {
+      world.removeStalledCar(id);
+      showToast('已移除选中的障碍车');
+    }
+    return;
+  }
+
+  if (wasPanId) {
+    panPointerId = null;
+    canvas.classList.remove('is-panning');
+    if (!panMoved && !pinchedDuringGesture) {
+      handleTapAction(e.clientX, e.clientY);
+    }
   }
 }
 
@@ -290,6 +489,23 @@ canvas.addEventListener('pointerdown', handlePointerDown);
 canvas.addEventListener('pointermove', handlePointerMove);
 canvas.addEventListener('pointerup', handlePointerUp);
 canvas.addEventListener('pointercancel', handlePointerUp);
+
+canvas.addEventListener(
+  'wheel',
+  (e) => {
+    e.preventDefault();
+    const rect = canvas.getBoundingClientRect();
+    const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
+    renderer.zoomAtScreen(factor, e.clientX - rect.left, e.clientY - rect.top);
+  },
+  { passive: false }
+);
+
+canvas.addEventListener('dblclick', () => {
+  renderer.resetCamera(world);
+  syncFollowUi();
+  showToast('已重置地图视角 (1:1)');
+});
 
 window.addEventListener('resize', () => {
   renderer.resize(world);

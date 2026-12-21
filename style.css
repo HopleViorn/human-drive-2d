@@ -221,6 +221,86 @@ html, body {
   pointer-events: none;
 }
 
+.canvas-hud {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  background: rgba(11, 17, 32, 0.78);
+  border: 1px solid rgba(71, 85, 105, 0.55);
+  border-radius: 10px;
+  backdrop-filter: blur(6px);
+  z-index: 5;
+}
+
+.hud-btn {
+  appearance: none;
+  border: 1px solid rgba(71, 85, 105, 0.45);
+  background: rgba(23, 32, 51, 0.9);
+  color: var(--text);
+  border-radius: 7px;
+  min-width: 30px;
+  height: 30px;
+  padding: 0 7px;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.hud-btn:hover {
+  border-color: rgba(56, 189, 248, 0.65);
+}
+
+.hud-btn.active {
+  background: rgba(56, 189, 248, 0.25);
+  border-color: var(--accent);
+  color: #7dd3fc;
+}
+
+.hud-fs-only {
+  display: none;
+}
+
+body.is-fullscreen {
+  overflow: hidden;
+}
+
+body.is-fullscreen .topbar,
+body.is-fullscreen .panel,
+body.is-fullscreen .scenario-desc {
+  display: none;
+}
+
+body.is-fullscreen .stage-wrap {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  background: var(--bg);
+  padding: 8px;
+  gap: 6px;
+}
+
+body.is-fullscreen .canvas-box {
+  flex: 1;
+  aspect-ratio: auto;
+  height: 100%;
+  min-height: 0;
+}
+
+body.is-fullscreen .hud-fs-only {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+#simCanvas.is-panning {
+  cursor: grabbing;
+}
+
 .scenario-desc {
   font-size: 12px;
   line-height: 1.5;

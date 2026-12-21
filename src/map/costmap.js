@@ -27,6 +27,11 @@ export class CostMap {
     this.junctionCenterCost = new Float32Array(n);
     this.junctionFlowFactor = new Float32Array(n);
     this.junctionFlowFactor.fill(1.0);
+    this.junctionCcwZones = [];
+    this.islands = scenario.islands || [];
+    this.roundabouts = scenario.roundabouts || [];
+    this.junctions = scenario.junctions || [];
+    this._junctionResolver = null;
 
     this.occlusionSegments = [];
     this.buildingBodies = [];
@@ -68,7 +73,29 @@ export class CostMap {
       }
     }
 
-    // 1. Rasterize walkable & building cells
+    const makePolyBounds = (polys) => {
+      if (!polys || polys.length === 0) return [];
+      return polys.map((poly) => {
+        let minX = Infinity;
+        let maxX = -Infinity;
+        let minY = Infinity;
+        let maxY = -Infinity;
+        for (let k = 0; k < poly.length; k++) {
+          const px = poly[k][0];
+          const py = poly[k][1];
+          if (px < minX) minX = px;
+          if (px > maxX) maxX = px;
+          if (py < minY) minY = py;
+          if (py > maxY) maxY = py;
+        }
+        return { poly, minX, maxX, minY, maxY };
+      });
+    };
+    const roadBounds = makePolyBounds(roadPolygons);
+    const openBounds = makePolyBounds(openZones);
+    const islands = this.islands;
+
+    // 1. Rasterize walkable, building & physical island cells (with fast AABB rejection)
     for (let gy = 0; gy < this.gridH; gy++) {
       const wy = (gy + 0.5) * cs;
       for (let gx = 0; gx < this.gridW; gx++) {
@@ -76,7 +103,9 @@ export class CostMap {
         const i = this.idx(gx, gy);
 
         let insideBuilding = false;
-        for (let b = 0; b < buildings.length; b++) {
+        for (let b = 0; b < this.buildingBodies.length; b++) {
+          const bb = this.buildingBodies[b];
+          if (wx < bb.minX || wx > bb.maxX || wy < bb.minY || wy > bb.maxY) continue;
           if (pointInPolygon(wx, wy, buildings[b])) {
             insideBuilding = true;
             break;
@@ -88,6 +117,26 @@ export class CostMap {
           continue;
         }
 
+        // Physical curbed islands (non-walkable, do NOT occlude sightlines)
+        let insideIsland = false;
+        for (let k = 0; k < islands.length; k++) {
+          const isl = islands[k];
+          const dx = wx - isl.x;
+          const dy = wy - isl.y;
+          if (dx * dx + dy * dy <= isl.radius * isl.radius) {
+            insideIsland = true;
+            break;
+          }
+          if (isl.polygon && pointInPolygon(wx, wy, isl.polygon)) {
+            insideIsland = true;
+            break;
+          }
+        }
+        if (insideIsland) {
+          this.walkable[i] = 0;
+          continue;
+        }
+
         // Keep outer 1-cell border unwalkable for clean safety
         if (gx === 0 || gy === 0 || gx === this.gridW - 1 || gy === this.gridH - 1) {
           this.walkable[i] = 0;
@@ -95,17 +144,21 @@ export class CostMap {
         }
 
         let onRoad = false;
-        for (let r = 0; r < roadPolygons.length; r++) {
-          if (pointInPolygon(wx, wy, roadPolygons[r])) {
+        for (let r = 0; r < roadBounds.length; r++) {
+          const rb = roadBounds[r];
+          if (wx < rb.minX || wx > rb.maxX || wy < rb.minY || wy > rb.maxY) continue;
+          if (pointInPolygon(wx, wy, rb.poly)) {
             onRoad = true;
             break;
           }
         }
         this.walkable[i] = onRoad ? 1 : 0;
 
-        if (onRoad && openZones) {
-          for (let z = 0; z < openZones.length; z++) {
-            if (pointInPolygon(wx, wy, openZones[z])) {
+        if (onRoad && openBounds.length > 0) {
+          for (let z = 0; z < openBounds.length; z++) {
+            const ob = openBounds[z];
+            if (wx < ob.minX || wx > ob.maxX || wy < ob.minY || wy > ob.maxY) continue;
+            if (pointInPolygon(wx, wy, ob.poly)) {
               this.isOpenZone[i] = 1;
               break;
             }
@@ -213,6 +266,15 @@ export class CostMap {
         const rad = jc.radius || 2.1;
         const peak = jc.cost || 6.0;
         const fMul = jc.flowMul || 1.35;
+        if (jc.ccwRadius > 0) {
+          this.junctionCcwZones.push({
+            x: jc.x,
+            y: jc.y,
+            ccwRadius: jc.ccwRadius,
+            ccwRadiusSq: jc.ccwRadius * jc.ccwRadius,
+            ccwGain: jc.ccwGain || 3.2,
+          });
+        }
         const span = rad + 0.5;
         const minX = Math.max(0, Math.floor((jc.x - span) / cs));
         const maxX = Math.min(this.gridW - 1, Math.ceil((jc.x + span) / cs));
@@ -318,6 +380,30 @@ export class CostMap {
     if (!this.walkable[i]) return 200;
 
     let cost = this.staticSoftCost[i] + this.junctionCenterCost[i];
+    if (this.roundabouts.length > 0 && this.isOpenZone[i] === 1) {
+      for (let k = 0; k < this.roundabouts.length; k++) {
+        const rb = this.roundabouts[k];
+        const rx = x - rb.x;
+        const ry = y - rb.y;
+        const d2 = rx * rx + ry * ry;
+        const maxR = rb.outerRadius + 0.5;
+        if (d2 >= rb.islandRadius * rb.islandRadius && d2 <= maxR * maxR) {
+          const d = Math.sqrt(d2);
+          const tx = ry / d;
+          const ty = -rx / d;
+          const tangDot = Math.cos(heading) * tx + Math.sin(heading) * ty;
+          if (tangDot < -0.15) {
+            cost += 55.0 * -tangDot;
+          }
+          cost += (1.0 - clamp(tangDot, 0, 1)) * 10.0;
+          const r1 = rb.islandRadius + 3.5;
+          const r2 = rb.outerRadius - 3.8;
+          const rErr = Math.min(Math.abs(d - r1), Math.abs(d - r2));
+          cost += Math.min(8.0, 1.2 * rErr * rErr);
+          break;
+        }
+      }
+    }
     if (this.roadIsTwoWay[i] === 1) {
       const fx = Math.cos(heading);
       const fy = Math.sin(heading);
@@ -412,7 +498,48 @@ export class CostMap {
   getDirectedStepFactor(gx, gy, moveDx, moveDy) {
     if (!this.inBounds(gx, gy)) return 1.0;
     const i = this.idx(gx, gy);
-    const factor = this.junctionFlowFactor[i];
+    let factor = this.junctionFlowFactor[i];
+    if (this.isOpenZone[i] === 1 && this.roundabouts.length > 0) {
+      const wx = (gx + 0.5) * this.cellSize;
+      const wy = (gy + 0.5) * this.cellSize;
+      for (let k = 0; k < this.roundabouts.length; k++) {
+        const rb = this.roundabouts[k];
+        const rx = wx - rb.x;
+        const ry = wy - rb.y;
+        const d2 = rx * rx + ry * ry;
+        const maxR = rb.outerRadius + 2.0;
+        if (d2 > rb.islandRadius * rb.islandRadius && d2 < maxR * maxR) {
+          const d = Math.sqrt(d2);
+          // Unit counterclockwise tangent in y-down coords: (ry/d, -rx/d)
+          const tx = ry / d;
+          const ty = -rx / d;
+          const tangDot = moveDx * tx + moveDy * ty;
+          if (tangDot < -0.15) return 18.0; // Strictly forbid clockwise wrong-way macro routing
+          if (tangDot < 0.2) return 1.65;
+          const r1 = rb.islandRadius + 3.5;
+          const r2 = rb.outerRadius - 3.8;
+          const rErr = Math.min(Math.abs(d - r1), Math.abs(d - r2));
+          return 1.0 + Math.min(0.25, 0.08 * rErr * rErr);
+        }
+      }
+    }
+    if (this.isOpenZone[i] === 1 && this.junctionCcwZones.length > 0) {
+      const wx = (gx + 0.5) * this.cellSize;
+      const wy = (gy + 0.5) * this.cellSize;
+      for (let k = 0; k < this.junctionCcwZones.length; k++) {
+        const z = this.junctionCcwZones[k];
+        const rx = wx - z.x;
+        const ry = wy - z.y;
+        const d2 = rx * rx + ry * ry;
+        if (d2 < z.ccwRadiusSq && d2 > 0.64) {
+          const d = Math.sqrt(d2);
+          const crossNorm = (rx * moveDy - ry * moveDx) / d;
+          if (crossNorm > 0.12) {
+            factor *= 1.0 + z.ccwGain * (crossNorm - 0.12);
+          }
+        }
+      }
+    }
     if (this.roadIsTwoWay[i] !== 1) return factor;
     if (Math.abs(this.roadSignedOffset[i]) < 0.85) {
       return factor * (this.roadIsSolid[i] ? 22.0 : 12.0); // Avoid crossing centerlines mid-block
@@ -439,7 +566,20 @@ export class CostMap {
     const gx = clamp(Math.floor(x / this.cellSize), 0, this.gridW - 1);
     const gy = clamp(Math.floor(y / this.cellSize), 0, this.gridH - 1);
     const i = this.idx(gx, gy);
-    if (!this.walkable[i] || this.roadIsTwoWay[i] !== 1) return false;
+    if (!this.walkable[i]) return false;
+    if (this.roundabouts.length > 0 && this.isOpenZone[i] === 1) {
+      for (let k = 0; k < this.roundabouts.length; k++) {
+        const rb = this.roundabouts[k];
+        const rx = x - rb.x;
+        const ry = y - rb.y;
+        const d = Math.hypot(rx, ry);
+        if (d > rb.islandRadius && d < rb.outerRadius - 1.5) {
+          const tangDot = Math.cos(heading) * (ry / d) + Math.sin(heading) * (-rx / d);
+          if (tangDot < -0.35) return true;
+        }
+      }
+    }
+    if (this.roadIsTwoWay[i] !== 1) return false;
     const rdx = this.roadDirX[i];
     const rdy = this.roadDirY[i];
     const proj = Math.cos(heading) * rdx + Math.sin(heading) * rdy;

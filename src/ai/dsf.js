@@ -55,7 +55,8 @@ export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoS
     let extraFront = 0;
     let latMul = 1.0;
     let isSameDir = false;
-    if (egoState && !o.isPhantom && !o.isStalled && o.v > 0.8) {
+    let isParallelAdj = false;
+    if (egoState && !o.isPhantom && !o.isStalled) {
       const dx = o.x - egoState.x;
       const dy = o.y - egoState.y;
       const along = dx * egoFx + dy * egoFy;
@@ -65,34 +66,35 @@ export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoS
       const isCrossing = headingDot < 0.75;
       const obsInOpen = isInOpenZone(costmap, o.x, o.y);
       isSameDir = cosRel > 0.72;
+      isParallelAdj = cosRel > 0.80 && Math.abs(rightDot) > 2.25;
 
-      if ((obsInOpen || egoInOpen) && egoState.v > 3.5 && cosRel < -0.5 && along > 0 && Math.abs(rightDot) < 6.5) {
-        headOnClosing = true;
+      if (isParallelAdj) {
+        // Confident parallel-lane comfort (including stopped side-by-side red-light queuing!)
+        latMul = o.v < 1.8 ? 0.48 : 0.66;
       }
 
-      if ((egoState.delta || 0) < -0.14 && cosRel < -0.55 && along > 0 && along < 26 && o.v > 1.2) {
-        // Left-turn yields to oncoming straight traffic
-        priorityMul = Math.max(priorityMul, 1.65);
-        extraFront = 1.8;
-      } else if ((rightDot > 1.2 && along > -1.2 && isCrossing) || (obsInOpen && !egoInOpen)) {
-        // Yield right-of-way to vehicle on our right or already inside the open junction
-        priorityMul = 1.48;
-      } else if (egoInOpen && !obsInOpen && o.v < 2.0) {
-        // Already inside junction; gently assert to break symmetric standoff
-        priorityMul = 0.80;
-      } else if (along > 0.5 && rightDot < -1.5 && isCrossing && egoState.v > o.v + 1.0 && !obsInOpen) {
-        priorityMul = 0.92;
-      }
+      if (o.v > 0.8) {
+        if ((obsInOpen || egoInOpen) && egoState.v > 3.5 && cosRel < -0.5 && along > 0 && Math.abs(rightDot) < 6.5) {
+          headOnClosing = true;
+        }
 
-      if (cosRel > 0.82 && Math.abs(rightDot) > 2.2) {
-        // Parallel-lane comfort on 4-lane boulevards
-        latMul = 0.78;
+        if ((egoState.delta || 0) < -0.14 && cosRel < -0.55 && along > 0 && along < 26 && o.v > 1.2) {
+          // Left-turn yields to oncoming straight traffic
+          priorityMul = Math.max(priorityMul, 1.65);
+          extraFront = 1.8;
+        } else if ((rightDot > 1.2 && along > -1.2 && isCrossing) || (obsInOpen && !egoInOpen)) {
+          // Yield right-of-way to vehicle on our right or already inside the open junction
+          priorityMul = 1.48;
+        } else if (egoInOpen && !obsInOpen && o.v < 2.0) {
+          // Already inside junction; gently assert to break symmetric standoff
+          priorityMul = 0.80;
+        } else if (along > 0.5 && rightDot < -1.5 && isCrossing && egoState.v > o.v + 1.0 && !obsInOpen) {
+          priorityMul = 0.92;
+        }
       }
-    } else if (egoState && !o.isPhantom && !o.isStalled) {
-      const cosRel = egoFx * cos + egoFy * sin;
-      isSameDir = cosRel > 0.72;
     }
 
+    const trimStoppedParallel = isParallelAdj && o.v < 1.2;
     result[i] = {
       id: o.id,
       x: o.x,
@@ -106,14 +108,15 @@ export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoS
       isStalled: o.isStalled,
       isPhantom: o.isPhantom,
       isSameDir,
+      isParallelAdj,
       weight: o.weight !== undefined ? o.weight : 1.0,
       cos,
       sin,
       relief,
       priorityMul,
       headOnClosing,
-      lFront: (o.isStalled ? 2.9 : 3.6 + 0.82 * o.v + extraFront) * relief,
-      lBack: (o.isStalled ? 2.7 : 2.65 + 0.18 * o.v) * relief,
+      lFront: (o.isStalled ? 2.9 : trimStoppedParallel ? 2.6 : 3.6 + 0.82 * o.v + extraFront) * relief,
+      lBack: (o.isStalled ? 2.7 : trimStoppedParallel ? 2.4 : 2.65 + 0.18 * o.v) * relief,
       wLat: (o.isStalled ? 1.85 : 2.08 + 0.08 * o.v) * relief * latMul,
     };
   }
@@ -152,7 +155,9 @@ export function evaluateDsfAtStep(egoX, egoY, egoTheta, egoV, preparedObstacles,
       const lAxis = Math.max(2.0, o.lFront * 1.25 * safetyScale);
       const wAxis = Math.max(2.2, (o.wLat + 2.2) * safetyScale);
       const nx = along >= 0 ? along / lAxis : along / (o.lBack * 1.1);
-      const ny = lat / wAxis;
+      // Flat lateral plateau so shifting sideways in-lane never reduces phantom risk
+      const flatLat = Math.max(0, Math.abs(lat) - 4.8);
+      const ny = flatLat / wAxis;
       const r2 = nx * nx + ny * ny;
       if (r2 < 5.5) {
         const excessV = egoV > 3.6 ? egoV - 3.6 : 0;
@@ -198,7 +203,12 @@ export function evaluateDsfAtStep(egoX, egoY, egoTheta, egoV, preparedObstacles,
       dynamicRisk += pen;
       continue;
     }
-    const softThresh = 1.25 * safetyScale;
+    const softThresh =
+      o.isParallelAdj && Math.abs(lat) > 2.30 && egoCos * o.cos + egoSin * o.sin > 0.75
+        ? o.v < 2.0
+          ? 0.68
+          : 0.92 * safetyScale
+        : 1.25 * safetyScale;
     if (dMin < softThresh) {
       const p = softThresh - dMin;
       const pen = 520 * p * p * o.priorityMul;
@@ -219,7 +229,7 @@ export function evaluateDsfAtStep(egoX, egoY, egoTheta, egoV, preparedObstacles,
       !o.isStalled &&
       along < -1.0 &&
       along > -26.0 &&
-      Math.abs(lat) < 2.35 &&
+      Math.abs(lat) < 2.08 &&
       egoCos * o.cos + egoSin * o.sin > 0.65
     ) {
       const gap = -along - 4.4;
