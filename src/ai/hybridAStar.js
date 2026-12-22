@@ -21,9 +21,9 @@ function stateKey(x, y, theta, gridW) {
   return (gy * gridW + gx) * HEADING_BINS + bin;
 }
 
-function isStateSafe(x, y, theta, costmap, staticObstacles) {
+function isStateSafe(x, y, theta, costmap, staticObstacles, minWallDist = 1.15) {
   const wd = costmap.sampleWallDist(x, y);
-  if (wd < 1.15) return false;
+  if (wd < minWallDist) return false;
   const egoProxy = {
     x,
     y,
@@ -80,10 +80,21 @@ class BinaryHeap {
   }
 }
 
-export function planHybridAStar(start, goal, costmap, staticObstacles = [], maxExpansions = 1800, wheelbase = VEHICLE_PARAMS.wheelbase) {
+export function planHybridAStar(start, goal, costmap, staticObstacles = [], maxExpansions = 1800, wheelbase = VEHICLE_PARAMS.wheelbase, flowField = null) {
   const gridW = Math.ceil(costmap.worldWidth / CELL_RES);
   const open = new BinaryHeap();
   const gBest = new Map();
+
+  const startWd = costmap.sampleWallDist(start.x, start.y);
+  const minWallDist = startWd < 1.25 ? Math.max(0.75, startWd - 0.12) : 1.15;
+  const evalH = (x, y) => {
+    if (flowField && flowField.sampleDist) {
+      const fd = flowField.sampleDist(x, y);
+      if (Number.isFinite(fd) && fd < 1e5) return fd;
+    }
+    return Math.hypot(goal.x - x, goal.y - y);
+  };
+  const startH = evalH(start.x, start.y);
 
   const startNode = {
     x: start.x,
@@ -91,33 +102,45 @@ export function planHybridAStar(start, goal, costmap, staticObstacles = [], maxE
     theta: start.theta,
     dir: 1,
     g: 0,
-    f: Math.hypot(goal.x - start.x, goal.y - start.y),
+    f: startH,
     parent: null,
   };
   open.push(startNode);
   gBest.set(stateKey(start.x, start.y, start.theta, gridW), 0);
 
   let bestPartial = startNode;
-  let bestPartialDist = Math.hypot(goal.x - start.x, goal.y - start.y);
+  let bestPartialDist = startH;
   let expansions = 0;
 
   while (open.size > 0 && expansions < maxExpansions) {
     const cur = open.pop();
     expansions++;
 
-    const dGoal = Math.hypot(goal.x - cur.x, goal.y - cur.y);
-    if (dGoal < bestPartialDist) {
-      bestPartialDist = dGoal;
+    const curH = evalH(cur.x, cur.y);
+    if (curH < bestPartialDist) {
+      bestPartialDist = curH;
       bestPartial = cur;
     }
-    if (dGoal < 3.6) {
+    if (Math.hypot(goal.x - cur.x, goal.y - cur.y) < 3.6) {
       return reconstructPath(cur);
+    }
+    if (
+      flowField &&
+      startH > 18.0 &&
+      startH - curH >= 10.0 &&
+      cur.dir > 0 &&
+      Math.hypot(cur.x - start.x, cur.y - start.y) >= 6.0
+    ) {
+      const g = flowField.sampleGradient(cur.x, cur.y);
+      if (Math.cos(cur.theta) * g.x + Math.sin(cur.theta) * g.y > 0.65) {
+        return reconstructPath(cur);
+      }
     }
 
     for (let p = 0; p < PRIMITIVES.length; p++) {
       const prim = PRIMITIVES[p];
       const tanD = Math.tan(prim.steer);
-      const subSteps = 2;
+      const subSteps = 3;
       const ds = (STEP_LEN / subSteps) * prim.dir;
       let nx = cur.x;
       let ny = cur.y;
@@ -130,7 +153,7 @@ export function planHybridAStar(start, goal, costmap, staticObstacles = [], maxE
         nx += ds * Math.cos(midT);
         ny += ds * Math.sin(midT);
         nt = wrapAngle(nt + dTheta);
-        if (!isStateSafe(nx, ny, nt, costmap, staticObstacles)) {
+        if (!isStateSafe(nx, ny, nt, costmap, staticObstacles, minWallDist)) {
           safe = false;
           break;
         }
@@ -144,7 +167,7 @@ export function planHybridAStar(start, goal, costmap, staticObstacles = [], maxE
       if (prevG !== undefined && ng >= prevG) continue;
 
       gBest.set(key, ng);
-      const h = Math.hypot(goal.x - nx, goal.y - ny);
+      const h = evalH(nx, ny);
       open.push({
         x: nx,
         y: ny,
@@ -158,7 +181,10 @@ export function planHybridAStar(start, goal, costmap, staticObstacles = [], maxE
   }
 
   // Return partial recovery path if it moved meaningfully toward the goal
-  if (bestPartial !== startNode && Math.hypot(bestPartial.x - start.x, bestPartial.y - start.y) > 2.0) {
+  if (
+    bestPartial !== startNode &&
+    (bestPartialDist < startH - 1.5 || Math.hypot(bestPartial.x - start.x, bestPartial.y - start.y) > 2.5)
+  ) {
     return reconstructPath(bestPartial);
   }
   return [];

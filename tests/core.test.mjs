@@ -15,6 +15,8 @@ import { AgentController } from '../src/ai/agentController.js';
 import { TrafficLightManager } from '../src/sim/trafficLights.js';
 import { getCachedFlowField } from '../src/map/flowfield.js';
 import { SimulationWorld } from '../src/sim/world.js';
+import { JunctionFlowMonitor } from '../src/sim/junctionMetrics.js';
+import { addSignalsToAllFourWayJunctions } from './junctionTestHelper.mjs';
 
 test('OBB SAT collision detects overlap and separation', () => {
   const a = { x: 10, y: 10, theta: 0, length: 4.4, width: 1.9 };
@@ -733,4 +735,446 @@ test('Left turn at (246,120) yields to oncoming straight vehicle', () => {
   assert.equal(cutInFront, false, 'Expected left-turning Ego to wait until oncoming WB straight car cleared');
   assert.ok(minEgoV < 4.5, `Expected left-turning Ego to slow/yield for oncoming straight traffic, got minV=${minEgoV.toFixed(2)}`);
   assert.ok(world.ego.y < 108, `Expected left-turning Ego to finish turning North after yielding, ended at y=${world.ego.y.toFixed(1)}`);
+});
+
+function runConvergent4WayTest(lightsOn, durationSec = 50) {
+  const world = new SimulationWorld({ scenarioId: 'urban_grid', agentCount: 1, presetId: 'balanced', seed: 2026 });
+  world.stalledCars = [];
+  world.setTrafficLightsEnabled(lightsOn);
+  const jx = 246;
+  const jy = 120;
+  const setups = [
+    { x: 224, y: 121.9, th: 0, gx: 249.8, gy: 10 },
+    { x: 224, y: 125.7, th: 0, gx: 348, gy: 123.8 },
+    { x: 210, y: 121.9, th: 0, gx: 348, gy: 123.8 },
+    { x: 210, y: 125.7, th: 0, gx: 242.2, gy: 230 },
+    { x: 268, y: 118.1, th: Math.PI, gx: 242.2, gy: 230 },
+    { x: 268, y: 114.3, th: Math.PI, gx: 12, gy: 116.2 },
+    { x: 282, y: 118.1, th: Math.PI, gx: 12, gy: 116.2 },
+    { x: 282, y: 114.3, th: Math.PI, gx: 249.8, gy: 10 },
+    { x: 244.1, y: 98, th: Math.PI * 0.5, gx: 348, gy: 123.8 },
+    { x: 240.3, y: 98, th: Math.PI * 0.5, gx: 242.2, gy: 230 },
+    { x: 244.1, y: 84, th: Math.PI * 0.5, gx: 242.2, gy: 230 },
+    { x: 240.3, y: 84, th: Math.PI * 0.5, gx: 12, gy: 116.2 },
+    { x: 247.9, y: 142, th: -Math.PI * 0.5, gx: 12, gy: 116.2 },
+    { x: 251.7, y: 142, th: -Math.PI * 0.5, gx: 249.8, gy: 10 },
+    { x: 247.9, y: 156, th: -Math.PI * 0.5, gx: 249.8, gy: 10 },
+    { x: 251.7, y: 156, th: -Math.PI * 0.5, gx: 348, gy: 123.8 },
+  ];
+  world.ego.x = setups[0].x;
+  world.ego.y = setups[0].y;
+  world.ego.theta = setups[0].th;
+  world.ego.v = 6.0;
+  world.setGoal(setups[0].gx, setups[0].gy, 5.2);
+  world.trafficManager.agents = [];
+  world.trafficManager.targetCount = setups.length - 1;
+  for (let i = 1; i < setups.length; i++) {
+    const s = setups[i];
+    const v = new Vehicle({ id: `c${i}`, x: s.x, y: s.y, theta: s.th, v: 6.0 });
+    const c = new AgentController({
+      vehicle: v,
+      isEgo: false,
+      presetId: 'balanced',
+      driverParams: { ...DRIVER_PRESETS.balanced },
+      seed: 100 + i * 17,
+      planSlot: i % 4,
+      costmap: world.costmap,
+      goal: { x: s.gx, y: s.gy, radius: 5.2 },
+      flowField: getCachedFlowField(world.costmap, s.gx, s.gy, 5.2),
+      initialVehicles: [world.ego],
+      stalledCars: [],
+    });
+    world.trafficManager.agents.push(c);
+  }
+  world.trafficManager.maintainRoster = () => {};
+
+  const targetJ = world.scenario.junctions.find((j) => j.x === jx && j.y === jy);
+  const monitor = new JunctionFlowMonitor(world.scenario, {
+    lightsEnabled: lightsOn,
+    customZones: [targetJ],
+  });
+  const cleared = new Set();
+  for (let step = 0; step < durationSec * 60; step++) {
+    world.step();
+    if (step % 15 === 0) {
+      const all = world.getAllAgents();
+      monitor.sample(all, 0.25, lightsOn);
+      for (const a of all) {
+        const v = a.vehicle;
+        const start = a.vehicle.id === 'ego' ? setups[0] : setups[Number(a.vehicle.id.slice(1))];
+        const dJ = Math.hypot(v.x - jx, v.y - jy);
+        const dStart = Math.hypot(v.x - start.x, v.y - start.y);
+        const dGoalNow = Math.hypot(v.x - a.goal.x, v.y - a.goal.y);
+        const dGoalStart = Math.hypot(start.x - a.goal.x, start.y - a.goal.y);
+        if (dJ > 14.0 && dStart > 22.0 && dGoalNow < dGoalStart - 16.0) {
+          cleared.add(v.id);
+        }
+      }
+    }
+  }
+  const jStat = monitor.getSummary().junctions[0];
+  return { collisions: world.stats.allAgentCollisions, cleared: cleared.size, jStat };
+}
+
+test('Signalized 4-way junction handles 16 converging vehicles without deadlock', () => {
+  const { collisions, cleared, jStat } = runConvergent4WayTest(true, 50);
+  assert.equal(collisions, 0, `Expected 0 collisions, got ${collisions}`);
+  assert.ok(cleared >= 14, `Expected >= 14/16 cleared, got ${cleared} (jStat=${JSON.stringify(jStat)})`);
+  assert.ok(jStat.maxJamStreakSec < 5.5, `Expected maxJamStreakSec < 5.5s, got ${jStat.maxJamStreakSec.toFixed(2)}s`);
+  assert.ok(
+    jStat.maxSingleCarDwellSec < 9.5,
+    `Expected maxSingleCarDwellSec < 9.5s, got ${jStat.maxSingleCarDwellSec.toFixed(2)}s`
+  );
+  assert.ok(jStat.maxStoppedInBox <= 2, `Expected maxStoppedInBox <= 2, got ${jStat.maxStoppedInBox}`);
+});
+
+test('Unsignalized 4-way junction handles 16 converging vehicles without deadlock', () => {
+  const { collisions, cleared, jStat } = runConvergent4WayTest(false, 50);
+  assert.equal(collisions, 0, `Expected 0 collisions, got ${collisions}`);
+  assert.ok(cleared >= 14, `Expected >= 14/16 cleared, got ${cleared} (jStat=${JSON.stringify(jStat)})`);
+  assert.ok(jStat.maxJamStreakSec < 5.5, `Expected maxJamStreakSec < 5.5s, got ${jStat.maxJamStreakSec.toFixed(2)}s`);
+  assert.ok(
+    jStat.maxSingleCarDwellSec < 9.5,
+    `Expected maxSingleCarDwellSec < 9.5s, got ${jStat.maxSingleCarDwellSec.toFixed(2)}s`
+  );
+  assert.ok(jStat.maxStoppedInBox <= 2, `Expected maxStoppedInBox <= 2, got ${jStat.maxStoppedInBox}`);
+});
+
+test('Tight 2-lane unsignalized junction clears 8 simultaneous arrivals including opposite left turns', () => {
+  const world = new SimulationWorld({ scenarioId: 'urban_grid', agentCount: 1, presetId: 'balanced', seed: 2026 });
+  world.stalledCars = [];
+  world.setTrafficLightsEnabled(false);
+  const jx = 46;
+  const jy = 36;
+  const setups = [
+    // Simultaneous opposite left turns + following straight arrivals
+    { x: 26, y: 38.85, th: 0, gx: 48.85, gy: 10 },        // W->N left
+    { x: 14, y: 38.85, th: 0, gx: 348, gy: 38.85 },       // W->E straight
+    { x: 66, y: 33.15, th: Math.PI, gx: 43.15, gy: 230 }, // E->S left
+    { x: 78, y: 33.15, th: Math.PI, gx: 12, gy: 33.15 },  // E->W straight
+    { x: 43.15, y: 16, th: Math.PI * 0.5, gx: 348, gy: 38.85 }, // N->E left
+    { x: 43.15, y: 4, th: Math.PI * 0.5, gx: 43.15, gy: 230 },  // N->S straight
+    { x: 48.85, y: 56, th: -Math.PI * 0.5, gx: 12, gy: 33.15 }, // S->W left
+    { x: 48.85, y: 68, th: -Math.PI * 0.5, gx: 48.85, gy: 10 }, // S->N straight
+  ];
+  world.ego.x = setups[0].x;
+  world.ego.y = setups[0].y;
+  world.ego.theta = setups[0].th;
+  world.ego.v = 5.5;
+  world.setGoal(setups[0].gx, setups[0].gy, 5.2);
+  world.trafficManager.agents = [];
+  world.trafficManager.targetCount = setups.length - 1;
+  for (let i = 1; i < setups.length; i++) {
+    const s = setups[i];
+    const v = new Vehicle({ id: `t${i}`, x: s.x, y: s.y, theta: s.th, v: 5.5 });
+    const c = new AgentController({
+      vehicle: v,
+      isEgo: false,
+      presetId: 'balanced',
+      driverParams: { ...DRIVER_PRESETS.balanced },
+      seed: 200 + i * 19,
+      planSlot: i % 4,
+      costmap: world.costmap,
+      goal: { x: s.gx, y: s.gy, radius: 5.2 },
+      flowField: getCachedFlowField(world.costmap, s.gx, s.gy, 5.2),
+      initialVehicles: [world.ego],
+      stalledCars: [],
+    });
+    world.trafficManager.agents.push(c);
+  }
+  world.trafficManager.maintainRoster = () => {};
+
+  const targetJ = world.scenario.junctions.find((j) => j.x === jx && j.y === jy);
+  const monitor = new JunctionFlowMonitor(world.scenario, {
+    lightsEnabled: false,
+    customZones: [targetJ],
+  });
+  const cleared = new Set();
+  for (let step = 0; step < 35 * 60; step++) {
+    world.step();
+    if (step % 15 === 0) {
+      const all = world.getAllAgents();
+      monitor.sample(all, 0.25, false);
+      for (const a of all) {
+        const v = a.vehicle;
+        const dx = v.x - jx;
+        const dy = v.y - jy;
+        const dGoal = Math.hypot(v.x - a.goal.x, v.y - a.goal.y);
+        const start = a.vehicle.id === 'ego' ? setups[0] : setups[Number(a.vehicle.id.slice(1))];
+        const awayFromStart = Math.hypot(v.x - start.x, v.y - start.y) > 22.0;
+        if (Math.hypot(dx, dy) > 10.5 && awayFromStart && dGoal < Math.hypot(start.x - a.goal.x, start.y - a.goal.y)) {
+          cleared.add(v.id);
+        }
+      }
+    }
+  }
+  const jStat = monitor.getSummary().junctions[0];
+  assert.equal(world.stats.allAgentCollisions, 0, `Expected 0 collisions, got ${world.stats.allAgentCollisions}`);
+  assert.equal(cleared.size, 8, `Expected 8/8 cleared, got ${cleared.size} (jStat=${JSON.stringify(jStat)})`);
+  assert.ok(jStat.maxJamStreakSec < 4.5, `Expected maxJamStreakSec < 4.5s, got ${jStat.maxJamStreakSec.toFixed(2)}s`);
+  assert.ok(jStat.maxStoppedInBox <= 2, `Expected maxStoppedInBox <= 2, got ${jStat.maxStoppedInBox}`);
+});
+
+test('urban_grid dense traffic maintains smooth flow at all signalized and unsignalized junctions', () => {
+  const world = new SimulationWorld({ scenarioId: 'urban_grid', agentCount: 36, presetId: 'balanced', seed: 2026 });
+  world.setTrafficLightsEnabled(true);
+  const monitor = new JunctionFlowMonitor(world.scenario, { lightsEnabled: true });
+  for (let step = 0; step < 45 * 60; step++) {
+    world.step();
+    if (step % 15 === 0) {
+      monitor.sample(world.getAllAgents(), 0.25, true);
+    }
+  }
+  const summary = monitor.getSummary({ jamThresholdSec: 7.0 });
+  assert.equal(summary.deadlockedCount, 0, `Expected 0 deadlocked junctions, got ${summary.deadlockedCount}: ${JSON.stringify(summary.junctions.filter((j) => j.deadlocked))}`);
+  assert.ok(summary.totalThroughput >= 35, `Expected totalThroughput >= 35, got ${summary.totalThroughput}`);
+  assert.ok(world.stats.allAgentCollisions <= 1, `Expected <= 1 collisions, got ${world.stats.allAgentCollisions}`);
+  assert.ok(world.stats.fleetWrongWayPct < 2.5, `Expected fleetWrongWayPct < 2.5%, got ${world.stats.fleetWrongWayPct.toFixed(2)}%`);
+});
+
+function runSignalizedQueueTest(scenarioId, jx, jy, setups, opts = {}) {
+  const durationSec = opts.durationSec || 36;
+  const world = new SimulationWorld({
+    scenarioId,
+    agentCount: 1,
+    presetId: 'balanced',
+    autoRotateGoal: false,
+    seed: 2026,
+  });
+  world.stalledCars = [];
+  if (opts.signalizeAllFourWay) {
+    addSignalsToAllFourWayJunctions(world.scenario);
+    world.trafficLights = new TrafficLightManager(world.scenario);
+  }
+  world.setTrafficLightsEnabled(true);
+
+  const light = world.trafficLights.lights.find((l) => Math.hypot(l.x - jx, l.y - jy) <= 3.0);
+  assert.ok(light, `Expected signal light at (${jx}, ${jy}) in ${scenarioId}`);
+  world.simTime =
+    opts.simTime !== undefined
+      ? opts.simTime
+      : (18.0 - (light.phaseOffset % 18.0)) % 18.0;
+
+  world.ego.x = setups[0].x;
+  world.ego.y = setups[0].y;
+  world.ego.theta = setups[0].th;
+  world.ego.v = 0;
+  world.setGoal(setups[0].gx, setups[0].gy, 5.2);
+
+  world.trafficManager.agents = [];
+  world.trafficManager.targetCount = setups.length - 1;
+  for (let i = 1; i < setups.length; i++) {
+    const s = setups[i];
+    const v = new Vehicle({ id: `q${i}`, x: s.x, y: s.y, theta: s.th, v: 0 });
+    const c = new AgentController({
+      vehicle: v,
+      isEgo: false,
+      presetId: 'balanced',
+      driverParams: { ...DRIVER_PRESETS.balanced },
+      seed: 100 + i * 17,
+      planSlot: i % 4,
+      costmap: world.costmap,
+      goal: { x: s.gx, y: s.gy, radius: 5.2 },
+      flowField: getCachedFlowField(world.costmap, s.gx, s.gy, 5.2),
+      initialVehicles: [world.ego],
+      stalledCars: [],
+    });
+    world.trafficManager.agents.push(c);
+  }
+  world.trafficManager.maintainRoster = () => {};
+
+  const targetJ = world.scenario.junctions.find((j) => Math.hypot(j.x - jx, j.y - jy) <= 3.0);
+  const monitor = new JunctionFlowMonitor(world.scenario, {
+    lightsEnabled: true,
+    customZones: [targetJ],
+  });
+  const cleared = new Set();
+  for (let step = 0; step < durationSec * 60; step++) {
+    world.step();
+    if (step % 15 === 0) {
+      const all = world.getAllAgents();
+      monitor.sample(all, 0.25, true, world.simTime, world.trafficLights);
+      for (const a of all) {
+        const v = a.vehicle;
+        const start = v.id === 'ego' ? setups[0] : setups[Number(v.id.slice(1))];
+        const dJ = Math.hypot(v.x - jx, v.y - jy);
+        const dStart = Math.hypot(v.x - start.x, v.y - start.y);
+        const dGoalNow = Math.hypot(v.x - a.goal.x, v.y - a.goal.y);
+        const dGoalStart = Math.hypot(start.x - a.goal.x, start.y - a.goal.y);
+        if (dJ > 16.0 && dStart > 22.0 && dGoalNow < dGoalStart - 16.0) {
+          cleared.add(v.id);
+        }
+      }
+    }
+  }
+  const summary = monitor.getSummary({ jamThresholdSec: 7.0 });
+  return { collisions: world.stats.allAgentCollisions, cleared: cleared.size, summary };
+}
+
+test('4-lane x 4-lane signalized junction: inner-lane right turn promptly enters on empty green light', () => {
+  const world = new SimulationWorld({
+    scenarioId: 'mega_city',
+    agentCount: 1,
+    presetId: 'balanced',
+    autoRotateGoal: false,
+    seed: 2026,
+  });
+  world.stalledCars = [];
+  world.setTrafficLightsEnabled(true);
+  world.simTime = 7.0; // J2_1 phaseOffset=10.6 => EW turns green at t=7.4..13.4
+  world.ego.x = 151.9;
+  world.ego.y = 226.1;
+  world.ego.theta = Math.PI;
+  world.ego.v = 0;
+  world.setGoal(145.7, 10.0, 5.2);
+
+  let maxSpeed = 0;
+  for (let i = 0; i < 8 * 60; i++) {
+    world.step();
+    if (world.ego.v > maxSpeed) maxSpeed = world.ego.v;
+  }
+
+  assert.equal(world.stats.allAgentCollisions, 0, `Expected 0 collisions, got ${world.stats.allAgentCollisions}`);
+  assert.ok(maxSpeed > 3.5, `Expected inner-lane right-turn car to accelerate on green (maxSpeed > 3.5), got ${maxSpeed.toFixed(2)}`);
+  assert.ok(
+    world.ego.y < 214.0,
+    `Expected inner-lane right-turn car to clear North exit mouth (y < 214.0), stayed at (${world.ego.x.toFixed(1)}, ${world.ego.y.toFixed(1)}), mode=${world.egoController.mode}`
+  );
+});
+
+test('Signalized 4-way 4x4 junction discharges saturated 24-car queues efficiently without front-row green stalls', () => {
+  const setups = [
+    // EB (theta = 0): inner y=229.9, outer y=233.7
+    { x: 124, y: 229.9, th: 0, gx: 143.8, gy: 10 },
+    { x: 113, y: 229.9, th: 0, gx: 468, gy: 231.8 },
+    { x: 102, y: 229.9, th: 0, gx: 143.8, gy: 10 },
+    { x: 124, y: 233.7, th: 0, gx: 468, gy: 231.8 },
+    { x: 113, y: 233.7, th: 0, gx: 136.2, gy: 350 },
+    { x: 102, y: 233.7, th: 0, gx: 468, gy: 231.8 },
+    // WB (theta = PI): inner y=226.1, outer y=222.3
+    { x: 156, y: 226.1, th: Math.PI, gx: 136.2, gy: 350 },
+    { x: 167, y: 226.1, th: Math.PI, gx: 12, gy: 224.2 },
+    { x: 178, y: 226.1, th: Math.PI, gx: 136.2, gy: 350 },
+    { x: 156, y: 222.3, th: Math.PI, gx: 12, gy: 224.2 },
+    { x: 167, y: 222.3, th: Math.PI, gx: 143.8, gy: 10 },
+    { x: 178, y: 222.3, th: Math.PI, gx: 12, gy: 224.2 },
+    // SB (theta = PI/2): inner x=138.1, outer x=134.3
+    { x: 138.1, y: 212, th: Math.PI * 0.5, gx: 468, gy: 231.8 },
+    { x: 138.1, y: 201, th: Math.PI * 0.5, gx: 136.2, gy: 350 },
+    { x: 138.1, y: 190, th: Math.PI * 0.5, gx: 468, gy: 231.8 },
+    { x: 134.3, y: 212, th: Math.PI * 0.5, gx: 136.2, gy: 350 },
+    { x: 134.3, y: 201, th: Math.PI * 0.5, gx: 12, gy: 224.2 },
+    { x: 134.3, y: 190, th: Math.PI * 0.5, gx: 136.2, gy: 350 },
+    // NB (theta = -PI/2): inner x=141.9, outer x=145.7
+    { x: 141.9, y: 244, th: -Math.PI * 0.5, gx: 12, gy: 224.2 },
+    { x: 141.9, y: 255, th: -Math.PI * 0.5, gx: 143.8, gy: 10 },
+    { x: 141.9, y: 266, th: -Math.PI * 0.5, gx: 12, gy: 224.2 },
+    { x: 145.7, y: 244, th: -Math.PI * 0.5, gx: 143.8, gy: 10 },
+    { x: 145.7, y: 255, th: -Math.PI * 0.5, gx: 468, gy: 231.8 },
+    { x: 145.7, y: 266, th: -Math.PI * 0.5, gx: 143.8, gy: 10 },
+  ];
+  const { collisions, cleared, summary } = runSignalizedQueueTest('mega_city', 140, 228, setups, {
+    durationSec: 36,
+    simTime: 7.4, // J2_1 phaseOffset=10.6 => EW green starts at t=7.4
+  });
+  assert.equal(collisions, 0, `Expected 0 collisions, got ${collisions}`);
+  assert.ok(cleared >= 18, `Expected >= 18/24 cleared in 2 cycles, got ${cleared} (summary=${JSON.stringify(summary)})`);
+  assert.equal(summary.deadlockedCount, 0, `Expected 0 deadlocks, got ${summary.deadlockedCount}`);
+  assert.equal(summary.stalledGreenPhases, 0, `Expected 0 stalled green phases, got ${summary.stalledGreenPhases} (summary=${JSON.stringify(summary)})`);
+  assert.ok(
+    summary.maxCumulativeGreenFrontStallSec < 6.0,
+    `Expected maxCumulativeGreenFrontStallSec < 6.0s, got ${summary.maxCumulativeGreenFrontStallSec.toFixed(2)}s`
+  );
+  assert.ok(
+    summary.greenStoppedPct < 35.0,
+    `Expected greenStoppedPct < 35.0%, got ${summary.greenStoppedPct.toFixed(1)}%`
+  );
+});
+
+test('Signalized 2-lane 4-way junction discharges 12 queued cars without left-turn starvation', () => {
+  const setups = [
+    // EB (y=38.85, theta=0)
+    { x: 35, y: 38.85, th: 0, gx: 48.85, gy: 10 },
+    { x: 25, y: 38.85, th: 0, gx: 348, gy: 38.85 },
+    { x: 15, y: 38.85, th: 0, gx: 43.15, gy: 230 },
+    // WB (y=33.15, theta=PI)
+    { x: 57, y: 33.15, th: Math.PI, gx: 43.15, gy: 230 },
+    { x: 67, y: 33.15, th: Math.PI, gx: 12, gy: 33.15 },
+    { x: 77, y: 33.15, th: Math.PI, gx: 48.85, gy: 10 },
+    // SB (x=43.15, theta=PI/2)
+    { x: 43.15, y: 25.5, th: Math.PI * 0.5, gx: 348, gy: 38.85 },
+    { x: 43.15, y: 16.5, th: Math.PI * 0.5, gx: 43.15, gy: 230 },
+    { x: 43.15, y: 7.5, th: Math.PI * 0.5, gx: 12, gy: 33.15 },
+    // NB (x=48.85, theta=-PI/2)
+    { x: 48.85, y: 46.5, th: -Math.PI * 0.5, gx: 12, gy: 33.15 },
+    { x: 48.85, y: 55.5, th: -Math.PI * 0.5, gx: 48.85, gy: 10 },
+    { x: 48.85, y: 64.5, th: -Math.PI * 0.5, gx: 348, gy: 38.85 },
+  ];
+  const { collisions, cleared, summary } = runSignalizedQueueTest('urban_grid', 46, 36, setups, {
+    durationSec: 36,
+    signalizeAllFourWay: true,
+  });
+  assert.equal(collisions, 0, `Expected 0 collisions, got ${collisions}`);
+  assert.ok(cleared >= 10, `Expected >= 10/12 cleared in 2 cycles, got ${cleared} (summary=${JSON.stringify(summary)})`);
+  assert.equal(summary.deadlockedCount, 0, `Expected 0 deadlocks, got ${summary.deadlockedCount}`);
+  assert.equal(summary.stalledGreenPhases, 0, `Expected 0 stalled green phases, got ${summary.stalledGreenPhases} (summary=${JSON.stringify(summary)})`);
+  assert.ok(
+    summary.maxCumulativeGreenFrontStallSec < 6.0,
+    `Expected maxCumulativeGreenFrontStallSec < 6.0s, got ${summary.maxCumulativeGreenFrontStallSec.toFixed(2)}s`
+  );
+  assert.ok(
+    summary.greenStoppedPct < 35.0,
+    `Expected greenStoppedPct < 35.0%, got ${summary.greenStoppedPct.toFixed(1)}%`
+  );
+});
+
+test('urban_grid dense traffic (all 4-way junctions signalized, excluding 5-way) maintains high green-light efficiency', () => {
+  const world = new SimulationWorld({
+    scenarioId: 'urban_grid',
+    agentCount: 36,
+    presetId: 'balanced',
+    seed: 2026,
+  });
+  addSignalsToAllFourWayJunctions(world.scenario);
+  world.trafficLights = new TrafficLightManager(world.scenario);
+  world.setTrafficLightsEnabled(true);
+  const monitor = new JunctionFlowMonitor(world.scenario, { lightsEnabled: true });
+
+  for (let step = 0; step < 45 * 60; step++) {
+    world.step();
+    if (step % 15 === 0) {
+      monitor.sample(world.getAllAgents(), 0.25, true, world.simTime, world.trafficLights);
+    }
+  }
+  const summary = monitor.getSummary({ jamThresholdSec: 7.0, excludeFiveWay: true });
+  assert.equal(
+    summary.deadlockedCount,
+    0,
+    `Expected 0 deadlocked 4-way junctions, got ${summary.deadlockedCount}: ${JSON.stringify(summary.junctions.filter((j) => j.deadlocked))}`
+  );
+  assert.ok(
+    summary.greenStoppedPct < 30.0,
+    `Expected greenStoppedPct < 30.0%, got ${summary.greenStoppedPct.toFixed(1)}% (stopped=${summary.greenStoppedSamples}/${summary.greenApproachSamples})`
+  );
+  assert.ok(
+    summary.maxSingleGreenFrontStallSec < 4.5,
+    `Expected maxSingleGreenFrontStallSec < 4.5s, got ${summary.maxSingleGreenFrontStallSec.toFixed(2)}s`
+  );
+  assert.ok(
+    summary.maxCumulativeGreenFrontStallSec < 6.5,
+    `Expected maxCumulativeGreenFrontStallSec < 6.5s, got ${summary.maxCumulativeGreenFrontStallSec.toFixed(2)}s`
+  );
+  assert.ok(
+    summary.stalledGreenPct < 10.0,
+    `Expected stalledGreenPct < 10.0%, got ${summary.stalledGreenPct.toFixed(1)}% (${summary.stalledGreenPhases}/${summary.queuedGreenPhases})`
+  );
+  assert.ok(
+    summary.totalThroughput >= 45,
+    `Expected totalThroughput >= 45, got ${summary.totalThroughput}`
+  );
+  assert.ok(world.stats.allAgentCollisions <= 1, `Expected <= 1 collisions, got ${world.stats.allAgentCollisions}`);
+  assert.ok(
+    world.stats.fleetWrongWayPct < 2.5,
+    `Expected fleetWrongWayPct < 2.5%, got ${world.stats.fleetWrongWayPct.toFixed(2)}%`
+  );
 });

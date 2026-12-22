@@ -9,6 +9,8 @@ function isInOpenZone(costmap, x, y) {
 }
 
 export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoState = null, costmap = null, ruleCtx = null) {
+  const egoFx = egoState ? Math.cos(egoState.theta) : 1;
+  const egoFy = egoState ? Math.sin(egoState.theta) : 0;
   let candidates = allObstacles;
   if (egoState) {
     const reals = [];
@@ -22,13 +24,15 @@ export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoS
       const dx = o.x - egoState.x;
       const dy = o.y - egoState.y;
       const d2 = dx * dx + dy * dy;
-      if (d2 <= 34 * 34) {
-        reals.push({ o, d2 });
+      if (d2 <= 36 * 36) {
+        const along = dx * egoFx + dy * egoFy;
+        const effD2 = along < -4.5 ? d2 * 6.0 : d2;
+        reals.push({ o, effD2 });
       }
     }
-    if (reals.length > 8) {
-      reals.sort((a, b) => a.d2 - b.d2);
-      reals.length = 8;
+    if (reals.length > 12) {
+      reals.sort((a, b) => a.effD2 - b.effD2);
+      reals.length = 12;
     }
     candidates = new Array(reals.length + Math.min(2, phantoms.length));
     let k = 0;
@@ -36,8 +40,6 @@ export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoS
     for (let i = 0; i < phantoms.length && i < 2; i++) candidates[k++] = phantoms[i];
   }
 
-  const egoFx = egoState ? Math.cos(egoState.theta) : 1;
-  const egoFy = egoState ? Math.sin(egoState.theta) : 0;
   // Right-hand normal in y-down coords: (-fy, fx)
   const egoRx = -egoFy;
   const egoRy = egoFx;
@@ -56,6 +58,7 @@ export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoS
     let latMul = 1.0;
     let isSameDir = false;
     let isParallelAdj = false;
+    let isRearFollower = false;
     let isOncoming = false;
     let isCrossing = false;
     let isOncomingIntruder = false;
@@ -71,6 +74,7 @@ export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoS
       const obsInOpen = isInOpenZone(costmap, o.x, o.y);
       isSameDir = cosRel > 0.72;
       isParallelAdj = cosRel > 0.80 && Math.abs(rightDot) > 2.25;
+      isRearFollower = isSameDir && along < -3.8 && Math.abs(rightDot) < 2.3;
       isOncomingIntruder = Boolean(
         isOncoming &&
           along > -1.0 &&
@@ -105,13 +109,18 @@ export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoS
         }
       }
 
+      if (ruleCtx && ruleCtx.egoInConflictBox && !obsInOpen) {
+        priorityMul = Math.min(priorityMul, 0.72);
+      }
+
       if (o.v > 0.8) {
         if (
           ((egoState.delta || 0) < -0.14 || (ruleCtx && ruleCtx.turnType === 'left')) &&
           isOncoming &&
           along > 0 &&
           along < 28 &&
-          o.v > 1.0
+          o.v > 1.2 &&
+          o.turnSignal !== -1
         ) {
           // Left-turn yields to oncoming straight traffic
           priorityMul = Math.max(priorityMul, 1.80);
@@ -119,7 +128,10 @@ export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoS
         } else if (ruleCtx && ruleCtx.turnType === 'right' && isCrossing && obsInOpen && o.v > 1.0) {
           // Right-turn yields to straight/circulating traffic inside junction
           priorityMul = Math.max(priorityMul, 1.55);
-        } else if ((rightDot > 1.2 && along > -1.2 && isCrossing) || (obsInOpen && !egoInOpen)) {
+        } else if (
+          ((rightDot > 1.2 && along > -1.2 && isCrossing && !(ruleCtx && ruleCtx.egoAtGreenLight && !obsInOpen)) ||
+            (obsInOpen && !egoInOpen))
+        ) {
           // Yield right-of-way to vehicle on our right or already inside the open junction
           priorityMul = Math.max(priorityMul, 1.48);
         } else if (egoInOpen && !obsInOpen && o.v < 2.0) {
@@ -132,6 +144,13 @@ export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoS
     }
 
     const trimStoppedParallel = isParallelAdj && o.v < 1.2;
+    const baseFront = o.isStalled
+      ? 2.9
+      : trimStoppedParallel
+        ? 2.6
+        : !isSameDir && o.v < 0.8
+          ? 2.75 + 1.88 * o.v
+          : 3.6 + 0.82 * o.v;
     result[i] = {
       id: o.id,
       x: o.x,
@@ -146,6 +165,7 @@ export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoS
       isPhantom: o.isPhantom,
       isSameDir,
       isParallelAdj,
+      isRearFollower,
       isOncoming,
       isCrossing,
       isOncomingIntruder,
@@ -155,7 +175,7 @@ export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoS
       relief,
       priorityMul,
       headOnClosing,
-      lFront: (o.isStalled ? 2.9 : trimStoppedParallel ? 2.6 : 3.6 + 0.82 * o.v + extraFront) * relief,
+      lFront: (baseFront + extraFront) * relief,
       lBack: (o.isStalled ? 2.7 : trimStoppedParallel ? 2.4 : 2.65 + 0.18 * o.v) * relief,
       wLat: (o.isStalled ? 1.85 : 2.08 + 0.08 * o.v) * relief * latMul,
     };
@@ -185,8 +205,12 @@ export function evaluateDsfAtStep(egoX, egoY, egoTheta, egoV, preparedObstacles,
       const vFrac = clamp(Math.max(0, egoV) / 2.4, 0, 1);
       damp = 1.05 + (tFuture - 1.05) * (0.18 + 0.82 * vFrac);
     }
-    const ox = o.x + o.vx * damp;
-    const oy = o.y + o.vy * damp;
+    const vScale =
+      o.isRearFollower && egoV >= -0.05 && o.v > 0.05
+        ? Math.min(1.0, Math.max(0, egoV) / o.v)
+        : 1.0;
+    const ox = o.x + o.vx * damp * vScale;
+    const oy = o.y + o.vy * damp * vScale;
 
     const dx = egoX - ox;
     const dy = egoY - oy;

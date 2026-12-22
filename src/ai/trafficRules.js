@@ -1,4 +1,12 @@
 import { clamp } from '../core/math.js';
+import {
+  isPointInJunctionBox,
+  classifyVehicleAtJunction,
+  queryTurnGuide,
+} from '../map/junctionGuides.js';
+
+const _obsJClass = { inBox: false, approachLegIdx: -1, distToEntry: Infinity, approachLeg: null };
+const _obsGuideQ = { distSq: 0, dist: 0, tx: 1, ty: 0, s: 0 };
 
 const _egoLane = {
   onRoad: false,
@@ -42,7 +50,9 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
   const activeStopLines = opts.activeStopLines || null;
   const patienceRelief = opts.patienceRelief || 0;
   const ruleWaitSec = opts.ruleWaitSec || 0;
-  const egoAtGreenLight = Boolean(opts.egoAtGreenLight);
+  const simTime = opts.simTime || 0;
+  const trafficLights = opts.trafficLights || null;
+  const egoAtGreenLightBase = Boolean(opts.egoAtGreenLight);
   const ruleWeight = driverParams ? driverParams.ruleWeight : 1.0;
   const targetSpeed = driverParams ? driverParams.targetSpeed : 8.2;
 
@@ -76,6 +86,44 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
     }
   }
 
+  const hasGuideJ = Boolean(turnGuide && turnGuide.junction && turnGuide.inLeg);
+  const guideJ = hasGuideJ ? turnGuide.junction : null;
+  const inLeg = hasGuideJ ? turnGuide.inLeg : null;
+  const outLeg = hasGuideJ ? turnGuide.outLeg : null;
+  const egoInConflictBox = hasGuideJ ? isPointInJunctionBox(guideJ, ego.x, ego.y, 0.3) : false;
+  const egoApproachProj = hasGuideJ
+    ? (ego.x - guideJ.x) * inLeg.dirX + (ego.y - guideJ.y) * inLeg.dirY
+    : Infinity;
+  const egoExitProj =
+    hasGuideJ && outLeg
+      ? (ego.x - guideJ.x) * outLeg.dirX + (ego.y - guideJ.y) * outLeg.dirY
+      : -Infinity;
+  const egoExitedBox =
+    hasGuideJ && !egoInConflictBox && outLeg ? egoExitProj >= outLeg.mouthDist - 0.5 : false;
+  const egoApproachingJunction =
+    hasGuideJ && !egoInConflictBox && !egoExitedBox && egoApproachProj >= inLeg.mouthDist - 0.5;
+  const distToEntryStop = hasGuideJ
+    ? Math.max(0, egoApproachProj - (inLeg.mouthDist + 2.2 + (inLeg.stopExtraBack || 0)))
+    : Infinity;
+  const signalInfo =
+    hasGuideJ && trafficLights && trafficLights.enabled
+      ? trafficLights.getLightAtJunction(guideJ.x, guideJ.y, simTime)
+      : null;
+  const egoAxis = hasGuideJ
+    ? Math.abs(inLeg.dirX) >= Math.abs(inLeg.dirY)
+      ? 'ew'
+      : 'ns'
+    : Math.abs(fx) >= Math.abs(fy)
+      ? 'ew'
+      : 'ns';
+  const egoLightColor = signalInfo
+    ? egoAxis === 'ew'
+      ? signalInfo.state.ew
+      : signalInfo.state.ns
+    : null;
+  const egoAtGreenLight = egoAtGreenLightBase || egoLightColor === 'green';
+  const isSignalizedJunction = Boolean(signalInfo);
+
   const ctx = {
     onRoad,
     isMultiLane,
@@ -84,6 +132,14 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
     halfWidth,
     lockedLaneOff,
     alreadyInOncoming,
+    egoInOpen,
+    egoInConflictBox,
+    egoApproachingJunction,
+    egoExitedBox,
+    egoAtGreenLight,
+    isSignalizedJunction,
+    preferredTurnLaneOff: null,
+    distToEntryStop,
     stalledInOwnLane: false,
     nearestStalledAlong: Infinity,
     allowOncomingBorrow: false,
@@ -289,10 +345,164 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
     }
   }
 
-  // 5. Left-turn yields to oncoming straight (转弯让直行)
-  if (turnGuide && turnGuide.turnType === 'left' && ruleWeight >= 0.45 && ruleWaitSec < 5.0) {
-    const pastCenter = (ego.x - turnGuide.junctionX) * fx + (ego.y - turnGuide.junctionY) * fy;
-    if (pastCenter < 1.8) {
+  // 5A. Box Occupancy, Exit-Clearance, & 4-Lane Scissor-Cut Protection (NEVER gated by patienceRelief/ruleWaitSec)
+  if (hasGuideJ && egoApproachingJunction && egoApproachProj < inLeg.mouthDist + 22.0 && ruleWeight >= 0.45) {
+    let slowInBoxCount = 0;
+    const exitPt = turnGuide.points[turnGuide.points.length - 1];
+    const guideMid = turnGuide.points[Math.floor(turnGuide.points.length * 0.5)];
+    const wrongLeft =
+      isMultiLane &&
+      turnGuide.turnType === 'left' &&
+      Math.abs(_egoLane.signedOff - _egoLane.outerOff) < Math.abs(_egoLane.signedOff - _egoLane.innerOff);
+    const wrongRight =
+      isMultiLane &&
+      turnGuide.turnType === 'right' &&
+      Math.abs(_egoLane.signedOff - _egoLane.innerOff) < Math.abs(_egoLane.signedOff - _egoLane.outerOff);
+
+    for (let i = 0; i < list.length; i++) {
+      const o = list[i];
+      if (o.isPhantom) continue;
+      if (Math.hypot(o.x - guideJ.x, o.y - guideJ.y) > guideJ.boxRadius + 16.0) continue;
+
+      // Exit-lane blocked check (regardless of obstacle heading)
+      if (o.isStalled || o.v < 1.8) {
+        const ex = o.x - exitPt.x;
+        const ey = o.y - exitPt.y;
+        const alongExit = ex * exitPt.tx + ey * exitPt.ty;
+        const latExit = Math.abs(-ex * exitPt.ty + ey * exitPt.tx);
+        if (alongExit >= -2.5 && alongExit <= 7.5 && latExit < 2.25) {
+          ctx.boxBlockedYield = true;
+          registerStop(distToEntryStop, 2.8, 460.0, 'box_blocked');
+        }
+      }
+
+      // Conflict-box occupancy check
+      const obsInBox = isPointInJunctionBox(guideJ, o.x, o.y, 0.3);
+      if (obsInBox) {
+        const oCos = Math.cos(o.theta);
+        const oSin = Math.sin(o.theta);
+        const cosRel = fx * oCos + fy * oSin;
+        queryTurnGuide(turnGuide, o.x, o.y, _obsGuideQ);
+        const guideDist = _obsGuideQ.dist;
+        if (o.isStalled || o.v < 1.5) slowInBoxCount++;
+
+        if (Math.abs(cosRel) < 0.72) {
+          const toGuideDot = (guideMid.x - o.x) * oCos + (guideMid.y - o.y) * oSin;
+          if (
+            (o.v < 1.5 && guideDist < 5.2) ||
+            guideDist < 4.4 ||
+            (o.v >= 1.5 && toGuideDot > -2.5 && guideDist < 8.5)
+          ) {
+            ctx.boxBlockedYield = true;
+            registerStop(distToEntryStop, 2.4, 480.0, 'box_blocked');
+          }
+        } else if (cosRel <= -0.72) {
+          const towardJ = (guideJ.x - o.x) * oCos + (guideJ.y - o.y) * oSin;
+          if (turnGuide.turnType === 'left') {
+            if (towardJ > -2.5 || (o.v < 1.8 && guideDist < 4.5)) {
+              ctx.leftTurnYield = true;
+              registerStop(distToEntryStop, 2.4, 480.0, 'left_turn');
+            }
+          } else if (guideDist < 3.1) {
+            ctx.boxBlockedYield = true;
+            registerStop(distToEntryStop, 2.4, 480.0, 'box_blocked');
+          }
+        } else if (
+          guideDist < 2.4 &&
+          (o.isStalled || o.v < 1.6 || (!isSignalizedJunction && o.turnSignal === -1 && o.v < 5.0))
+        ) {
+          ctx.boxBlockedYield = true;
+          registerStop(distToEntryStop, 2.4, 460.0, 'box_blocked');
+        }
+      } else if (wrongLeft || wrongRight) {
+        // 4-lane scissor-cut protection
+        const dx = o.x - ego.x;
+        const dy = o.y - ego.y;
+        const along = dx * fx + dy * fy;
+        const lat = -dx * fy + dy * fx;
+        const cosRel = fx * Math.cos(o.theta) + fy * Math.sin(o.theta);
+        if (cosRel > 0.72 && along > -4.5 && along < 10.5 && (o.v > 0.5 || along > 0.5)) {
+          if ((wrongLeft && lat < -1.5 && lat > -5.5) || (wrongRight && lat > 1.5 && lat < 5.5)) {
+            ctx.hasCrossingConflict = true;
+            registerStop(distToEntryStop, 1.8, 440.0, 'crossing');
+          }
+        }
+      }
+    }
+
+    if (slowInBoxCount >= (isSignalizedJunction ? 2 : 1)) {
+      ctx.boxBlockedYield = true;
+      registerStop(distToEntryStop, 2.5, 480.0, 'box_blocked');
+    }
+  }
+
+  // 5B. Outside-Box Left-Turn Yielding (转弯让直行，且停在进入线外)
+  if (turnGuide && turnGuide.turnType === 'left' && ruleWeight >= 0.45) {
+    const jx = turnGuide.junctionX;
+    const jy = turnGuide.junctionY;
+    const pastCenter = (ego.x - jx) * fx + (ego.y - jy) * fy;
+    if (hasGuideJ && egoApproachingJunction && egoApproachProj < inLeg.mouthDist + 20.0) {
+      const distEgoToCenter = Math.hypot(ego.x - jx, ego.y - jy);
+      const jPhaseOff = (Math.round(guideJ.x) * 7 + Math.round(guideJ.y) * 13) % 10;
+      const flipBit = Math.floor((simTime + jPhaseOff) / 5.0) & 1;
+      for (let i = 0; i < list.length; i++) {
+        const o = list[i];
+        if (o.isStalled || o.isPhantom) continue;
+        const dx = o.x - ego.x;
+        const dy = o.y - ego.y;
+        const along = dx * fx + dy * fy;
+        const oCos = Math.cos(o.theta);
+        const oSin = Math.sin(o.theta);
+        const cosRel = fx * oCos + fy * oSin;
+        if (cosRel >= -0.55 || along <= 0.5 || along >= 32.0) continue;
+        const distObsToCenter = Math.hypot(o.x - jx, o.y - jy);
+        const towardJ = (jx - o.x) * oCos + (jy - o.y) * oSin;
+        const obsInBox = isPointInJunctionBox(guideJ, o.x, o.y, 0.3);
+        const isOppLeft = o.turnSignal === -1;
+        const oppLeftQueued =
+          isOppLeft &&
+          distObsToCenter < guideJ.boxRadius + 6.0 &&
+          (!isSignalizedJunction || egoLightColor === 'green');
+        if (towardJ < -1.5 || (!obsInBox && o.v < 1.0 && !oppLeftQueued)) continue;
+
+        if (isOppLeft && !obsInBox) {
+          // Noise-proof alternating tie-breaker for opposite left-turners
+          const oWins =
+            distObsToCenter < distEgoToCenter - 3.5 ||
+            (Math.abs(distObsToCenter - distEgoToCenter) <= 3.5 &&
+              (flipBit === 0 ? o.id < ego.id : o.id > ego.id));
+          if (oWins) {
+            ctx.leftTurnYield = true;
+            const tObs = Math.max(0, distObsToCenter - guideJ.boxRadius * 0.5) / Math.max(2.0, o.v);
+            registerStop(distToEntryStop, clamp(tObs + 0.8, 0.9, 2.5), 460.0, 'left_turn');
+          }
+        } else {
+          const tObs = Math.max(0, distObsToCenter - guideJ.boxRadius * 0.5) / Math.max(2.0, o.v);
+          if (obsInBox || (ruleWaitSec < 7.0 && o.v > 1.2 && (distObsToCenter < guideJ.boxRadius + 15.0 || tObs < 3.4))) {
+            ctx.leftTurnYield = true;
+            registerStop(distToEntryStop, clamp(tObs + 0.8, 0.9, 2.8), 460.0, 'left_turn');
+          }
+        }
+      }
+    } else if (hasGuideJ && egoInConflictBox && pastCenter < 0.8) {
+      // Already committed inside the box: only pause briefly for a fast oncoming straight vehicle directly ahead
+      for (let i = 0; i < list.length; i++) {
+        const o = list[i];
+        if (o.isStalled || o.isPhantom || o.turnSignal === -1 || o.v <= 1.8) continue;
+        const dx = o.x - ego.x;
+        const dy = o.y - ego.y;
+        const along = dx * fx + dy * fy;
+        const oCos = Math.cos(o.theta);
+        const oSin = Math.sin(o.theta);
+        const cosRel = fx * oCos + fy * oSin;
+        if (cosRel >= -0.55 || along <= 0.5 || along >= 14.0) continue;
+        const towardJ = (jx - o.x) * oCos + (jy - o.y) * oSin;
+        if (towardJ <= -1.0) continue;
+        ctx.leftTurnYield = true;
+        registerStop(0.0, 1.4, 420.0, 'left_turn');
+        break;
+      }
+    } else if (!hasGuideJ && pastCenter < 1.8 && ruleWaitSec < 5.0) {
       const distCenter = Math.max(0, -pastCenter);
       for (let i = 0; i < list.length; i++) {
         const o = list[i];
@@ -304,8 +514,8 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
         const oSin = Math.sin(o.theta);
         const cosRel = fx * oCos + fy * oSin;
         if (cosRel >= -0.55 || along <= 0.5 || along >= 34.0) continue;
-        if (Math.hypot(o.x - turnGuide.junctionX, o.y - turnGuide.junctionY) >= turnGuide.boxRadius + 24.0) continue;
-        const towardJ = (turnGuide.junctionX - o.x) * oCos + (turnGuide.junctionY - o.y) * oSin;
+        if (Math.hypot(o.x - jx, o.y - jy) >= turnGuide.boxRadius + 24.0) continue;
+        const towardJ = (jx - o.x) * oCos + (jy - o.y) * oSin;
         if (towardJ <= -4.0) continue;
 
         ctx.leftTurnYield = true;
@@ -316,31 +526,125 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
     }
   }
 
-  // 6. Crossing-vehicle in-lane speed yield (让速不让道 — 遇穿越车先减速等待)
-  if ((onRoad || turnGuide) && !ctx.allowOncomingBorrow && ruleWeight >= 0.45 && ruleWaitSec < 5.0) {
+  // 5C. Unsignalized Intersection Acyclic Priority Arbitration (eliminates 4-way ring deadlocks)
+  if (
+    hasGuideJ &&
+    !isSignalizedJunction &&
+    egoApproachingJunction &&
+    egoApproachProj < inLeg.mouthDist + 18.0 &&
+    ruleWeight >= 0.45
+  ) {
+    const jPhaseOff = (Math.round(guideJ.x) * 7 + Math.round(guideJ.y) * 13) % 10;
+    const courtesyPhase = (((simTime + jPhaseOff) % 10.0) + 10.0) % 10.0;
+    const priorityAxis = courtesyPhase < 5.0 ? 'ew' : 'ns';
+    const flipBit = Math.floor((simTime + jPhaseOff) / 5.0) & 1;
+    const dEgo = Math.max(0, egoApproachProj - inLeg.mouthDist);
+    const etaEgo = dEgo / Math.max(2.5, ego.v);
+
     for (let i = 0; i < list.length; i++) {
       const o = list[i];
       if (o.isStalled || o.isPhantom) continue;
+      if (Math.hypot(o.x - guideJ.x, o.y - guideJ.y) > guideJ.boxRadius + 20.0) continue;
+      classifyVehicleAtJunction(guideJ, o, _obsJClass);
+      if (
+        _obsJClass.inBox ||
+        _obsJClass.approachLegIdx < 0 ||
+        _obsJClass.approachLegIdx === turnGuide.inLegIdx
+      ) {
+        continue;
+      }
+      const dObs = Math.max(0, _obsJClass.distToEntry);
+      if (dObs > 18.0 || (o.v < 0.3 && dObs > 6.5) || (dObs > 9.0 && o.v < 1.5)) continue;
+      const cosRel = fx * Math.cos(o.theta) + fy * Math.sin(o.theta);
+      if (cosRel > 0.72 || cosRel < -0.72) continue;
+
+      const etaObs = dObs / Math.max(2.5, o.v);
+      let otherWins;
+      if (dObs < dEgo - 3.5 && etaObs < etaEgo - 0.55) {
+        otherWins = true;
+      } else if (dEgo < dObs - 3.5 && etaEgo < etaObs - 0.55) {
+        otherWins = false;
+      } else {
+        const oLeg = _obsJClass.approachLeg;
+        const oAxis = Math.abs(oLeg.dirX) >= Math.abs(oLeg.dirY) ? 'ew' : 'ns';
+        if (egoAxis !== oAxis) {
+          otherWins = oAxis === priorityAxis;
+        } else {
+          otherWins =
+            flipBit === 0
+              ? _obsJClass.approachLegIdx < turnGuide.inLegIdx
+              : _obsJClass.approachLegIdx > turnGuide.inLegIdx;
+        }
+      }
+
+      if (otherWins) {
+        ctx.hasCrossingConflict = true;
+        registerStop(distToEntryStop, clamp(etaObs + 1.4, 1.0, 2.6), 460.0, 'crossing');
+      }
+    }
+  }
+
+  // 5D. Crossing-vehicle in-lane speed yield (让速不让道 — 遇穿越车先减速等待)
+  if ((onRoad || turnGuide || egoInOpen) && !ctx.allowOncomingBorrow && ruleWeight >= 0.45 && ruleWaitSec < 5.0) {
+    const openCourtesyPhase = ((simTime % 10.0) + 10.0) % 10.0;
+    const openPriorityAxis = openCourtesyPhase < 5.0 ? 'ew' : 'ns';
+    const egoOpenAxis = Math.abs(fx) >= Math.abs(fy) ? 'ew' : 'ns';
+
+    for (let i = 0; i < list.length; i++) {
+      const o = list[i];
+      if (o.isStalled || o.isPhantom) continue;
+      // Never yield inside conflict box or after exiting to vehicles inside/outside the box behind us
+      if (hasGuideJ && egoInConflictBox && !isPointInJunctionBox(guideJ, o.x, o.y, 0.3)) continue;
+      if (hasGuideJ && egoExitedBox && isPointInJunctionBox(guideJ, o.x, o.y, 0.3)) continue;
+      const obsInOpen = isInOpenZone(costmap, o.x, o.y);
+      if (!hasGuideJ && egoInOpen && !obsInOpen) continue;
+      // Signalized intersection: on green light, ignore cross vehicles still outside the box
+      if (
+        hasGuideJ &&
+        egoApproachingJunction &&
+        isSignalizedJunction &&
+        egoLightColor === 'green' &&
+        !isPointInJunctionBox(guideJ, o.x, o.y, 0.3)
+      ) {
+        continue;
+      }
+
       const dx = o.x - ego.x;
       const dy = o.y - ego.y;
       const distSq = dx * dx + dy * dy;
       if (distSq > 30 * 30) continue;
-      const cosRel = fx * Math.cos(o.theta) + fy * Math.sin(o.theta);
+      const oCos = Math.cos(o.theta);
+      const oSin = Math.sin(o.theta);
+      const cosRel = fx * oCos + fy * oSin;
       if (Math.abs(cosRel) >= 0.78) continue;
 
       const along = dx * fx + dy * fy;
       const lat0 = -dx * fy + dy * fx;
-      if (o.v < 0.7 && Math.abs(lat0) >= 2.8) continue;
+      if (o.v < 0.7 && Math.abs(lat0) >= 2.25) continue;
+
+      // Both slow inside open zone/box and not nose-to-bumper -> deterministic ID tie-break
+      const bothInsideSlow =
+        (egoInConflictBox || egoInOpen) &&
+        (hasGuideJ ? isPointInJunctionBox(guideJ, o.x, o.y, 0.3) : obsInOpen) &&
+        ego.v < 1.2 &&
+        o.v < 1.2 &&
+        !(Math.abs(lat0) < 1.8 && along > 0.5 && along < 5.5);
+      if (bothInsideSlow) {
+        if (o.id < ego.id) {
+          ctx.hasCrossingConflict = true;
+          registerStop(Math.max(0, along - 5.2), 1.4, 380.0, 'crossing');
+        }
+        continue;
+      }
 
       const vLat = -o.vx * fy + o.vy * fx;
       const vAlong = o.vx * fx + o.vy * fy;
-      const obsInOpen = isInOpenZone(costmap, o.x, o.y);
 
       let shouldYield = false;
       let tCross = 0;
       let alongCross = along;
 
-      if (Math.abs(lat0) < 3.0 && along > 0.8 && along < 24.0) {
+      if (Math.abs(lat0) < 2.25 && along > 0.8 && along < 14.0) {
         shouldYield = true;
         tCross = 0;
         alongCross = along;
@@ -353,9 +657,13 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
               const tEgo = alongCross / Math.max(2.2, ego.v);
               const obsHasBox = obsInOpen && !egoInOpen && tCross < tEgo + 1.2;
               const obsClearlyFirst = tCross < tEgo - 0.55 && tCross < 2.2;
-              const rightBeforeLeft = lat0 > 0.6 && Math.abs(tCross - tEgo) < 1.25 && !egoAtGreenLight;
+              let simTieYield = false;
+              if (!hasGuideJ && !egoInOpen && !obsInOpen && Math.abs(tCross - tEgo) < 1.25 && !egoAtGreenLight) {
+                const oOpenAxis = Math.abs(oCos) >= Math.abs(oSin) ? 'ew' : 'ns';
+                simTieYield = egoOpenAxis !== oOpenAxis ? oOpenAxis === openPriorityAxis : o.id < ego.id;
+              }
               const rightTurnYields = Boolean(turnGuide && turnGuide.turnType === 'right' && obsInOpen);
-              if (obsHasBox || obsClearlyFirst || rightBeforeLeft || rightTurnYields) {
+              if (obsHasBox || obsClearlyFirst || simTieYield || rightTurnYields) {
                 shouldYield = true;
               }
             }
@@ -365,32 +673,12 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
 
       if (shouldYield) {
         ctx.hasCrossingConflict = true;
-        const stopDist = Math.max(0, alongCross - 6.2);
+        const stopDist =
+          hasGuideJ && egoApproachingJunction
+            ? Math.min(distToEntryStop, Math.max(0, alongCross - 6.2))
+            : Math.max(0, alongCross - 6.2);
         const clearTime = clamp(tCross + 0.95, 0.9, 2.6);
         registerStop(stopDist, clearTime, 420.0, 'crossing');
-      }
-    }
-  }
-
-  // 7. Don't block the box (防堵路口)
-  if (turnGuide && !egoInOpen && ruleWeight >= 0.55 && ruleWaitSec < 5.0 && patienceRelief < 0.75) {
-    const distJ = Math.hypot(ego.x - turnGuide.junctionX, ego.y - turnGuide.junctionY);
-    if (distJ > turnGuide.boxRadius + 1.2 && distJ < turnGuide.boxRadius + 18.0) {
-      const exitPt = turnGuide.points[turnGuide.points.length - 1];
-      for (let i = 0; i < list.length; i++) {
-        const o = list[i];
-        if (o.isStalled || o.isPhantom || o.v >= 1.2) continue;
-        const hDot = Math.cos(o.theta) * exitPt.tx + Math.sin(o.theta) * exitPt.ty;
-        if (hDot <= 0.55) continue;
-        const ex = o.x - exitPt.x;
-        const ey = o.y - exitPt.y;
-        const alongExit = ex * exitPt.tx + ey * exitPt.ty;
-        const latExit = Math.abs(-ex * exitPt.ty + ey * exitPt.tx);
-        if (alongExit >= -1.5 && alongExit <= 6.2 && latExit < 2.1) {
-          ctx.boxBlockedYield = true;
-          registerStop(Math.max(0, distJ - (turnGuide.boxRadius + 2.2)), 3.0, 360.0, 'box_blocked');
-          break;
-        }
       }
     }
   }
@@ -430,10 +718,27 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
       }
     }
     const noActiveStop = !activeStopLines || activeStopLines.length === 0;
+    let allowTurnLaneChange = false;
+    if (
+      hasGuideJ &&
+      egoApproachingJunction &&
+      turnGuide.preferredLaneOff !== null &&
+      egoApproachProj > turnGuide.entryLineDist + 3.5
+    ) {
+      const desiredOff = desiredSign * turnGuide.preferredLaneOff;
+      if (Math.abs(lockedLaneOff - desiredOff) > 0.8) {
+        ctx.preferredTurnLaneOff = desiredOff;
+        if (!ctx.adjLaneUnsafe && (noActiveStop || ego.v > 2.2)) {
+          allowTurnLaneChange = true;
+        }
+      }
+    }
     ctx.allowSameDirLaneChange =
-      !ctx.adjLaneUnsafe &&
-      (ctx.stalledInOwnLane ||
-        (ctx.slowLeadInLane && slowLeadV < 1.8 && patienceRelief > 0.35 && noActiveStop));
+      allowTurnLaneChange ||
+      (!ctx.adjLaneUnsafe &&
+        (ctx.stalledInOwnLane ||
+          (ctx.slowLeadInLane && slowLeadV < 1.2 && patienceRelief > 0.15 && noActiveStop && !ctx.hasYieldStop) ||
+          (ctx.slowLeadInLane && slowLeadV < 1.8 && patienceRelief > 0.35 && noActiveStop)));
     ctx.holdCurrentLane = !ctx.allowSameDirLaneChange;
   } else {
     ctx.allowSameDirLaneChange = false;

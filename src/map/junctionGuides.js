@@ -2,6 +2,56 @@ import { clamp } from '../core/math.js';
 
 const GUIDE_SAMPLES = 13;
 
+export function isPointInJunctionBox(junction, x, y, margin = -0.2) {
+  if (!junction || !junction.legs || junction.legs.length === 0) return false;
+  const dx = x - junction.x;
+  const dy = y - junction.y;
+  const r = (junction.boxRadius || 10.0) + Math.max(0, margin) + 2.0;
+  if (dx * dx + dy * dy > r * r) return false;
+  const legs = junction.legs;
+  for (let i = 0; i < legs.length; i++) {
+    const leg = legs[i];
+    if (dx * leg.dirX + dy * leg.dirY >= leg.mouthDist + margin) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function classifyVehicleAtJunction(junction, veh, out = {}) {
+  const jx = junction.x;
+  const jy = junction.y;
+  const dx = veh.x - jx;
+  const dy = veh.y - jy;
+  const inBox = isPointInJunctionBox(junction, veh.x, veh.y, 0.3);
+  const fx = Math.cos(veh.theta);
+  const fy = Math.sin(veh.theta);
+  const legs = junction.legs || [];
+
+  let bestIdx = -1;
+  let bestDot = 0.55;
+  let bestDistToEntry = Infinity;
+
+  for (let i = 0; i < legs.length; i++) {
+    const leg = legs[i];
+    const dot = fx * -leg.dirX + fy * -leg.dirY;
+    if (dot <= bestDot) continue;
+    const approachProj = dx * leg.dirX + dy * leg.dirY;
+    if (approachProj <= leg.mouthDist - 0.5) continue;
+    const lat = Math.abs(dx * -leg.dirY + dy * leg.dirX);
+    if (lat > leg.halfRoad + 2.2) continue;
+    bestDot = dot;
+    bestIdx = i;
+    bestDistToEntry = approachProj - leg.mouthDist;
+  }
+
+  out.inBox = inBox;
+  out.approachLegIdx = bestIdx;
+  out.distToEntry = bestIdx >= 0 ? bestDistToEntry : Infinity;
+  out.approachLeg = bestIdx >= 0 ? legs[bestIdx] : null;
+  return out;
+}
+
 function buildPolylinePoints(rawPts) {
   const cumS = new Float32Array(rawPts.length);
   for (let i = 1; i < rawPts.length; i++) {
@@ -91,6 +141,15 @@ export function buildJunctionTurnGuide(junction, inLeg, outLeg, laneSlot = 0) {
   const pOutX = jx + outLeg.dirX * outLeg.mouthDist + rOutX * outOff;
   const pOutY = jy + outLeg.dirY * outLeg.mouthDist + rOutY * outOff;
 
+  const preferredLaneOff =
+    (inLeg.lanesPerDir || 1) >= 2
+      ? turnType === 'left'
+        ? inLeg.halfRoad * 0.25
+        : turnType === 'right'
+          ? inLeg.halfRoad * 0.75
+          : null
+      : null;
+
   if (turnType === 'straight') {
     const raw = [];
     for (let i = 0; i < GUIDE_SAMPLES; i++) {
@@ -106,6 +165,16 @@ export function buildJunctionTurnGuide(junction, inLeg, outLeg, laneSlot = 0) {
       boxRadius,
       turnType,
       laneSlot: laneSlot === 1 ? 1 : 0,
+      junction,
+      inLeg,
+      outLeg,
+      inDirX,
+      inDirY,
+      outDirX,
+      outDirY,
+      entryLineDist: inLeg.mouthDist,
+      exitLineDist: outLeg.mouthDist,
+      preferredLaneOff,
     };
   }
 
@@ -149,8 +218,8 @@ export function buildJunctionTurnGuide(junction, inLeg, outLeg, laneSlot = 0) {
       const tanHalf = Math.tan(turnAng * 0.5);
       let dFillet;
       if (turnType === 'left') {
-        const rTarget = Math.max(inLeg.halfRoad, outLeg.halfRoad) >= 7.0 ? 6.6 : 6.4;
-        dFillet = clamp(rTarget * tanHalf, 3.0, Math.min(dIn - 0.6, dOut - 0.6, 7.2));
+        const rTarget = Math.max(inLeg.halfRoad, outLeg.halfRoad) >= 7.0 ? 4.9 : 4.5;
+        dFillet = clamp(rTarget * tanHalf, 3.0, Math.min(dIn - 0.6, dOut - 0.6, 5.6));
       } else {
         const rTarget = 5.4;
         dFillet = clamp(rTarget * tanHalf, 2.5, Math.min(dIn + ext - 0.4, dOut + ext - 0.4, 6.4));
@@ -200,6 +269,16 @@ export function buildJunctionTurnGuide(junction, inLeg, outLeg, laneSlot = 0) {
     boxRadius,
     turnType,
     laneSlot: turnType === 'left' ? 0 : turnType === 'right' ? 1 : laneSlot === 1 ? 1 : 0,
+    junction,
+    inLeg,
+    outLeg,
+    inDirX,
+    inDirY,
+    outDirX,
+    outDirY,
+    entryLineDist: inLeg.mouthDist,
+    exitLineDist: outLeg.mouthDist,
+    preferredLaneOff,
   };
 }
 
@@ -279,6 +358,8 @@ export class JunctionGuideResolver {
     if (!g) {
       const j = this.junctions[jIdx];
       g = buildJunctionTurnGuide(j, j.legs[inLegIdx], j.legs[outLegIdx], laneSlot);
+      g.inLegIdx = inLegIdx;
+      g.outLegIdx = outLegIdx;
       this.cache.set(key, g);
     }
     return g;
@@ -305,7 +386,16 @@ export class JunctionGuideResolver {
       const boxRadius = j.boxRadius || 10.0;
       const dist = Math.hypot(vehicle.x - j.x, vehicle.y - j.y);
       const q = queryTurnGuide(prevState.guide, vehicle.x, vehicle.y, this._qOut);
-      if (dist <= boxRadius + 4.5 && q.s < prevState.guide.totalLen - 0.5) {
+      const outLeg = j.legs[prevState.outLegIdx];
+      const outProj = outLeg
+        ? (vehicle.x - j.x) * outLeg.dirX + (vehicle.y - j.y) * outLeg.dirY
+        : -Infinity;
+      const exitedOut =
+        !isPointInJunctionBox(j, vehicle.x, vehicle.y, 0.4) &&
+        outLeg &&
+        outProj >= outLeg.mouthDist + 0.4;
+      const inBoxPrev = isPointInJunctionBox(j, vehicle.x, vehicle.y, 0.5);
+      if (!exitedOut && !(inBoxPrev && q.dist > 4.2) && dist <= boxRadius + 4.5 && q.s < prevState.guide.totalLen - 0.5) {
         // Dynamically allow straight lane selection on 4-lane roads before entering the box
         if (prevState.guide.turnType === 'straight' && dist > boxRadius + 0.5) {
           const inLeg = j.legs[prevState.inLegIdx];
@@ -328,7 +418,8 @@ export class JunctionGuideResolver {
 
     let bestJ = -1;
     let bestIn = -1;
-    let bestDist = 24.0;
+    let bestUsedFallback = false;
+    let bestDist = 34.0;
     for (let jIdx = 0; jIdx < this.junctions.length; jIdx++) {
       const j = this.junctions[jIdx];
       const dx = j.x - vehicle.x;
@@ -336,7 +427,8 @@ export class JunctionGuideResolver {
       const dist = Math.hypot(dx, dy);
       if (dist >= bestDist) continue;
       const along = dx * fx + dy * fy;
-      if (along <= -2.0) continue;
+      const inBoxFallback = isPointInJunctionBox(j, vehicle.x, vehicle.y, 0.5);
+      if (along <= -2.0 && !inBoxFallback) continue;
 
       let matchedIn = -1;
       let bestDot = 0.62;
@@ -349,16 +441,30 @@ export class JunctionGuideResolver {
         // Ensure vehicle is on this leg's approach side
         const approachProj = (vehicle.x - j.x) * leg.dirX + (vehicle.y - j.y) * leg.dirY;
         if (approachProj <= 3.5) continue;
-        // Also ensure vehicle is laterally aligned with the approach leg corridor
-        const lat = Math.abs((vehicle.x - j.x) * -leg.dirY + (vehicle.y - j.y) * leg.dirX);
-        if (lat > leg.halfRoad + 3.0) continue;
+        // Also ensure vehicle is laterally aligned with the right-hand approach lane corridor
+        const approachLat = (vehicle.x - j.x) * leg.dirY + (vehicle.y - j.y) * -leg.dirX;
+        if (approachLat < -1.5 || approachLat > leg.halfRoad + 2.5) continue;
         bestDot = dot;
         matchedIn = li;
+      }
+      let usedFallback = false;
+      if (matchedIn < 0 && inBoxFallback) {
+        let fbDot = 0.45;
+        for (let li = 0; li < j.legs.length; li++) {
+          const leg = j.legs[li];
+          const dot = fx * -leg.dirX + fy * -leg.dirY;
+          if (dot > fbDot) {
+            fbDot = dot;
+            matchedIn = li;
+          }
+        }
+        if (matchedIn >= 0) usedFallback = true;
       }
       if (matchedIn >= 0) {
         bestDist = dist;
         bestJ = jIdx;
         bestIn = matchedIn;
+        bestUsedFallback = usedFallback;
       }
     }
 
@@ -389,10 +495,20 @@ export class JunctionGuideResolver {
     }
 
     if (bestOut < 0) return null;
+    const rUOutX = -inLeg.dirY;
+    const rUOutY = inLeg.dirX;
+    const uDist = inLeg.mouthDist + 5.0;
+    const ux = j.x + inLeg.dirX * uDist + rUOutX * (inLeg.halfRoad * 0.5);
+    const uy = j.y + inLeg.dirY * uDist + rUOutY * (inLeg.halfRoad * 0.5);
+    const uTurnScore = flowField.sampleDist(ux, uy);
+    if (uTurnScore + 2.0 < bestScore) return null;
     const outLeg = j.legs[bestOut];
     const dotTurn = inDirX * outLeg.dirX + inDirY * outLeg.dirY;
     const slot = dotTurn > 0.82 ? this.pickStraightSlot(j, inLeg, vehicle) : 0;
     const guide = this.getGuide(bestJ, bestIn, bestOut, slot);
+    if (bestUsedFallback && queryTurnGuide(guide, vehicle.x, vehicle.y, this._qOut).dist >= 3.6) {
+      return null;
+    }
     return {
       junctionIdx: bestJ,
       inLegIdx: bestIn,

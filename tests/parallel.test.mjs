@@ -8,6 +8,8 @@ import { FlowField } from '../src/map/flowfield.js';
 import { createScenario, buildParametricCityScenario } from '../src/map/scenarios.js';
 import { SimulationWorld } from '../src/sim/world.js';
 import { ParallelSimulationWorld } from '../src/parallel/parallelWorld.js';
+import { JunctionFlowMonitor } from '../src/sim/junctionMetrics.js';
+import { addSignalsToAllFourWayJunctions } from './junctionTestHelper.mjs';
 
 test('SpatialGrid.queryRadius matches brute-force across 300 random points', () => {
   const W = 480;
@@ -157,6 +159,115 @@ test('ParallelSimulationWorld non-SAB fallback (useSharedBuffer: false, 2 worker
     for (const a of world.getAllAgents()) {
       assert.ok(Number.isFinite(a.vehicle.x) && Number.isFinite(a.vehicle.y) && Number.isFinite(a.vehicle.v));
     }
+  } finally {
+    await world.destroy();
+  }
+});
+
+test('mega_city 200-car parallel simulation keeps all signalized and unsignalized junctions deadlock-free', async () => {
+  const world = await ParallelSimulationWorld.create({
+    scenarioId: 'mega_city',
+    agentCount: 200,
+    workerCount: 4,
+    useSharedBuffer: true,
+    seed: 2026,
+    exportAllPlans: false,
+    exportInspectedOverlay: false,
+  });
+  try {
+    world.setTrafficLightsEnabled(true);
+    const monitor = new JunctionFlowMonitor(world.scenario, { lightsEnabled: true });
+    for (let step = 0; step < 35 * 60; step++) {
+      await world.step();
+      if (step % 15 === 0) {
+        monitor.sample(world.getAllAgents(), 0.25, true);
+      }
+    }
+    const summary = monitor.getSummary({ jamThresholdSec: 7.5 });
+    assert.equal(
+      summary.deadlockedCount,
+      0,
+      `Expected 0 deadlocked junctions, got ${summary.deadlockedCount}: ${JSON.stringify(summary.junctions.filter((j) => j.deadlocked))}`
+    );
+    assert.equal(summary.signalizedDeadlocked, 0, `Expected 0 signalized deadlocks, got ${summary.signalizedDeadlocked}`);
+    assert.equal(summary.unsignalizedDeadlocked, 0, `Expected 0 unsignalized deadlocks, got ${summary.unsignalizedDeadlocked}`);
+    assert.ok(summary.totalThroughput >= 100, `Expected totalThroughput >= 100, got ${summary.totalThroughput}`);
+    assert.ok(world.stats.allAgentCollisions <= 2, `Expected <= 2 collisions, got ${world.stats.allAgentCollisions}`);
+    assert.ok(
+      world.stats.fleetWrongWayPct < 2.0,
+      `Expected fleetWrongWayPct < 2.0%, got ${world.stats.fleetWrongWayPct.toFixed(2)}%`
+    );
+  } finally {
+    await world.destroy();
+  }
+});
+
+test('mega_city 200-car all-signalized parallel simulation maintains high green-light throughput without red-light stalls', async () => {
+  const scenario = buildParametricCityScenario();
+  addSignalsToAllFourWayJunctions(scenario);
+  assert.equal(
+    scenario.trafficLights.length,
+    scenario.junctions.length,
+    `Expected all ${scenario.junctions.length} junctions signalized, got ${scenario.trafficLights.length}`
+  );
+
+  const world = await ParallelSimulationWorld.create({
+    scenario,
+    agentCount: 200,
+    workerCount: 4,
+    useSharedBuffer: true,
+    seed: 2026,
+    exportAllPlans: false,
+    exportInspectedOverlay: false,
+  });
+  try {
+    world.setTrafficLightsEnabled(true);
+    const monitor = new JunctionFlowMonitor(world.scenario, { lightsEnabled: true });
+    for (let step = 0; step < 45 * 60; step++) {
+      await world.step();
+      if (step % 15 === 0) {
+        monitor.sample(world.getAllAgents(), 0.25, true, world.simTime, world.trafficLights);
+      }
+    }
+    const summary = monitor.getSummary({ jamThresholdSec: 7.5, excludeFiveWay: true });
+    assert.equal(
+      summary.deadlockedCount,
+      0,
+      `Expected 0 deadlocked junctions, got ${summary.deadlockedCount}: ${JSON.stringify(summary.junctions.filter((j) => j.deadlocked))}`
+    );
+    assert.ok(
+      summary.greenStoppedPct < 30.0,
+      `Expected greenStoppedPct < 30.0%, got ${summary.greenStoppedPct.toFixed(1)}% (stopped=${summary.greenStoppedSamples}/${summary.greenApproachSamples})`
+    );
+    assert.ok(
+      summary.maxSingleGreenFrontStallSec < 4.5,
+      `Expected maxSingleGreenFrontStallSec < 4.5s, got ${summary.maxSingleGreenFrontStallSec.toFixed(2)}s`
+    );
+    assert.ok(
+      summary.maxCumulativeGreenFrontStallSec < 6.5,
+      `Expected maxCumulativeGreenFrontStallSec < 6.5s, got ${summary.maxCumulativeGreenFrontStallSec.toFixed(2)}s`
+    );
+    assert.ok(
+      summary.stalledGreenPct < 5.0,
+      `Expected stalledGreenPct < 5.0%, got ${summary.stalledGreenPct.toFixed(1)}% (${summary.stalledGreenPhases}/${summary.queuedGreenPhases})`
+    );
+    assert.ok(
+      summary.avgPerQueuedGreen >= 3.2,
+      `Expected avgPerQueuedGreen >= 3.2, got ${summary.avgPerQueuedGreen.toFixed(2)}`
+    );
+    assert.ok(
+      summary.totalThroughput >= 240,
+      `Expected totalThroughput >= 240, got ${summary.totalThroughput}`
+    );
+    assert.ok(
+      world.stats.npcTripsCompleted >= 12,
+      `Expected npcTripsCompleted >= 12, got ${world.stats.npcTripsCompleted}`
+    );
+    assert.ok(world.stats.allAgentCollisions <= 2, `Expected <= 2 collisions, got ${world.stats.allAgentCollisions}`);
+    assert.ok(
+      world.stats.fleetWrongWayPct < 2.0,
+      `Expected fleetWrongWayPct < 2.0%, got ${world.stats.fleetWrongWayPct.toFixed(2)}%`
+    );
   } finally {
     await world.destroy();
   }

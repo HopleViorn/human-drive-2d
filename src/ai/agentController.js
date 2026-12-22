@@ -33,6 +33,7 @@ export class AgentController {
     this.hybridCursor = 0;
     this.hybridTimer = 0;
     this.stuckStartPos = null;
+    this.hybridProgressAnchor = null;
     this.progressAnchor = { x: this.vehicle.x, y: this.vehicle.y, t: 0 };
     this.patienceAccum = 0;
     this.stuckTotalSec = 0;
@@ -68,6 +69,7 @@ export class AgentController {
     this.hybridCursor = 0;
     this.hybridTimer = 0;
     this.stuckStartPos = null;
+    this.hybridProgressAnchor = null;
     this.ruleWaitSec = 0;
     this.lastRuleCtx = null;
     this.activeJunctionState = null;
@@ -108,6 +110,14 @@ export class AgentController {
     if (this.hybridPath.length > 0) {
       this.hybridTimer += dt;
       const v = this.vehicle;
+      if (!this.hybridProgressAnchor) {
+        this.hybridProgressAnchor = { x: v.x, y: v.y, t: simTime };
+      } else if (Math.hypot(v.x - this.hybridProgressAnchor.x, v.y - this.hybridProgressAnchor.y) > 0.6) {
+        this.hybridProgressAnchor.x = v.x;
+        this.hybridProgressAnchor.y = v.y;
+        this.hybridProgressAnchor.t = simTime;
+      }
+
       const lastWp = this.hybridPath[this.hybridPath.length - 1];
       const curWp = this.hybridPath[this.hybridCursor];
       const progressed = this.stuckStartPos
@@ -115,10 +125,10 @@ export class AgentController {
         : 0;
 
       let earlyClear = false;
-      if (progressed >= 7.5 && curWp && curWp.dir > 0) {
+      if (progressed >= 3.5 && curWp && curWp.dir > 0) {
         const g = this.flowField.sampleGradient(v.x, v.y);
         const gAng = Math.atan2(g.y, g.x);
-        if (Math.abs(angleDiff(gAng, v.theta)) < 0.78) {
+        if (Math.abs(angleDiff(gAng, v.theta)) < 0.85) {
           const fx = Math.cos(v.theta);
           const fy = Math.sin(v.theta);
           let blockedAhead = false;
@@ -137,12 +147,15 @@ export class AgentController {
         }
       }
 
-      const stalledPlan = this.hybridTimer > 4.5 && progressed < 0.6 && Math.abs(v.v) < 0.15;
-      if (earlyClear || stalledPlan || Math.hypot(lastWp.x - v.x, lastWp.y - v.y) < 3.5 || this.hybridTimer > 12.0) {
+      const stalledPlan =
+        (simTime - this.hybridProgressAnchor.t > 2.2 && Math.abs(v.v) < 0.35) ||
+        (this.hybridTimer > 3.5 && progressed < 0.6 && Math.abs(v.v) < 0.2);
+      if (earlyClear || stalledPlan || Math.hypot(lastWp.x - v.x, lastWp.y - v.y) < 3.5 || this.hybridTimer > 6.5) {
         this.hybridPath = [];
         this.hybridCursor = 0;
         this.hybridTimer = 0;
         this.stuckStartPos = null;
+        this.hybridProgressAnchor = null;
         this.progressAnchor = { x: v.x, y: v.y, t: simTime };
       }
       return;
@@ -160,8 +173,20 @@ export class AgentController {
       return;
     }
 
-    // Waiting politely for traffic rules (oncoming traffic, roundabout, crossing, box-block): freeze stuck timers!
-    if (this.lastRuleCtx && this.lastRuleCtx.hasYieldStop && this.ruleWaitSec < 6.5) {
+    const inBoxNow = Boolean(
+      this.lastRuleCtx && (this.lastRuleCtx.egoInConflictBox || this.lastRuleCtx.egoInOpen)
+    );
+
+    // Waiting politely for traffic rules outside the conflict box: freeze stuck timers!
+    if (
+      !inBoxNow &&
+      this.lastRuleCtx &&
+      this.lastRuleCtx.hasYieldStop &&
+      (this.lastRuleCtx.egoApproachingJunction ||
+        this.lastRuleCtx.boxBlockedYield ||
+        this.lastRuleCtx.yieldReason === 'box_blocked' ||
+        this.ruleWaitSec < 14.0)
+    ) {
       this.progressAnchor.t += dt;
       this.stuckTotalSec = 0;
       return;
@@ -200,7 +225,7 @@ export class AgentController {
       }
     }
 
-    if (waitingSameDirQueue) {
+    if (!inBoxNow && waitingSameDirQueue) {
       this.progressAnchor.t += dt;
       this.stuckTotalSec = 0;
       return;
@@ -214,10 +239,32 @@ export class AgentController {
     const stuckDur = simTime - this.progressAnchor.t;
     const gStuck = this.flowField.sampleGradient(this.vehicle.x, this.vehicle.y);
     const facingAway = fx * gStuck.x + fy * gStuck.y < -0.25;
+    const wallDist = costmap.sampleWallDist(this.vehicle.x, this.vehicle.y);
+    const wallAhead =
+      costmap.sampleWallDist(this.vehicle.x + fx * 3.5, this.vehicle.y + fy * 3.5) < 1.15 ||
+      costmap.sampleWallDist(this.vehicle.x + fx * 6.0, this.vehicle.y + fy * 6.0) < 1.15;
+    const stuckLimit = inBoxNow
+      ? facingAway || wallDist < 2.0 || wallAhead
+        ? 2.8
+        : 5.2
+      : wallAhead
+        ? 3.5
+        : 4.6;
+    let boxClearingActive = false;
+    if (inBoxNow) {
+      for (let i = 0; i < perceived.length; i++) {
+        const pv = perceived[i];
+        if (!pv.isStalled && pv.v > 1.2 && Math.hypot(pv.x - this.vehicle.x, pv.y - this.vehicle.y) < 10.0) {
+          boxClearingActive = true;
+          break;
+        }
+      }
+    }
     if (
-      stuckDur > 4.6 &&
+      stuckDur > stuckLimit &&
       !waitingFastTraffic &&
-      (hasNearbySlowObs || facingAway || costmap.sampleWallDist(this.vehicle.x, this.vehicle.y) < 2.2)
+      (!boxClearingActive || wallAhead) &&
+      (hasNearbySlowObs || facingAway || wallDist < 2.2 || wallAhead || (inBoxNow && stuckDur > 5.2))
     ) {
       const staticObs = [];
       for (let i = 0; i < stalledCars.length; i++) staticObs.push(stalledCars[i]);
@@ -236,13 +283,15 @@ export class AgentController {
         costmap,
         staticObs,
         1500,
-        this.vehicle.wheelbase
+        this.vehicle.wheelbase,
+        this.flowField
       );
       if (path.length >= 2) {
         this.hybridPath = path;
         this.hybridCursor = 1;
         this.hybridTimer = 0;
         this.stuckStartPos = { x: this.vehicle.x, y: this.vehicle.y };
+        this.hybridProgressAnchor = { x: this.vehicle.x, y: this.vehicle.y, t: simTime };
         this.hybridTriggers++;
       } else {
         this.progressAnchor.t = simTime - 1.2;
@@ -345,13 +394,19 @@ export class AgentController {
       patienceRelief,
       ruleWaitSec: this.ruleWaitSec,
       egoAtGreenLight,
+      simTime,
+      trafficLights,
     });
     this.lastRuleCtx = ruleCtx;
 
-    if (ruleCtx.hasYieldStop && this.vehicle.v < 2.0 && !this.waitingAtRedLight) {
+    if (this.waitingAtRedLight) {
+      this.ruleWaitSec = 0;
+    } else if (ruleCtx.hasYieldStop && this.vehicle.v < 1.8) {
       this.ruleWaitSec += planDt;
-    } else {
-      this.ruleWaitSec = Math.max(0, this.ruleWaitSec - planDt * 2.0);
+    } else if (this.vehicle.v > 2.2) {
+      this.ruleWaitSec = Math.max(0, this.ruleWaitSec - planDt * 2.5);
+    } else if (!ruleCtx.hasYieldStop && !ruleCtx.egoInConflictBox) {
+      this.ruleWaitSec = Math.max(0, this.ruleWaitSec - planDt * 1.0);
     }
 
     this.checkStallAndRecovery(simTime, planDt, distGoal, costmap, allVehicles, stalledCars, spatialGrid);
@@ -535,6 +590,30 @@ export class AgentController {
 
     if (outAccel < -3.5 && outAccel < accelCmd - 0.5) {
       this.mode = '紧急避障';
+    }
+
+    // 60Hz entry-line yield guard to prevent creeping into blocked/conflicting intersection boxes
+    if (
+      !this.allowReverse &&
+      v > 0.35 &&
+      this.driverParams.ruleWeight >= 0.55 &&
+      this.lastRuleCtx &&
+      this.lastRuleCtx.egoApproachingJunction &&
+      this.lastRuleCtx.hasYieldStop &&
+      (this.lastRuleCtx.yieldReason === 'box_blocked' ||
+        this.lastRuleCtx.yieldReason === 'crossing' ||
+        this.lastRuleCtx.yieldReason === 'left_turn') &&
+      this.lastRuleCtx.yieldStopDist <= 4.5 &&
+      v * v > 2 * 2.2 * Math.max(0.1, this.lastRuleCtx.yieldStopDist)
+    ) {
+      const reqBrake = clamp(
+        -(v * v) / Math.max(0.5, 2 * Math.max(0.2, this.lastRuleCtx.yieldStopDist - 0.15)),
+        VEHICLE_PARAMS.maxBrake,
+        -1.8
+      );
+      if (reqBrake < outAccel) {
+        outAccel = reqBrake;
+      }
     }
 
     // Crisp red-light stop-line halt guard when lawfulness is enabled

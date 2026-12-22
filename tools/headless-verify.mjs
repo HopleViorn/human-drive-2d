@@ -1,12 +1,14 @@
 import { SimulationWorld } from '../src/sim/world.js';
+import { JunctionFlowMonitor } from '../src/sim/junctionMetrics.js';
 
 const BENCHMARKS = [
   { scenarioId: 'five_way', agentCount: 6, maxSec: 40, label: 'five_way (6)' },
   { scenarioId: 'stalled_overtake', agentCount: 3, maxSec: 40, label: 'stalled_overtake (3)' },
   { scenarioId: 'blind_intersection', agentCount: 4, maxSec: 40, label: 'blind_inter (4)' },
   { scenarioId: 'plaza_chaos', agentCount: 4, maxSec: 40, label: 'plaza_chaos (4)' },
-  { scenarioId: 'urban_grid', agentCount: 16, maxSec: 80, label: 'urban_grid (16)' },
-  { scenarioId: 'urban_grid', agentCount: 24, maxSec: 35, label: 'urban_grid (24)', scaleTest: true },
+  { scenarioId: 'urban_grid', agentCount: 16, maxSec: 80, label: 'urban_grid (16)', lightsOn: true },
+  { scenarioId: 'urban_grid', agentCount: 24, maxSec: 35, label: 'urban_grid (24)', scaleTest: true, lightsOn: true },
+  { scenarioId: 'urban_grid', agentCount: 24, maxSec: 45, label: 'urban_grid (24,NL)', scaleTest: true, lightsOn: false },
 ];
 
 const results = [];
@@ -21,9 +23,19 @@ for (const cfg of BENCHMARKS) {
     seed: 2026,
   });
 
+  const lightsOn = cfg.lightsOn !== false;
+  world.setTrafficLightsEnabled(lightsOn);
+  const jMonitor =
+    cfg.scenarioId === 'urban_grid'
+      ? new JunctionFlowMonitor(world.scenario, { lightsEnabled: lightsOn })
+      : null;
+
   const steps = Math.round(cfg.maxSec * 60);
   for (let i = 0; i < steps; i++) {
     world.step();
+    if (jMonitor && i % 15 === 0) {
+      jMonitor.sample(world.getAllAgents(), 0.25, lightsOn);
+    }
     if (!cfg.scaleTest && world.stats.goalReached && i > 60) {
       if (cfg.scenarioId === 'urban_grid' && (world.stats.npcTripsCompleted < 4 || world.stats.redLightStops < 2) && i < steps - 1) {
         continue;
@@ -32,6 +44,7 @@ for (const cfg of BENCHMARKS) {
     }
   }
 
+  const jSummary = jMonitor ? jMonitor.getSummary({ jamThresholdSec: 7.0 }) : null;
   const s = world.stats;
   const checks = {
     egoNoCollision: s.collisions === 0,
@@ -41,7 +54,7 @@ for (const cfg of BENCHMARKS) {
   if (cfg.scaleTest) {
     checks.fastFrame = s.framePlanMs < 10.0;
     checks.activeAgents = s.totalAgents >= 20;
-    checks.redLightStops = s.redLightStops >= 2;
+    if (lightsOn) checks.redLightStops = s.redLightStops >= 2;
     checks.lawfulness = s.fleetWrongWayPct < 15.0;
   } else {
     checks.reachedGoal = s.goalReached;
@@ -56,9 +69,12 @@ for (const cfg of BENCHMARKS) {
       checks.npcCirculation = s.npcTripsCompleted >= 4;
       checks.fastFrame = s.framePlanMs < 6.0;
       checks.fleetSafety = s.allAgentCollisions <= 1;
-      checks.redLightStops = s.redLightStops >= 2;
+      if (lightsOn) checks.redLightStops = s.redLightStops >= 2;
       checks.lawfulness = s.fleetWrongWayPct < 12.0;
     }
+  }
+  if (jSummary) {
+    checks.junctionFlow = jSummary.deadlockedCount === 0 && jSummary.worstJamStreakSec < 7.0;
   }
 
   const passed = Object.values(checks).every(Boolean);
@@ -79,6 +95,8 @@ for (const cfg of BENCHMARKS) {
     frameMs: Number(s.framePlanMs.toFixed(2)),
     borrow: s.laneBorrowDetected,
     cornerV: Number.isFinite(s.minCornerSpeed) ? Number(s.minCornerSpeed.toFixed(2)) : null,
+    jamS: jSummary ? Number(jSummary.worstJamStreakSec.toFixed(1)) : null,
+    jDead: jSummary ? jSummary.deadlockedCount : null,
     checks,
   });
 }
@@ -97,6 +115,8 @@ console.log(
   'RedSt'.padEnd(6),
   'AvgMs'.padEnd(7),
   'FrmMs'.padEnd(7),
+  'JamS'.padEnd(6),
+  'JDead'.padEnd(6),
   'Borrow'.padEnd(7),
   'CrnrV'
 );
@@ -114,6 +134,8 @@ for (const r of results) {
     String(r.redStops).padEnd(6),
     String(r.avgMs).padEnd(7),
     String(r.frameMs).padEnd(7),
+    (r.jamS === null ? '-' : `${r.jamS}s`).padEnd(6),
+    (r.jDead === null ? '-' : String(r.jDead)).padEnd(6),
     String(r.borrow).padEnd(7),
     r.cornerV === null ? '-' : String(r.cornerV)
   );

@@ -171,6 +171,7 @@ export class HumanPerception {
             circleRadius: v.circleRadius !== undefined ? v.circleRadius : 1.0,
             isStalled: Boolean(v.isStalled),
             isPhantom: false,
+            turnSignal: v.turnSignal || 0,
             dist,
           });
         }

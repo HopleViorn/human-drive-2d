@@ -15,19 +15,19 @@ export class TrafficLightManager {
     const phaseSec = raw < 0 ? raw + SIGNAL_CYCLE_SEC : raw;
     let ew = 'red';
     let ns = 'red';
-    if (phaseSec < 6.5) {
+    if (phaseSec < 6.0) {
       ew = 'green';
       ns = 'red';
-    } else if (phaseSec < 8.2) {
+    } else if (phaseSec < 7.3) {
       ew = 'yellow';
       ns = 'red';
     } else if (phaseSec < 9.0) {
       ew = 'red';
       ns = 'red';
-    } else if (phaseSec < 15.5) {
+    } else if (phaseSec < 15.0) {
       ew = 'red';
       ns = 'green';
-    } else if (phaseSec < 17.2) {
+    } else if (phaseSec < 16.3) {
       ew = 'red';
       ns = 'yellow';
     } else {
@@ -71,8 +71,8 @@ export class TrafficLightManager {
         const lat0 = Math.abs(-dx * app.ny + dy * app.nx);
         if (lat0 > app.halfWidth + 1.2) continue;
 
-        // Yellow-light dilemma zone exemption: clear junction smoothly if already close and fast
-        if (color === 'yellow' && s0 > -8.0 && vehicle.v > 4.0) continue;
+        // Yellow-light dilemma zone exemption: clear junction smoothly only if genuinely too close to stop
+        if (color === 'yellow' && s0 > -5.5 && vehicle.v > 4.5 && -s0 < vehicle.v * 0.95) continue;
 
         active.push({
           x: app.x,
@@ -120,6 +120,19 @@ export class TrafficLightManager {
       }
     }
     return total;
+  }
+
+  getLightAtJunction(jx, jy, simTime) {
+    if (!this.enabled || this.lights.length === 0) return null;
+    for (let i = 0; i < this.lights.length; i++) {
+      const light = this.lights[i];
+      const dx = light.x - jx;
+      const dy = light.y - jy;
+      if (dx * dx + dy * dy <= 9.0) {
+        return { light, state: this.getLightState(light, simTime) };
+      }
+    }
+    return null;
   }
 
   isPointAtGreenIntersection(x, y, ego, simTime) {

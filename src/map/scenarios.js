@@ -354,6 +354,9 @@ function buildUrbanGridScenario() {
   ];
 
   // Soft turning-path guide metadata for ALL 11 urban intersections (zero rails — soft reward only!)
+  const j3Legs = make4Legs(H_SIDE_W * 0.5, V_SIDE_W * 0.5, 1, 1);
+  j3Legs[1].stopExtraBack = 2.8;
+
   const junctions = [
     { x: 46, y: 36, boxRadius: 8.8, legs: make4Legs(H_SIDE_W * 0.5, V_SIDE_W * 0.5, 1, 1) },
     { x: v1X(36), y: 36, boxRadius: 8.8, legs: make4Legs(H_SIDE_W * 0.5, V_SIDE_W * 0.5, 1, 1, v1Dx, v1Dy) },
@@ -361,7 +364,7 @@ function buildUrbanGridScenario() {
     {
       x: 318, y: 36, boxRadius: 9.2,
       legs: [
-        ...make4Legs(H_SIDE_W * 0.5, V_SIDE_W * 0.5, 1, 1),
+        ...j3Legs,
         { dirX: -diagDx, dirY: -diagDy, halfRoad: DW * 0.5, lanesPerDir: 1, mouthDist: 9.5 },
       ],
     },
