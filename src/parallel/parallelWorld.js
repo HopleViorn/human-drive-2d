@@ -35,6 +35,8 @@ import {
   readVehicleFromBuf,
 } from './protocol.js';
 
+export const MAX_MANUAL_WORKERS = 32;
+
 const PERSONALITY_CYCLE = ['balanced', 'cautious', 'balanced', 'aggressive'];
 const PERSONALITY_COLORS = {
   balanced: '#60a5fa',
@@ -57,6 +59,7 @@ class WorkerRpc {
     this.worker = worker;
     this.workerId = workerId;
     this._waiters = [];
+    this._workerError = null;
     this.worker.onMessage((msg) => {
       if (msg && msg.type === 'error') {
         const err = new Error(`[simWorker ${workerId}] ${msg.message}\n${msg.stack || ''}`);
@@ -74,23 +77,48 @@ class WorkerRpc {
       }
     });
     this.worker.onError((err) => {
-      const e = err instanceof Error ? err : new Error(String(err));
+      this._workerError ||= err instanceof Error ? err : new Error(err?.message || String(err));
       while (this._waiters.length > 0) {
-        this._waiters.shift().reject(e);
+        this._waiters.shift().reject(this._workerError);
       }
     });
   }
 
   call(msg, expectType, transferList) {
+    if (this._workerError) return Promise.reject(this._workerError);
     return new Promise((resolve, reject) => {
       this._waiters.push({ expectType, resolve, reject });
-      this.worker.postMessage(msg, transferList);
+      try {
+        this.worker.postMessage(msg, transferList);
+      } catch (err) {
+        this._waiters.pop();
+        reject(err);
+      }
     });
   }
 
-  terminate() {
-    return this.worker.terminate();
+  async terminate() {
+    this._workerError ||= new Error(`[simWorker ${this.workerId}] terminated`);
+    while (this._waiters.length > 0) {
+      this._waiters.shift().reject(this._workerError);
+    }
+    await this.worker.terminate();
   }
+}
+
+async function createWorkers(count, firstId = 0) {
+  const workerUrl = new URL('./simWorker.js', import.meta.url);
+  const results = await Promise.allSettled(Array.from({ length: count }, async (_, i) => {
+    const worker = await createUniversalWorker(workerUrl);
+    return new WorkerRpc(worker, firstId + i);
+  }));
+  const created = results.filter((r) => r.status === 'fulfilled').map((r) => r.value);
+  const failure = results.find((r) => r.status === 'rejected');
+  if (failure) {
+    await Promise.allSettled(created.map((w) => w.terminate()));
+    throw failure.reason;
+  }
+  return created;
 }
 
 export class ParallelSimulationWorld {
@@ -149,8 +177,13 @@ export class ParallelSimulationWorld {
 
   static async create(options = {}) {
     const world = new ParallelSimulationWorld(options);
-    await world.init();
-    return world;
+    try {
+      await world.init();
+      return world;
+    } catch (err) {
+      await world.destroy();
+      throw err;
+    }
   }
 
   async init() {
@@ -158,11 +191,7 @@ export class ParallelSimulationWorld {
       ? Math.max(1, Math.round(this._requestedWorkerCount))
       : await getDefaultWorkerCount(this.useSharedBuffer);
 
-    const workerUrl = new URL('./simWorker.js', import.meta.url);
-    const created = await Promise.all(
-      Array.from({ length: this.workerCount }, () => createUniversalWorker(workerUrl))
-    );
-    this.workers = created.map((w, i) => new WorkerRpc(w, i));
+    this.workers = await createWorkers(this.workerCount);
     this.workerLoads = new Array(this.workerCount).fill(0);
     this.workerPlanSlotCounts = Array.from({ length: this.workerCount }, () => new Int32Array(8));
     this._pendingOps = Array.from({ length: this.workerCount }, () => []);
@@ -170,10 +199,130 @@ export class ParallelSimulationWorld {
     await this._loadScenarioImpl(this.scenarioId, this.seed, this.requestedAgentCount, this.customScenario);
   }
 
+  _initWorkers(workers) {
+    const costmapData = this.costmap.serialize();
+    return Promise.all(workers.map((w) => w.call({
+      type: 'init',
+      workerId: w.workerId,
+      useShared: this.useSharedBuffer,
+      maxAgents: this._maxCapacity,
+      costmapData,
+      trafficLightsConfig: this.trafficLights.lights,
+      trafficLightsEnabled: this.trafficLights.enabled,
+      buffers: this.useSharedBuffer ? this.buffers : null,
+    }, 'initDone')));
+  }
+
   _enqueue(fn) {
     const next = this._opQueue.then(fn, fn);
     this._opQueue = next.catch(() => {});
     return next;
+  }
+
+  setWorkerCount(requested = null) {
+    if (requested !== null && (!Number.isInteger(requested) || requested < 1 || requested > MAX_MANUAL_WORKERS)) {
+      return Promise.reject(new RangeError(`workerCount must be an integer between 1 and ${MAX_MANUAL_WORKERS}`));
+    }
+    return this._enqueue(async () => {
+      if (this._destroyed) throw new Error('Simulation world has been destroyed');
+      const count = requested ?? (await getDefaultWorkerCount(this.useSharedBuffer));
+      if (count !== this.workerCount) await this._resizeWorkerPool(count);
+      return this.workerCount;
+    });
+  }
+
+  async _resizeWorkerPool(count) {
+    await this._flushSyncOps();
+    const previous = this.workers;
+    const kept = Math.min(previous.length, count);
+    const added = count > kept ? await createWorkers(count - kept, kept) : [];
+    const workers = previous.slice(0, kept).concat(added);
+    const loads = new Array(count).fill(0);
+    const byPlanSlot = Array.from({ length: count }, () => new Int32Array(8));
+    const toExport = previous.map(() => []);
+    const destinations = new Map();
+
+    try {
+      if (added.length > 0) {
+        await this._initWorkers(added);
+        await this._registerFlowFieldsOnWorkers(added);
+      }
+      for (const agent of this.getAllAgents()) {
+        // Keep the staggered schedule unchanged and balance each planning slot across the new pool.
+        const planSlot = agent.planSlot;
+        let workerId = 0;
+        if (!agent.isEgo) {
+          for (let w = 1; w < count; w++) {
+            if (byPlanSlot[w][planSlot] < byPlanSlot[workerId][planSlot] ||
+                (byPlanSlot[w][planSlot] === byPlanSlot[workerId][planSlot] && loads[w] < loads[workerId])) {
+              workerId = w;
+            }
+          }
+        }
+        byPlanSlot[workerId][planSlot]++;
+        loads[workerId]++;
+        if (workerId !== agent.workerId) {
+          toExport[agent.workerId].push(agent.slotIdx);
+          destinations.set(agent.slotIdx, workerId);
+        }
+      }
+
+      // Copy controller state before switching ownership. A failed import leaves the original pool usable.
+      const exports = await Promise.all(previous.map((w, id) => toExport[id].length > 0
+        ? w.call({ type: 'exportAgents', slots: toExport[id] }, 'agentsExported') : null));
+      const imports = workers.map(() => []);
+      for (const result of exports) {
+        if (!result) continue;
+        for (const agent of result.agents) imports[destinations.get(agent.slotIdx)].push(agent);
+      }
+      const results = await Promise.allSettled(workers.map((w, id) => imports[id].length > 0
+        ? w.call({ type: 'importAgents', agents: imports[id] }, 'agentsImported') : null));
+      const failure = results.find((r) => r.status === 'rejected');
+      if (failure) {
+        await Promise.allSettled(previous.slice(0, kept).map((w, id) => imports[id].length > 0
+          ? w.call({ type: 'syncAgents', ops: imports[id].map((a) => ({ kind: 'remove', slotIdx: a.slotIdx })) }, 'syncDone')
+          : null));
+        throw failure.reason;
+      }
+    } catch (err) {
+      await Promise.allSettled(added.map((w) => w.terminate()));
+      throw err;
+    }
+
+    const pendingOps = workers.map(() => []);
+    for (const [slotIdx, workerId] of destinations) {
+      const agent = this._mirrorBySlot.get(slotIdx);
+      if (agent.workerId < kept) pendingOps[agent.workerId].push({ kind: 'remove', slotIdx });
+      agent.workerId = workerId;
+    }
+    // Synchronous UI setters can enqueue changes while workers are booting. Route them to the final owners.
+    for (let id = 0; id < this._pendingOps.length; id++) {
+      for (const op of this._pendingOps[id]) {
+        if (op.kind === 'setTrafficLightsEnabled') {
+          if (id === 0) for (const ops of pendingOps) ops.push(op);
+        } else {
+          const agent = this._mirrorBySlot.get(op.slotIdx);
+          if (agent) pendingOps[agent.workerId].push(op);
+        }
+      }
+    }
+    this.workers = workers;
+    this.workerCount = count;
+    this.workerLoads = loads;
+    this.workerPlanSlotCounts = byPlanSlot;
+    this._pendingOps = pendingOps;
+    this.stats.workerCount = count;
+    this.stats.engineLabel = `${count}T·${this.useSharedBuffer ? 'SAB' : 'Msg'}`;
+    await Promise.allSettled(previous.slice(kept).map((w) => w.terminate()));
+  }
+
+  async _registerFlowFieldsOnWorkers(workers) {
+    const items = Array.from(this.costmap.flowFieldCache, ([key, ff]) => ff.serialize(key));
+    await Promise.all(workers.map(async (w) => {
+      for (let i = 0; i < items.length; i += 4) {
+        await w.call({ type: 'registerFlowFields', items: items.slice(i, i + 4) }, 'flowFieldsRegistered');
+      }
+    }));
   }
 
   computePlanInterval(totalAgents) {
@@ -621,24 +770,7 @@ export class ParallelSimulationWorld {
       this._pendingOps[w] = [];
     }
 
-    const costmapData = this.costmap.serialize();
-    await Promise.all(
-      this.workers.map((w, wId) =>
-        w.call(
-          {
-            type: 'init',
-            workerId: wId,
-            useShared: this.useSharedBuffer,
-            maxAgents: this._maxCapacity,
-            costmapData,
-            trafficLightsConfig: this.scenario.trafficLights || [],
-            trafficLightsEnabled: this.trafficLights.enabled,
-            buffers: this.useSharedBuffer ? this.buffers : null,
-          },
-          'initDone'
-        )
-      )
-    );
+    await this._initWorkers(this.workers);
 
     const ffTasks = this._collectInitialFlowFieldTasks();
     await this._prewarmFlowFieldsParallel(ffTasks);
@@ -1595,7 +1727,9 @@ export class ParallelSimulationWorld {
 
   async destroy() {
     this._destroyed = true;
-    await Promise.all(this.workers.map((w) => w.terminate()));
+    await this._opQueue;
+    const workers = this.workers;
     this.workers = [];
+    await Promise.allSettled(workers.map((w) => w.terminate()));
   }
 }

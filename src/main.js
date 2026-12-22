@@ -1,7 +1,8 @@
 import { DRIVER_PRESETS, SLIDER_META } from './core/presets.js';
 import { getScenarioMeta } from './map/scenarios.js';
 import { SimulationWorld } from './sim/world.js';
-import { ParallelSimulationWorld } from './parallel/parallelWorld.js';
+import { MAX_MANUAL_WORKERS, ParallelSimulationWorld } from './parallel/parallelWorld.js';
+import { getHardwareConcurrency } from './parallel/workerBridge.js';
 import { SimulationRenderer } from './ui/renderer.js';
 
 const canvas = document.getElementById('simCanvas');
@@ -35,6 +36,8 @@ const btnReset = document.getElementById('btnReset');
 const btnClearStalls = document.getElementById('btnClearStalls');
 
 const scenarioTabsEl = document.getElementById('scenarioTabs');
+const workerCountSelect = document.getElementById('workerCountSelect');
+const workerCountStatus = document.getElementById('workerCountStatus');
 const agentCountSlider = document.getElementById('agentCountSlider');
 const agentCountVal = document.getElementById('agentCountVal');
 const toolButtonsEl = document.getElementById('toolButtons');
@@ -52,6 +55,9 @@ let draggingStallId = null;
 let dragMoved = false;
 let toastTimer = null;
 let loadingScenario = false;
+let resizingWorkers = false;
+let workerCountSetting = '';
+const WORKER_COUNT_KEY = 'human-drive-2d.workerCount';
 let stepping = false;
 const sliderInputs = new Map();
 const sliderValues = new Map();
@@ -85,6 +91,39 @@ function showToast(msg) {
   }, 1900);
 }
 
+function syncWorkerCountUi(message) {
+  const count = world.stats.workerCount;
+  workerCountSelect.disabled = !count || loadingScenario || resizingWorkers;
+  workerCountStatus.textContent = message || (count
+    ? `当前：${count} 个 Worker · ${world.stats.useSharedBuffer ? '共享内存' : '消息传递'}`
+    : '并行 Worker 不可用，正在使用单线程引擎');
+}
+
+workerCountSelect.addEventListener('change', async () => {
+  if (!world?.setWorkerCount || loadingScenario || resizingWorkers) return;
+  const selection = workerCountSelect.value;
+  resizingWorkers = true;
+  syncWorkerCountUi('正在调整 Worker 数量，仿真将从当前帧继续…');
+  let message;
+  try {
+    await world.setWorkerCount(selection === '' ? null : Number(selection));
+    workerCountSetting = selection;
+    try {
+      localStorage.setItem(WORKER_COUNT_KEY, selection);
+    } catch {
+      // The setting still applies when browser storage is unavailable.
+    }
+    updateTelemetry();
+  } catch (err) {
+    console.warn('Could not resize simulation worker pool:', err);
+    workerCountSelect.value = workerCountSetting;
+    message = `调整失败，仍使用 ${world.stats.workerCount} 个 Worker`;
+  } finally {
+    resizingWorkers = false;
+    syncWorkerCountUi(message);
+  }
+});
+
 function buildScenarioTabs() {
   const metas = getScenarioMeta();
   scenarioTabsEl.innerHTML = '';
@@ -95,8 +134,9 @@ function buildScenarioTabs() {
     btn.textContent = m.shortName;
     btn.title = m.name;
     btn.addEventListener('click', async () => {
-      if (!world || loadingScenario) return;
+      if (!world || loadingScenario || resizingWorkers) return;
       loadingScenario = true;
+      syncWorkerCountUi();
       showToast(`正在并行加载：${m.name}…`);
       try {
         await world.loadScenario(m.id, world.seed);
@@ -106,6 +146,7 @@ function buildScenarioTabs() {
         showToast(`已切换：${m.name}（${world.stats.totalAgents} 辆 · ${world.stats.loadMs ? world.stats.loadMs.toFixed(0) + 'ms' : '就绪'}）`);
       } finally {
         loadingScenario = false;
+        syncWorkerCountUi();
       }
     });
     scenarioTabsEl.appendChild(btn);
@@ -330,8 +371,9 @@ btnPlayPause.addEventListener('click', toggleRun);
 if (btnHudPlayPause) btnHudPlayPause.addEventListener('click', toggleRun);
 
 btnReset.addEventListener('click', async () => {
-  if (!world || loadingScenario) return;
+  if (!world || loadingScenario || resizingWorkers) return;
   loadingScenario = true;
+  syncWorkerCountUi();
   showToast('正在重置场景…');
   try {
     await world.loadScenario(world.scenarioId, world.seed, Number(agentCountSlider.value));
@@ -341,6 +383,7 @@ btnReset.addEventListener('click', async () => {
     showToast('已重置当前场景');
   } finally {
     loadingScenario = false;
+    syncWorkerCountUi();
   }
 });
 
@@ -568,7 +611,7 @@ let lastFrameTime = performance.now();
 let telAccum = 0;
 
 function pumpSimulation(frameDt) {
-  if (!running || !world || loadingScenario || stepping) return;
+  if (!running || !world || loadingScenario || resizingWorkers || stepping) return;
   simAccum += frameDt;
   if (simAccum < world.fixedDt) return;
   stepping = true;
@@ -576,7 +619,7 @@ function pumpSimulation(frameDt) {
     try {
       let steps = 0;
       const stepDt = world.fixedDt;
-      while (running && !loadingScenario && simAccum >= stepDt && steps < 2) {
+      while (running && !loadingScenario && !resizingWorkers && simAccum >= stepDt && steps < 2) {
         await world.step();
         simAccum -= stepDt;
         steps++;
@@ -609,22 +652,39 @@ function loop(now) {
 }
 
 async function initApp() {
-  try {
-    world = await ParallelSimulationWorld.create({
-      scenarioId: 'urban_grid',
-      presetId: 'balanced',
-      autoRotateGoal: true,
-      seed: 2026,
-    });
-  } catch (err) {
-    console.warn('Parallel worker engine unavailable, falling back to single-thread SimulationWorld:', err);
-    world = new SimulationWorld({
-      scenarioId: 'urban_grid',
-      presetId: 'balanced',
-      autoRotateGoal: true,
-      seed: 2026,
-    });
+  const maxWorkers = Math.min(MAX_MANUAL_WORKERS, await getHardwareConcurrency());
+  for (let i = 1; i <= maxWorkers; i++) {
+    const option = document.createElement('option');
+    option.value = String(i);
+    option.textContent = `${i} 个 Worker`;
+    workerCountSelect.appendChild(option);
   }
+  try {
+    const stored = localStorage.getItem(WORKER_COUNT_KEY);
+    if (Array.from(workerCountSelect.options).some((option) => option.value === stored)) workerCountSetting = stored;
+  } catch {
+    // Default to automatic selection when browser storage is unavailable.
+  }
+
+  const options = { scenarioId: 'urban_grid', presetId: 'balanced', autoRotateGoal: true, seed: 2026 };
+  if (workerCountSetting) {
+    try {
+      world = await ParallelSimulationWorld.create({ ...options, workerCount: Number(workerCountSetting) });
+    } catch (err) {
+      console.warn('Saved worker count unavailable, retrying with automatic selection:', err);
+      workerCountSetting = '';
+    }
+  }
+  if (!world) {
+    try {
+      world = await ParallelSimulationWorld.create(options);
+    } catch (err) {
+      console.warn('Parallel worker engine unavailable, falling back to single-thread SimulationWorld:', err);
+      world = new SimulationWorld(options);
+    }
+  }
+  workerCountSelect.value = workerCountSetting;
+  syncWorkerCountUi();
 
   buildScenarioTabs();
   syncScenarioUi();

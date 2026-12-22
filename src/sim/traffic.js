@@ -111,7 +111,9 @@ export class TrafficManager {
 
     for (let i = 0; i < exits.length; i++) {
       const p = exits[i];
-      const d = Math.hypot(p.x - fromX, p.y - fromY);
+      const dx = p.x - fromX;
+      const dy = p.y - fromY;
+      const d = Math.hypot(dx, dy);
       if (d > farthestD) {
         farthestD = d;
         farthestIdx = i;
@@ -120,12 +122,24 @@ export class TrafficManager {
       const ff = getCachedFlowField(this.costmap, p.x, p.y, 5.2);
       const g = ff.sampleGradient(fromX, fromY);
       const dot = g.x * fx + g.y * fy;
-      if (dot > 0.45) strong.push(i);
-      else if (dot > 0.15) mild.push(i);
+      if (dot <= 0.15) continue;
+      const routeDist = ff.sampleDist(fromX, fromY);
+      if (!Number.isFinite(routeDist)) continue;
+      // Prefer direct routes without funneling every vehicle to the same exit.
+      const detour = routeDist - d;
+      const offAxis = Math.max(0, d - (dx * fx + dy * fy));
+      const cost = Math.max(1, routeDist + 2 * detour + 2 * offAxis);
+      (dot > 0.45 ? strong : mild).push({ index: i, weight: 1 / Math.pow(cost, 3) });
     }
 
-    const pool = strong.length > 0 ? strong : mild.length > 0 ? mild : [farthestIdx];
-    const pick = pool[Math.floor(this.rng() * pool.length)] ?? farthestIdx;
+    const pool = strong.length > 0 ? strong : mild;
+    let ticket = this.rng() * pool.reduce((sum, candidate) => sum + candidate.weight, 0);
+    let pick = farthestIdx;
+    for (const candidate of pool) {
+      pick = candidate.index;
+      ticket -= candidate.weight;
+      if (ticket <= 0) break;
+    }
     return { index: pick, node: exits[pick] };
   }
 

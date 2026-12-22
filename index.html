@@ -65,6 +65,14 @@
         </div>
 
         <div class="panel-group">
+          <label class="group-title" for="workerCountSelect">引擎 Worker 数量</label>
+          <select id="workerCountSelect" class="worker-select" aria-describedby="workerCountStatus" disabled>
+            <option value="">自动（按设备选择）</option>
+          </select>
+          <p class="preset-note" id="workerCountStatus" role="status">正在启动引擎…</p>
+        </div>
+
+        <div class="panel-group">
           <div class="group-title">车队规模（全车统一 MPPI 栈）</div>
           <div class="slider-item">
             <div class="slider-head">

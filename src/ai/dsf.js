@@ -183,14 +183,25 @@ export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoS
   return result;
 }
 
-export function evaluateDsfAtStep(egoX, egoY, egoTheta, egoV, preparedObstacles, tFuture, safetyScale = 1.0, out = null) {
+export function evaluateDsfAtStep(
+  egoX,
+  egoY,
+  egoTheta,
+  egoV,
+  preparedObstacles,
+  tFuture,
+  safetyScale = 1.0,
+  out = null,
+  egoCosIn = undefined,
+  egoSinIn = undefined
+) {
   let totalCost = 0;
   let hardCollision = false;
   let phantomHit = 0;
   let dynamicRisk = 0;
 
-  const egoCos = Math.cos(egoTheta);
-  const egoSin = Math.sin(egoTheta);
+  const egoCos = egoCosIn === undefined ? Math.cos(egoTheta) : egoCosIn;
+  const egoSin = egoSinIn === undefined ? Math.sin(egoTheta) : egoSinIn;
   const egoOff = VEHICLE_PARAMS.circleOffset;
   const egoRad = VEHICLE_PARAMS.circleRadius;
   const ex1 = egoX + egoCos * egoOff;

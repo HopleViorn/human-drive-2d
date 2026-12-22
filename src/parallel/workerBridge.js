@@ -42,6 +42,8 @@ export async function createUniversalWorker(workerUrl) {
       },
       onError(handler) {
         w.on('error', handler);
+        w.on('messageerror', handler);
+        w.on('exit', (code) => handler(new Error(`Simulation worker exited (${code})`)));
       },
       terminate() {
         return w.terminate();
@@ -60,6 +62,7 @@ export async function createUniversalWorker(workerUrl) {
     },
     onError(handler) {
       w.onerror = handler;
+      w.onmessageerror = handler;
     },
     terminate() {
       w.terminate();

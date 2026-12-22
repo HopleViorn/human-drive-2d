@@ -8,6 +8,7 @@ import { FlowField } from '../src/map/flowfield.js';
 import { createScenario, buildParametricCityScenario } from '../src/map/scenarios.js';
 import { SimulationWorld } from '../src/sim/world.js';
 import { ParallelSimulationWorld } from '../src/parallel/parallelWorld.js';
+import { getDefaultWorkerCount } from '../src/parallel/workerBridge.js';
 import { JunctionFlowMonitor } from '../src/sim/junctionMetrics.js';
 import { addSignalsToAllFourWayJunctions } from './junctionTestHelper.mjs';
 
@@ -272,3 +273,80 @@ test('mega_city 200-car all-signalized parallel simulation maintains high green-
     await world.destroy();
   }
 });
+
+for (const useSharedBuffer of [true, false]) {
+  const mode = useSharedBuffer ? 'SAB' : 'Msg';
+  test(`ParallelSimulationWorld manually scales ${mode} workers without resetting trajectories`, async (t) => {
+    const options = { scenarioId: 'urban_grid', agentCount: 16, workerCount: 2, useSharedBuffer, seed: 2026 };
+    const world = await ParallelSimulationWorld.create(options);
+    t.after(() => world.destroy());
+    const reference = await ParallelSimulationWorld.create(options);
+    t.after(() => reference.destroy());
+    const trajectory = (w) => w.getAllAgents().map(({ vehicle: v, planSlot }) => [v.id, planSlot, v.x, v.y, v.theta, v.v, v.delta]);
+    const compareSteps = async (count) => {
+      for (let step = 0; step < count; step++) {
+        await Promise.all([world.step(), reference.step()]);
+        assert.deepEqual(trajectory(world), trajectory(reference));
+      }
+    };
+    const assertWorkerCount = (count) => {
+      assert.equal(world.workers.length, count);
+      assert.equal(world.workerCount, count);
+      assert.equal(world.stats.workerCount, count);
+      assert.equal(world.stats.engineLabel, `${count}T·${mode}`);
+      for (const agent of world.getAllAgents()) assert.ok(agent.workerId >= 0 && agent.workerId < count);
+      assert.equal(world.workerLoads.reduce((sum, n) => sum + n, 0), world.stats.totalAgents);
+    };
+
+    await compareSteps(12);
+    const inspectedId = world.getAllAgents().find((a) => a.workerId === 1).vehicle.id;
+    for (const w of [world, reference]) {
+      assert.equal(await w.setGoal(206, 125.7, 5.0), true);
+      assert.ok(w.addStalledCar(100, 125.7, 0));
+      assert.equal(w.setInspectedAgent(inspectedId), true);
+      w.setParam('ruleWeight', 1.3);
+      w.setTrafficLightsEnabled(false);
+    }
+    for (const bad of [0, -1, 1.5, NaN, Infinity, 1000]) {
+      await assert.rejects(world.setWorkerCount(bad), RangeError);
+    }
+    assertWorkerCount(2);
+
+    const { scenario, costmap, trafficManager, simTime, frameCount } = world;
+    const previous = trajectory(world);
+    const { workerCount, engineLabel, ...stats } = world.stats;
+    const { goal } = world.egoController;
+    const stalled = world.stalledCars[world.stalledCars.length - 1];
+    const observed = world.getInspectedAgent();
+    assert.equal(await world.setWorkerCount(4), 4);
+    assertWorkerCount(4);
+    assert.ok(world.workerLoads[3] > 0);
+    assert.equal(world.scenario, scenario);
+    assert.equal(world.costmap, costmap);
+    assert.equal(world.trafficManager, trafficManager);
+    assert.equal(world.simTime, simTime);
+    assert.equal(world.frameCount, frameCount);
+    assert.equal(world.getInspectedAgent(), observed);
+    assert.equal(world.egoController.goal, goal);
+    assert.ok(world.stalledCars.includes(stalled));
+    assert.equal(world.trafficLights.enabled, false);
+    assert.equal(world.driverParams.ruleWeight, 1.3);
+    assert.deepEqual(world.stats, { ...stats, workerCount: 4, engineLabel: `4T·${mode}` });
+    assert.deepEqual(trajectory(world), previous);
+    await compareSteps(12);
+
+    const nextFrame = world.frameCount + 1;
+    const [, shrunkTo] = await Promise.all([world.step(), world.setWorkerCount(1), reference.step()]);
+    assert.equal(shrunkTo, 1);
+    assertWorkerCount(1);
+    assert.equal(world.frameCount, nextFrame);
+    assert.deepEqual(trajectory(world), trajectory(reference));
+    await compareSteps(8);
+    assert.deepEqual(world.getInspectedAgent().mppi.lastBestTraj, reference.getInspectedAgent().mppi.lastBestTraj);
+
+    const automatic = await getDefaultWorkerCount(useSharedBuffer);
+    assert.equal(await world.setWorkerCount(), automatic);
+    assertWorkerCount(automatic);
+    await compareSteps(8);
+  });
+}

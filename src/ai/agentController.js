@@ -34,7 +34,7 @@ export class AgentController {
     this.hybridTimer = 0;
     this.stuckStartPos = null;
     this.hybridProgressAnchor = null;
-    this.progressAnchor = { x: this.vehicle.x, y: this.vehicle.y, t: 0 };
+    this.progressAnchor = { x: this.vehicle.x, y: this.vehicle.y, t: null };
     this.patienceAccum = 0;
     this.stuckTotalSec = 0;
     this.ruleWaitSec = 0;
@@ -107,6 +107,8 @@ export class AgentController {
   }
 
   checkStallAndRecovery(simTime, dt, distGoal, costmap, allVehicles, stalledCars, spatialGrid = null) {
+    // A new agent may first plan well after the world clock started.
+    if (this.progressAnchor.t === null) this.progressAnchor.t = simTime;
     if (this.hybridPath.length > 0) {
       this.hybridTimer += dt;
       const v = this.vehicle;
@@ -376,7 +378,9 @@ export class AgentController {
       this.activeJunctionState = costmap._junctionResolver.resolveForAgent(
         this.vehicle,
         this.flowField,
-        this.activeJunctionState
+        this.activeJunctionState,
+        trafficLights,
+        simTime
       );
       turnGuide = this.activeJunctionState ? this.activeJunctionState.guide : null;
     } else {

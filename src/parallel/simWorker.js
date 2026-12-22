@@ -1,3 +1,4 @@
+import { createRng } from '../core/math.js';
 import { CostMap } from '../map/costmap.js';
 import {
   FlowField,
@@ -152,6 +153,51 @@ function handleRegisterFlowFields(msg, reply) {
     flowFields.set(flowFieldCacheKey(ff.goalX, ff.goalY, ff.goalRadius), ff);
   }
   reply({ type: 'flowFieldsRegistered', workerId });
+}
+
+function exportAgents(slots) {
+  return slots.map((slotIdx) => {
+    const { id, idNum, controller } = ownedAgents.get(slotIdx);
+    const { flowField, mppi, perception, _aebBuf, _stallBuf, ...state } = controller;
+    return {
+      slotIdx,
+      id,
+      idNum,
+      state,
+      flowFieldKey: flowFieldCacheKey(flowField.goalX, flowField.goalY, flowField.goalRadius),
+      planner: {
+        rngState: mppi.rng.getState(),
+        uAccel: mppi.uAccel,
+        uSteer: mppi.uSteer,
+        lastSteerRate: mppi.lastSteerRate,
+        lastBestCost: mppi.lastBestCost,
+        lastBestTraj: mppi.lastBestTraj,
+        lastSamples: mppi.lastSamples,
+        lastMode: mppi.lastMode,
+      },
+      perception: { history: perception.history, noiseState: perception.noiseState, rngState: perception.rng.getState() },
+    };
+  });
+}
+
+function importAgents(agents) {
+  for (const snapshot of agents) {
+    const { slotIdx, id, idNum, state, flowFieldKey, planner, perception } = snapshot;
+    const vehicle = Object.assign(new Vehicle(), state.vehicle);
+    const flowField = lookupFlowField(flowFieldKey, state.goal.x, state.goal.y, state.goal.radius);
+    const controller = new AgentController({ ...state, vehicle, flowField, costmap });
+    Object.assign(controller, state, { vehicle });
+    const { rngState, uAccel, uSteer, ...lastPlan } = planner;
+    controller.mppi.rng = createRng(rngState);
+    controller.mppi.uAccel.set(uAccel);
+    controller.mppi.uSteer.set(uSteer);
+    Object.assign(controller.mppi, lastPlan);
+    controller.perception.history = perception.history;
+    controller.perception.noiseState = perception.noiseState;
+    controller.perception.rng = createRng(perception.rngState);
+    ownedAgents.set(slotIdx, { slotIdx, id, idNum, controller });
+  }
+  rebuildSortedOwned();
 }
 
 function applySyncOps(ops) {
@@ -482,6 +528,13 @@ attachWorkerSelf((msg, reply) => {
         break;
       case 'registerFlowFields':
         handleRegisterFlowFields(msg, reply);
+        break;
+      case 'exportAgents':
+        reply({ type: 'agentsExported', agents: exportAgents(msg.slots) });
+        break;
+      case 'importAgents':
+        importAgents(msg.agents);
+        reply({ type: 'agentsImported' });
         break;
       case 'syncAgents':
         applySyncOps(msg.ops);

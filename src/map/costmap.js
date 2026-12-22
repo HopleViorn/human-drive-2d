@@ -458,12 +458,14 @@ export class CostMap {
     return top + (bot - top) * ty;
   }
 
-  sampleSoftCost(x, y, heading = 0) {
+  sampleSoftCost(x, y, heading = 0, cosHeading = undefined, sinHeading = undefined) {
     const gx = clamp(Math.floor(x / this.cellSize), 0, this.gridW - 1);
     const gy = clamp(Math.floor(y / this.cellSize), 0, this.gridH - 1);
     const i = this.idx(gx, gy);
     if (!this.walkable[i]) return 200;
 
+    let cosH = cosHeading;
+    let sinH = sinHeading;
     let cost = this.staticSoftCost[i] + this.junctionCenterCost[i];
     if (this.roundabouts.length > 0 && this.isOpenZone[i] === 1) {
       for (let k = 0; k < this.roundabouts.length; k++) {
@@ -476,7 +478,11 @@ export class CostMap {
           const d = Math.sqrt(d2);
           const tx = ry / d;
           const ty = -rx / d;
-          const tangDot = Math.cos(heading) * tx + Math.sin(heading) * ty;
+          if (cosH === undefined) {
+            cosH = Math.cos(heading);
+            sinH = Math.sin(heading);
+          }
+          const tangDot = cosH * tx + sinH * ty;
           if (tangDot < -0.15) {
             cost += 55.0 * -tangDot;
           }
@@ -490,11 +496,13 @@ export class CostMap {
       }
     }
     if (this.roadIsTwoWay[i] === 1) {
-      const fx = Math.cos(heading);
-      const fy = Math.sin(heading);
+      if (cosH === undefined) {
+        cosH = Math.cos(heading);
+        sinH = Math.sin(heading);
+      }
       const rdx = this.roadDirX[i];
       const rdy = this.roadDirY[i];
-      const proj = fx * rdx + fy * rdy;
+      const proj = cosH * rdx + sinH * rdy;
       const absProj = Math.abs(proj);
       const perpPenalty = (1 - absProj) * 28.0;
       const cx = (gx + 0.5) * this.cellSize;
@@ -537,7 +545,7 @@ export class CostMap {
     return cost;
   }
 
-  sampleLaneInfo(x, y, heading, out) {
+  sampleLaneInfo(x, y, heading, out, cosHeading = undefined, sinHeading = undefined) {
     const gx = clamp(Math.floor(x / this.cellSize), 0, this.gridW - 1);
     const gy = clamp(Math.floor(y / this.cellSize), 0, this.gridH - 1);
     const i = this.idx(gx, gy);
@@ -551,7 +559,10 @@ export class CostMap {
     const cy = (gy + 0.5) * this.cellSize;
     const rx = -rdy;
     const ry = rdx;
-    const proj = Math.cos(heading) * rdx + Math.sin(heading) * rdy;
+    const proj =
+      cosHeading === undefined
+        ? Math.cos(heading) * rdx + Math.sin(heading) * rdy
+        : cosHeading * rdx + sinHeading * rdy;
     const desiredSign = proj >= 0 ? 1 : -1;
     const hw = this.roadHalfWidth[i];
     const signedOff = this.roadSignedOffset[i] + (x - cx) * rx + (y - cy) * ry;
