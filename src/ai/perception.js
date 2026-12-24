@@ -1,5 +1,6 @@
 import { clamp, polygonEdges, raySegmentIntersect, createRng, randn, wrapAngle, angleDiff } from '../core/math.js';
 import { getObbCorners } from '../core/math.js';
+import { RULE_GEOMETRY } from '../core/presets.js';
 
 export class HumanPerception {
   constructor(costmap, seed = 42) {
@@ -11,6 +12,7 @@ export class HumanPerception {
     this.rearRange = 12;
     this.history = []; // ring buffer of { t, vehicles: Map<id, snapshot> }
     this.noiseState = new Map(); // id -> { dx, dy, dv } OU noise state
+    this.stationaryMemory = new Map(); // id -> { anchorX, anchorY, dur, lastSeenT }
     this.lastPolygon = [];
     this.lastPhantoms = [];
     this.lastPerceived = [];
@@ -23,6 +25,7 @@ export class HumanPerception {
     this.rng = createRng(seed);
     this.history = [];
     this.noiseState.clear();
+    this.stationaryMemory.clear();
     this.lastPolygon = [];
     this.lastPhantoms = [];
     this.lastPerceived = [];
@@ -162,14 +165,13 @@ export class HumanPerception {
             x: v.x,
             y: v.y,
             theta: v.theta,
-            v: v.isStalled ? 0 : v.v,
-            vx: v.isStalled ? 0 : v.v * Math.cos(v.theta),
-            vy: v.isStalled ? 0 : v.v * Math.sin(v.theta),
+            v: v.v,
+            vx: v.v * Math.cos(v.theta),
+            vy: v.v * Math.sin(v.theta),
             length: v.length || 4.4,
             width: v.width || 1.9,
             circleOffset: v.circleOffset !== undefined ? v.circleOffset : 1.15,
             circleRadius: v.circleRadius !== undefined ? v.circleRadius : 1.0,
-            isStalled: Boolean(v.isStalled),
             isPhantom: false,
             turnSignal: v.turnSignal || 0,
             dist,
@@ -208,7 +210,7 @@ export class HumanPerception {
     const addWithNoise = (snap, applyNoise) => {
       if (seenIds.has(snap.id)) return;
       seenIds.add(snap.id);
-      if (!applyNoise || noiseLevel <= 0.005 || snap.isStalled) {
+      if (!applyNoise || noiseLevel <= 0.005 || snap.v < 0.08) {
         perceived.push({ ...snap });
         return;
       }
@@ -243,6 +245,33 @@ export class HumanPerception {
     }
     for (const [_id, snap] of delayedSnap) {
       addWithNoise(snap, true);
+    }
+
+    // 3b. Update per-agent private stationary observation memory (no simulator isStalled oracle!)
+    const statSpeed = RULE_GEOMETRY.stationarySpeedThresh;
+    const statMove = RULE_GEOMETRY.stationaryMoveThresh;
+    const stepDt = Math.max(dt, 0);
+    for (let i = 0; i < perceived.length; i++) {
+      const item = perceived[i];
+      if (item.v < statSpeed) {
+        let mem = this.stationaryMemory.get(item.id);
+        if (!mem || Math.hypot(item.x - mem.anchorX, item.y - mem.anchorY) > statMove) {
+          mem = { anchorX: item.x, anchorY: item.y, dur: 0, lastSeenT: simTime };
+          this.stationaryMemory.set(item.id, mem);
+        } else {
+          mem.dur += stepDt;
+          mem.lastSeenT = simTime;
+        }
+        item.observedStationarySec = mem.dur;
+      } else {
+        this.stationaryMemory.delete(item.id);
+        item.observedStationarySec = 0;
+      }
+    }
+    for (const [id, mem] of this.stationaryMemory) {
+      if (!seenIds.has(id) && simTime - mem.lastSeenT > 1.0) {
+        this.stationaryMemory.delete(id);
+      }
     }
 
     // 4. Detect blind-corner building occlusions -> Phantom risk emitters

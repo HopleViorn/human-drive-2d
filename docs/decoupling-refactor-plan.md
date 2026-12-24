@@ -254,11 +254,11 @@ export const RULE_GEOMETRY = Object.freeze({
 ## 6. 进度清单与验证命令
 
 ### 进度 Checklist
-- [ ] **Track 0**：`src/core/presets.js` 新增 `RULE_GEOMETRY`
-- [ ] **Phase 1 / Track A**：去 `redLightWaitSet`、去 `isStalled` 透传、`stationaryMemory`、`<6m` 盲区雷达、去全局时钟/ID/朝向偏置、去模块级可变 scratch
-- [ ] **Phase 2 / Track B**：`CostMap` N 车道抽象、`src/ai/laneChange.js`、解除 `yieldSpeedNotLane` 与 `1e` 冲突、DSF 平滑并行过渡
-- [ ] **Phase 3 / Track C & D**：`junctionGuides` 纯几何、`trafficLights` 斜交支持、`stopDirective`+`obstaclePriorities` 单一真相源、消除 `mppi` 18.0 特判、实时 `stopPoint` 护盾、Worker 全状态序列化
-- [ ] **最终合入**：将 `tests/decoupling.spec.mjs` 全部转绿（并可按需并入常规 `npm test`）
+- [x] **Track 0**：`src/core/presets.js` 新增 `RULE_GEOMETRY`
+- [x] **Phase 1 / Track A**：去 `redLightWaitSet`、去 `isStalled` 透传、`stationaryMemory`、`<6m` 盲区雷达、去全局时钟/ID/朝向偏置、去模块级可变 scratch
+- [x] **Phase 2 / Track B**：`CostMap` N 车道抽象、`src/ai/laneChange.js`、解除 `yieldSpeedNotLane` 与 `1e` 冲突、DSF 平滑并行过渡
+- [x] **Phase 3 / Track C & D**：`junctionGuides` 纯几何、`trafficLights` 斜交支持、`stopDirective`+`obstaclePriorities` 单一真相源、消除 `mppi` 18.0 特判、实时 `stopPoint` 护盾、Worker 全状态序列化
+- [x] **最终合入**：将 `tests/decoupling.spec.mjs` 全部转绿（并可按需并入常规 `npm test`）
 
 ### 验证命令
 ```bash

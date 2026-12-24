@@ -1,5 +1,11 @@
 import { clamp, pointInPolygon, polygonEdges } from '../core/math.js';
 
+export function getLaneCenterOffset(laneIndex, desiredSign, halfWidth, laneCount) {
+  const count = Math.max(1, laneCount || 1);
+  const idx = clamp(laneIndex, 0, count - 1);
+  return desiredSign * ((idx + 0.5) / count) * halfWidth;
+}
+
 function allocArray(Ctor, len, useShared) {
   if (useShared && typeof SharedArrayBuffer !== 'undefined') {
     return new Ctor(new SharedArrayBuffer(len * Ctor.BYTES_PER_ELEMENT));
@@ -39,7 +45,6 @@ export class CostMap {
       this.islands = d.islands || [];
       this.roundabouts = d.roundabouts || [];
       this.junctions = d.junctions || [];
-      this._junctionResolver = null;
 
       this.occlusionSegments = d.occlusionSegments || [];
       this.buildingBodies = d.buildingBodies || [];
@@ -79,7 +84,6 @@ export class CostMap {
     this.islands = scenario.islands || [];
     this.roundabouts = scenario.roundabouts || [];
     this.junctions = scenario.junctions || [];
-    this._junctionResolver = null;
 
     this.occlusionSegments = [];
     this.buildingBodies = [];
@@ -517,17 +521,24 @@ export class CostMap {
       if (alignFade > 0.01) {
         const desiredSign = proj >= 0 ? 1 : -1;
         const hw = this.roadHalfWidth[i];
+        const lpd = Math.max(1, this.roadLanesPerDir[i] || 1);
         let dirCost = 0;
 
-        if (this.roadLanesPerDir[i] >= 2) {
-          // 4-lane boulevard: two legal same-direction lane centers
-          const c1 = desiredSign * hw * 0.25;
-          const c2 = desiredSign * hw * 0.75;
-          const err = Math.min(Math.abs(signedOff - c1), Math.abs(signedOff - c2));
+        if (lpd >= 2) {
+          const laneWidth = hw / lpd;
+          const absSide = signedOff * desiredSign;
+          const idx = clamp(Math.floor(absSide / laneWidth), 0, lpd - 1);
+          const center = desiredSign * (idx + 0.5) * laneWidth;
+          const err = Math.abs(signedOff - center);
           dirCost = Math.min(16.0, 2.6 * err * err);
-          // Mild ripple on dashed white separator between same-direction lanes
-          if (signedOff * desiredSign > 0 && Math.abs(Math.abs(signedOff) - hw * 0.5) < 0.52) {
-            dirCost += 3.2;
+          // Mild ripple on dashed white separators between same-direction lanes
+          if (absSide > 0) {
+            for (let k = 1; k < lpd; k++) {
+              if (Math.abs(absSide - k * laneWidth) < 0.52) {
+                dirCost += 3.2;
+                break;
+              }
+            }
           }
         } else {
           const desiredOff = desiredSign * hw * 0.5;
@@ -565,16 +576,13 @@ export class CostMap {
         : cosHeading * rdx + sinHeading * rdy;
     const desiredSign = proj >= 0 ? 1 : -1;
     const hw = this.roadHalfWidth[i];
-    const signedOff = this.roadSignedOffset[i] + (x - cx) * rx + (y - cy) * ry;
-    const lpd = this.roadLanesPerDir[i];
-    const innerOff = desiredSign * hw * 0.25;
-    const outerOff = desiredSign * hw * 0.75;
-    let targetOff;
-    if (lpd >= 2) {
-      targetOff = Math.abs(signedOff - innerOff) <= Math.abs(signedOff - outerOff) ? innerOff : outerOff;
-    } else {
-      targetOff = desiredSign * hw * 0.5;
-    }
+    const signedOff = this.roadSignedOffset[i] + (x - cx) * -rdy + (y - cy) * rdx;
+    const lpd = Math.max(1, this.roadLanesPerDir[i] || 1);
+    const laneWidth = hw / lpd;
+    const laneIndex = clamp(Math.floor((signedOff * desiredSign) / laneWidth), 0, lpd - 1);
+    const targetOff = getLaneCenterOffset(laneIndex, desiredSign, hw, lpd);
+    const innerOff = getLaneCenterOffset(0, desiredSign, hw, lpd);
+    const outerOff = getLaneCenterOffset(lpd - 1, desiredSign, hw, lpd);
 
     out.onRoad = true;
     out.dirX = rdx * desiredSign;
@@ -582,6 +590,9 @@ export class CostMap {
     out.absProj = Math.abs(proj);
     out.signedOff = signedOff;
     out.halfWidth = hw;
+    out.laneCount = lpd;
+    out.laneWidth = laneWidth;
+    out.laneIndex = laneIndex;
     out.lanesPerDir = lpd;
     out.desiredSign = desiredSign;
     out.isSolid = this.roadIsSolid[i] === 1;
@@ -647,14 +658,10 @@ export class CostMap {
     const signedSide = signedOff * desiredSign;
     if (signedSide < -0.45) return factor * 8.5; // Strongly discourage wrong-way macro routing
     const hw = this.roadHalfWidth[i];
-    let err;
-    if (this.roadLanesPerDir[i] >= 2) {
-      const c1 = desiredSign * hw * 0.25;
-      const c2 = desiredSign * hw * 0.75;
-      err = Math.min(Math.abs(signedOff - c1), Math.abs(signedOff - c2));
-    } else {
-      err = Math.abs(signedOff - desiredSign * hw * 0.5);
-    }
+    const lpd = Math.max(1, this.roadLanesPerDir[i] || 1);
+    const laneWidth = hw / lpd;
+    const idx = clamp(Math.floor(signedSide / laneWidth), 0, lpd - 1);
+    const err = Math.abs(signedOff - desiredSign * (idx + 0.5) * laneWidth);
     return factor * (1.0 + Math.min(0.28, 0.14 * err * err));
   }
 

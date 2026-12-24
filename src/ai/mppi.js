@@ -1,5 +1,6 @@
 import { clamp, createRng, randn, angleDiff } from '../core/math.js';
-import { VEHICLE_PARAMS } from '../core/presets.js';
+import { VEHICLE_PARAMS, RULE_GEOMETRY } from '../core/presets.js';
+import { getLaneCenterOffset } from '../map/costmap.js';
 import {
   isPointInJunctionBox,
   queryTurnGuide,
@@ -43,6 +44,9 @@ export class MPPIPlanner {
       absProj: 0,
       signedOff: 0,
       halfWidth: 5.7,
+      laneCount: 1,
+      laneWidth: 5.7,
+      laneIndex: 0,
       lanesPerDir: 1,
       desiredSign: 1,
       isSolid: false,
@@ -107,10 +111,15 @@ export class MPPIPlanner {
     const brakeOverride = opts.brakeOverride !== undefined ? opts.brakeOverride : null;
     const latMode = opts.latMode || 'keep';
     const latOffset = opts.latOffset || 0;
+    const explicitTargetOff = opts.targetOff !== undefined ? opts.targetOff : null;
     const useUndir = Boolean(opts.useUndir);
     const pullOut = Boolean(opts.pullOut);
     const turnGuide = opts.turnGuide || null;
     const ruleCtx = opts.ruleCtx || null;
+    const laneDirective = opts.laneDirective || null;
+    const borrowMode = Boolean(laneDirective && laneDirective.useUndirectedFlow);
+    const effUseUndir = useUndir || borrowMode;
+    const effSpeedScale = borrowMode ? Math.min(speedScale, 0.78) : speedScale;
     const targetSpeed = driverParams.targetSpeed;
     const maxLatAccel = driverParams.maxLatAccel || 3.5;
     const ruleW = driverParams.ruleWeight;
@@ -119,12 +128,23 @@ export class MPPIPlanner {
     const guideOut = this._guideOut;
     const guidePt = this._guidePt;
     let sTraveled = 0;
+    let startOnRoad = false;
+    let startRoadDirX = 0;
+    let startRoadDirY = 0;
+    if (hasLaneFn) {
+      costmap.sampleLaneInfo(ego.x, ego.y, ego.theta, laneInfo);
+      if (laneInfo.onRoad) {
+        startOnRoad = true;
+        startRoadDirX = laneInfo.dirX;
+        startRoadDirY = laneInfo.dirY;
+      }
+    }
 
     for (let t = 0; t < T; t++) {
       const cosT = Math.cos(s.theta);
       const sinT = Math.sin(s.theta);
       const lookL = clamp(2.8 + 0.52 * Math.max(0, s.v), 2.8, 6.8);
-      const g = flowField.sampleGradient(s.x + cosT * lookL, s.y + sinT * lookL, useUndir);
+      const g = flowField.sampleGradient(s.x + cosT * lookL, s.y + sinT * lookL, effUseUndir);
       let desiredTheta = Math.atan2(g.y, g.x);
       let deltaRef;
       let srCmd;
@@ -135,6 +155,10 @@ export class MPPIPlanner {
         costmap.sampleLaneInfo(s.x, s.y, s.theta, laneInfo, cosT, sinT);
         laneReady = laneInfo.onRoad;
       }
+      const sameStartRoad =
+        startOnRoad &&
+        laneReady &&
+        laneInfo.dirX * startRoadDirX + laneInfo.dirY * startRoadDirY > 0.72;
 
       let inGuideBox = Boolean(
         turnGuide &&
@@ -151,6 +175,7 @@ export class MPPIPlanner {
         }
       }
 
+      let seedTargetOff = null;
       if (inGuideBox) {
         const lookS = guideOut.s + clamp(3.2 + 0.42 * Math.max(0, s.v), 3.2, 6.2);
         sampleTurnGuideAtS(turnGuide, lookS, guidePt);
@@ -173,16 +198,22 @@ export class MPPIPlanner {
       ) {
         const ds = laneInfo.desiredSign;
         const hw = laneInfo.halfWidth;
+        const lpd = Math.max(1, laneInfo.laneCount || laneInfo.lanesPerDir || 1);
         let targetOff;
-        if (laneInfo.lanesPerDir >= 2) {
-          if (latMode === 'inner' || latMode === 'wideLeft') targetOff = laneInfo.innerOff;
-          else if (latMode === 'outer') targetOff = laneInfo.outerOff;
-          else if (ruleCtx && ruleCtx.holdCurrentLane && ruleCtx.desiredSign === laneInfo.desiredSign) {
+        if (sameStartRoad && explicitTargetOff !== null) {
+          targetOff = explicitTargetOff;
+        } else if (sameStartRoad && laneDirective && laneDirective.targetLaneOff !== null && latMode === 'keep') {
+          targetOff = laneDirective.targetLaneOff;
+        } else if (lpd >= 2) {
+          const curIdx = clamp(laneInfo.laneIndex || 0, 0, lpd - 1);
+          if (latMode === 'inner' || latMode === 'wideLeft') {
+            targetOff = getLaneCenterOffset(Math.max(0, curIdx - 1), ds, hw, lpd);
+          } else if (latMode === 'outer') {
+            targetOff = getLaneCenterOffset(Math.min(lpd - 1, curIdx + 1), ds, hw, lpd);
+          } else if (ruleCtx && ruleCtx.holdCurrentLane && sameStartRoad) {
             targetOff = ruleCtx.lockedLaneOff;
           } else {
-            targetOff = Math.abs(laneInfo.signedOff - laneInfo.innerOff) <= Math.abs(laneInfo.signedOff - laneInfo.outerOff)
-              ? laneInfo.innerOff
-              : laneInfo.outerOff;
+            targetOff = getLaneCenterOffset(curIdx, ds, hw, lpd);
           }
         } else {
           const centerOff = ds * hw * 0.5;
@@ -195,13 +226,14 @@ export class MPPIPlanner {
           const absRight = Math.min(hw - 1.75, Math.abs(targetOff) + 0.45);
           targetOff = ds * Math.max(Math.abs(targetOff), absRight);
         }
+        seedTargetOff = targetOff;
 
         // Critically-damped straight-road lane tracking (crisper lateral pull during authorized multi-lane change)
         eLat = (laneInfo.signedOff - targetOff) * ds;
         const laneTheta = Math.atan2(laneInfo.dirY, laneInfo.dirX);
         const ePsi = angleDiff(laneTheta, s.theta);
         const activeLaneChange =
-          laneInfo.lanesPerDir >= 2 && (latMode === 'inner' || latMode === 'outer');
+          lpd >= 2 && (explicitTargetOff !== null || latMode === 'inner' || latMode === 'outer' || (laneDirective && laneDirective.state === 'COMMITTED')) && Math.abs(eLat) > 0.35;
         const nearStop = Boolean(((activeStopLines && activeStopLines.length > 0) || (ruleCtx && ruleCtx.hasYieldStop)) && s.v < 5.5);
         const cteScale = nearStop ? clamp((s.v - 0.6) / 3.5, 0.12, 1.0) : 1.0;
         const kPsi = nearStop ? 1.65 : activeLaneChange ? 1.32 : 1.22;
@@ -218,15 +250,15 @@ export class MPPIPlanner {
         if (laneReady && laneInfo.absProj > 0.35) {
           const ds = laneInfo.desiredSign;
           const hw = laneInfo.halfWidth;
+          const lpd = Math.max(1, laneInfo.laneCount || laneInfo.lanesPerDir || 1);
           let targetOff;
-          if (laneInfo.lanesPerDir >= 2) {
-            if (latMode === 'inner' || latMode === 'wideLeft') targetOff = laneInfo.innerOff;
-            else if (latMode === 'outer') targetOff = laneInfo.outerOff;
-            else {
-              targetOff = Math.abs(laneInfo.signedOff - laneInfo.innerOff) <= Math.abs(laneInfo.signedOff - laneInfo.outerOff)
-                ? laneInfo.innerOff
-                : laneInfo.outerOff;
-            }
+          if (sameStartRoad && explicitTargetOff !== null) {
+            targetOff = explicitTargetOff;
+          } else if (lpd >= 2) {
+            const curIdx = clamp(laneInfo.laneIndex || 0, 0, lpd - 1);
+            if (latMode === 'inner' || latMode === 'wideLeft') targetOff = getLaneCenterOffset(Math.max(0, curIdx - 1), ds, hw, lpd);
+            else if (latMode === 'outer') targetOff = getLaneCenterOffset(Math.min(lpd - 1, curIdx + 1), ds, hw, lpd);
+            else targetOff = getLaneCenterOffset(curIdx, ds, hw, lpd);
           } else {
             const centerOff = ds * hw * 0.5;
             if (latMode === 'inner') targetOff = centerOff - ds * latOffset;
@@ -234,6 +266,7 @@ export class MPPIPlanner {
             else if (latMode === 'wideLeft') targetOff = -ds * hw * 0.5;
             else targetOff = centerOff;
           }
+          seedTargetOff = targetOff;
 
           eLat = (laneInfo.signedOff - targetOff) * ds;
           const laneTheta = Math.atan2(laneInfo.dirY, laneInfo.dirX);
@@ -248,13 +281,15 @@ export class MPPIPlanner {
           }
         }
 
+        const headErr = angleDiff(desiredTheta, s.theta);
+        const sharpTurn = pullOut || Math.abs(headErr) > 0.5;
         deltaRef = clamp(
-          angleDiff(desiredTheta, s.theta) * (pullOut ? 1.25 : 0.95),
+          headErr * (sharpTurn ? 1.25 : 0.95),
           -VEHICLE_PARAMS.maxSteer,
           VEHICLE_PARAMS.maxSteer
         );
         srCmd = clamp(
-          (deltaRef - s.delta) / (pullOut ? 0.24 : 0.38),
+          (deltaRef - s.delta) / (sharpTurn ? 0.24 : 0.38),
           -VEHICLE_PARAMS.maxSteerRate,
           VEHICLE_PARAMS.maxSteerRate
         );
@@ -266,7 +301,7 @@ export class MPPIPlanner {
       } else {
         const curv = Math.abs(Math.tan(deltaRef)) / s.wheelbase;
         const vCurv = Math.sqrt(maxLatAccel / Math.max(curv, 0.01));
-        let vRef = Math.min(targetSpeed * speedScale, vCurv);
+        let vRef = Math.min(targetSpeed * effSpeedScale, vCurv);
 
         if (ruleW >= 0.55 && activeStopLines && activeStopLines.length > 0) {
           for (let i = 0; i < activeStopLines.length; i++) {
@@ -277,7 +312,7 @@ export class MPPIPlanner {
             if (lat > sl.halfWidth + 1.4) continue;
             const sLine = dx * sl.nx + dy * sl.ny;
             if (sLine < 0.5) {
-              const distToStop = -2.35 - sLine;
+              const distToStop = -(RULE_GEOMETRY.stopLineBuffer + 0.15) - sLine;
               if (distToStop <= 0.15) {
                 vRef = 0;
               } else {
@@ -299,11 +334,8 @@ export class MPPIPlanner {
         }
 
         if (preparedObs && preparedObs.length > 0) {
-          const changingLane =
-            (latMode === 'inner' || latMode === 'outer') &&
-            laneReady &&
-            laneInfo.lanesPerDir >= 2 &&
-            Math.abs(eLat) > 1.2;
+          const lpd = Math.max(1, laneInfo.laneCount || laneInfo.lanesPerDir || 1);
+          const headingToDiffLane = laneReady && lpd >= 2 && seedTargetOff !== null && Math.abs(eLat) > 1.2;
           const tNow = t * dt;
           for (let i = 0; i < preparedObs.length; i++) {
             const o = preparedObs[i];
@@ -316,7 +348,7 @@ export class MPPIPlanner {
             const lat = -dx * sinT + dy * cosT;
             if (o.isSameDir) {
               if (along > 0.5 && along < 24.0 && Math.abs(lat) < 2.02) {
-                if (changingLane && along > 6.0) continue;
+                if (headingToDiffLane && along > 5.0) continue;
                 const vLeadSafe = Math.max(0, o.v + (along - 4.4 - 2.6) / 1.25);
                 if (vLeadSafe < vRef) vRef = vLeadSafe;
               }
@@ -351,29 +383,42 @@ export class MPPIPlanner {
     }
   }
 
-  seedConstantCandidate(k, egoDelta, accel, targetDelta) {
+  seedConstantCandidate(k, egoDelta, accel, targetDelta, waitForSteer = false) {
     const base = k * this.T;
     let curDelta = egoDelta;
     for (let t = 0; t < this.T; t++) {
-      this.candAccel[base + t] = accel;
+      this.candAccel[base + t] =
+        waitForSteer && accel !== 0 && Math.abs(targetDelta - curDelta) > 0.35 ? 0.0 : accel;
       const sr = clamp((targetDelta - curDelta) / 0.36, -VEHICLE_PARAMS.maxSteerRate, VEHICLE_PARAMS.maxSteerRate);
       this.candSteer[base + t] = sr;
       curDelta = clamp(curDelta + sr * this.dt, -VEHICLE_PARAMS.maxSteer, VEHICLE_PARAMS.maxSteer);
     }
   }
 
-  seedStructuredCandidates(ego, flowField, costmap, preparedObs, activeStopLines, driverParams, allowReverse, localTarget, allowOncomingBorrow, turnGuide = null, ruleCtx = null) {
+  seedStructuredCandidates(ego, flowField, costmap, preparedObs, activeStopLines, driverParams, allowReverse, localTarget, allowOncomingBorrow, turnGuide = null, ruleCtx = null, laneDirective = null) {
     const egoDelta = ego.delta;
-    const allowLaneChange = !ruleCtx || ruleCtx.allowSameDirLaneChange || !ruleCtx.holdCurrentLane;
+    const allowLaneChange = laneDirective
+      ? laneDirective.state === 'COMMITTED' || laneDirective.state === 'PREPARE' || laneDirective.allowLaneDeviation
+      : !ruleCtx || ruleCtx.allowSameDirLaneChange || !ruleCtx.holdCurrentLane;
+    const dirTargetOff = laneDirective && laneDirective.targetLaneOff !== null ? laneDirective.targetLaneOff : null;
+    const egoLane = this._laneInfo;
+    const hasLaneFn = Boolean(costmap && costmap.sampleLaneInfo);
+    if (hasLaneFn) costmap.sampleLaneInfo(ego.x, ego.y, ego.theta, egoLane);
+    else egoLane.onRoad = false;
+    const isMulti = egoLane.onRoad && Math.max(1, egoLane.laneCount || egoLane.lanesPerDir || 1) >= 2;
+    const lpd = isMulti ? Math.max(1, egoLane.laneCount || egoLane.lanesPerDir || 1) : 1;
+    const curIdx = isMulti ? clamp(egoLane.laneIndex || 0, 0, lpd - 1) : 0;
+    const leftAdjOff = isMulti ? getLaneCenterOffset(Math.max(0, curIdx - 1), egoLane.desiredSign, egoLane.halfWidth, lpd) : null;
+    const rightAdjOff = isMulti ? getLaneCenterOffset(Math.min(lpd - 1, curIdx + 1), egoLane.desiredSign, egoLane.halfWidth, lpd) : null;
 
     // 0-7: Informed closed-loop Ackermann rollouts following FlowField + Lane + TurnGuide + Traffic Lights + Rules + IDM
-    this.rolloutGuidedSeed(0, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, { latMode: 'keep', speedScale: 1.0, turnGuide, ruleCtx });
-    this.rolloutGuidedSeed(1, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, { latMode: 'keep', speedScale: 0.72, turnGuide, ruleCtx });
-    this.rolloutGuidedSeed(2, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, { latMode: 'keep', brakeOverride: -2.4, turnGuide, ruleCtx });
-    this.rolloutGuidedSeed(3, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, { latMode: 'keep', brakeOverride: -5.6, turnGuide, ruleCtx });
-    if (allowLaneChange) {
-      this.rolloutGuidedSeed(4, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, { latMode: 'inner', latOffset: 2.6, speedScale: 0.95, turnGuide, ruleCtx });
-      this.rolloutGuidedSeed(5, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, { latMode: 'outer', latOffset: 1.6, speedScale: 0.95, turnGuide, ruleCtx });
+    this.rolloutGuidedSeed(0, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, { latMode: 'keep', targetOff: dirTargetOff, speedScale: 1.0, turnGuide, ruleCtx, laneDirective });
+    this.rolloutGuidedSeed(1, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, { latMode: 'keep', targetOff: dirTargetOff, speedScale: 0.72, turnGuide, ruleCtx, laneDirective });
+    this.rolloutGuidedSeed(2, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, { latMode: 'keep', targetOff: dirTargetOff, brakeOverride: -2.4, turnGuide, ruleCtx, laneDirective });
+    this.rolloutGuidedSeed(3, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, { latMode: 'keep', targetOff: dirTargetOff, brakeOverride: -5.6, turnGuide, ruleCtx, laneDirective });
+    if (allowLaneChange && isMulti) {
+      this.rolloutGuidedSeed(4, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, { latMode: 'keep', targetOff: laneDirective && laneDirective.state === 'COMMITTED' ? dirTargetOff : leftAdjOff, speedScale: 0.95, turnGuide, ruleCtx, laneDirective });
+      this.rolloutGuidedSeed(5, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, { latMode: 'keep', targetOff: rightAdjOff, speedScale: 0.95, turnGuide, ruleCtx, laneDirective });
     } else if (
       !allowReverse &&
       !localTarget &&
@@ -383,20 +428,20 @@ export class MPPIPlanner {
       !ruleCtx.hasYieldStop &&
       (!activeStopLines || activeStopLines.length === 0)
     ) {
-      this.seedConstantCandidate(4, egoDelta, 1.8, 0.55);
-      this.seedConstantCandidate(5, egoDelta, 1.8, -0.55);
+      this.seedConstantCandidate(4, egoDelta, 1.8, VEHICLE_PARAMS.maxSteer, ego.v < 1.2);
+      this.seedConstantCandidate(5, egoDelta, 1.8, -VEHICLE_PARAMS.maxSteer, ego.v < 1.2);
     } else {
-      this.rolloutGuidedSeed(4, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, { latMode: 'keep', speedScale: 0.35, maxAccelCap: 1.4, turnGuide, ruleCtx });
-      this.rolloutGuidedSeed(5, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, { latMode: 'yieldRight', brakeOverride: -3.4, turnGuide, ruleCtx });
+      this.rolloutGuidedSeed(4, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, { latMode: 'keep', targetOff: dirTargetOff, speedScale: 0.35, maxAccelCap: 1.4, turnGuide, ruleCtx, laneDirective });
+      this.rolloutGuidedSeed(5, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, { latMode: 'yieldRight', brakeOverride: -3.4, turnGuide, ruleCtx, laneDirective });
     }
     if (allowOncomingBorrow) {
-      this.rolloutGuidedSeed(6, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, { latMode: 'wideLeft', latOffset: 5.5, speedScale: 0.80, maxAccelCap: 2.2, useUndir: true, pullOut: true, turnGuide, ruleCtx });
-    } else if (ruleCtx && ruleCtx.isMultiLane && ruleCtx.stalledInOwnLane && ruleCtx.allowSameDirLaneChange) {
-      this.rolloutGuidedSeed(6, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, { latMode: 'inner', speedScale: 0.62, maxAccelCap: 1.9, turnGuide, ruleCtx });
+      this.rolloutGuidedSeed(6, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, { latMode: 'wideLeft', latOffset: 5.5, speedScale: 0.80, maxAccelCap: 2.2, useUndir: true, pullOut: true, turnGuide, ruleCtx, laneDirective });
+    } else if (isMulti && laneDirective && laneDirective.blockageAhead && laneDirective.state === 'COMMITTED') {
+      this.rolloutGuidedSeed(6, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, { latMode: 'keep', targetOff: dirTargetOff, speedScale: 0.65, maxAccelCap: 1.9, turnGuide, ruleCtx, laneDirective });
     } else {
-      this.rolloutGuidedSeed(6, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, { latMode: 'keep', speedScale: 0.50, turnGuide, ruleCtx });
+      this.rolloutGuidedSeed(6, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, { latMode: 'keep', targetOff: dirTargetOff, speedScale: 0.50, turnGuide, ruleCtx, laneDirective });
     }
-    this.rolloutGuidedSeed(7, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, { latMode: 'keep', speedScale: 1.06, maxAccelCap: 3.2, turnGuide, ruleCtx });
+    this.rolloutGuidedSeed(7, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, { latMode: 'keep', targetOff: dirTargetOff, speedScale: 1.06, maxAccelCap: 3.2, turnGuide, ruleCtx, laneDirective });
 
     // 8: Guided Hybrid A* recovery arc (if active), S-curve pull-out (only if borrow allowed), else gentle in-lane brake
     if (localTarget) {
@@ -417,7 +462,7 @@ export class MPPIPlanner {
         -VEHICLE_PARAMS.maxSteer,
         VEHICLE_PARAMS.maxSteer
       );
-      this.seedConstantCandidate(8, egoDelta, allowReverse ? -1.7 : 2.0, guidedDelta);
+      this.seedConstantCandidate(8, egoDelta, allowReverse ? -1.7 : 2.0, guidedDelta, Math.abs(ego.v) < 1.2);
     } else if (allowOncomingBorrow) {
       const base8 = 8 * this.T;
       let curDelta = egoDelta;
@@ -438,16 +483,17 @@ export class MPPIPlanner {
       !ruleCtx.hasYieldStop &&
       (!activeStopLines || activeStopLines.length === 0)
     ) {
-      this.seedConstantCandidate(8, egoDelta, 1.8, -0.56);
+      this.seedConstantCandidate(8, egoDelta, 1.8, -VEHICLE_PARAMS.maxSteer, ego.v < 1.2);
     } else {
       this.rolloutGuidedSeed(8, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, { latMode: 'keep', brakeOverride: -1.4, turnGuide, ruleCtx });
     }
 
     // 9: Warm-start smooth hold (or Reverse-Left if reverse cusp active)
     if (allowReverse) {
-      this.seedConstantCandidate(9, egoDelta, -1.6, -0.54);
-      this.seedConstantCandidate(10, egoDelta, -1.6, 0.0);
-      this.seedConstantCandidate(11, egoDelta, -1.6, 0.54);
+      const revWait = Math.abs(ego.v) < 1.2;
+      this.seedConstantCandidate(9, egoDelta, -1.6, -VEHICLE_PARAMS.maxSteer, revWait);
+      this.seedConstantCandidate(10, egoDelta, -1.6, 0.0, revWait);
+      this.seedConstantCandidate(11, egoDelta, -1.6, VEHICLE_PARAMS.maxSteer, revWait);
     } else {
       const base9 = 9 * this.T;
       for (let t = 0; t < this.T; t++) {
@@ -464,7 +510,7 @@ export class MPPIPlanner {
         !ruleCtx.hasYieldStop &&
         (!activeStopLines || activeStopLines.length === 0)
       ) {
-        this.seedConstantCandidate(10, egoDelta, 1.8, 0.56);
+        this.seedConstantCandidate(10, egoDelta, 1.8, VEHICLE_PARAMS.maxSteer, ego.v < 1.2);
       } else {
         this.rolloutGuidedSeed(10, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, { latMode: 'keep', brakeOverride: -4.2, turnGuide, ruleCtx });
       }
@@ -489,7 +535,7 @@ export class MPPIPlanner {
     }
   }
 
-  evaluateSequence(ego, accelArr, steerArr, offset, flowField, costmap, preparedObs, driverParams, outX, outY, outOffset, startDist, allowReverse, localTarget, patienceRelief = 0, activeStopLines = null, allowOncomingBorrow = false, trafficLights = null, turnGuide = null, ruleCtx = null) {
+  evaluateSequence(ego, accelArr, steerArr, offset, flowField, costmap, preparedObs, driverParams, outX, outY, outOffset, startDist, allowReverse, localTarget, patienceRelief = 0, activeStopLines = null, allowOncomingBorrow = false, trafficLights = null, turnGuide = null, ruleCtx = null, laneDirective = null) {
     const s = this._state;
     s.x = ego.x;
     s.y = ego.y;
@@ -524,6 +570,7 @@ export class MPPIPlanner {
 
     const useLocalTarget = Boolean(localTarget);
     const localStartDist = useLocalTarget ? Math.hypot(ego.x - localTarget.x, ego.y - localTarget.y) : 0;
+    let minLocalDist = localStartDist;
     const useTurnGuide = Boolean(turnGuide && !allowOncomingBorrow && !useLocalTarget && !allowReverse);
     let needTurnAround = false;
     if (!useLocalTarget && !allowReverse && !useTurnGuide) {
@@ -532,9 +579,22 @@ export class MPPIPlanner {
     }
     const atStopLine = Boolean(activeStopLines && activeStopLines.length > 0);
     const hasYieldStop = Boolean(ruleCtx && ruleCtx.hasYieldStop);
-    const clearSignal = useTurnGuide && !atStopLine && !hasYieldStop && ruleCtx &&
-      turnGuide.junction?.legs.length === 4 &&
-      (ruleCtx.greenApproach || (ruleCtx.isSignalizedJunction && ruleCtx.egoInConflictBox));
+    const laneHoldW = laneDirective
+      ? laneDirective.holdLaneWeight
+      : ruleCtx && ruleCtx.yieldSpeedNotLane
+        ? 1.0
+        : 0.0;
+    const allowLaneDev = laneDirective ? Boolean(laneDirective.allowLaneDeviation) : allowOncomingBorrow;
+    const committedLaneTarget =
+      laneDirective && laneDirective.state === 'COMMITTED' && laneDirective.targetLaneOff !== null
+        ? laneDirective.targetLaneOff
+        : null;
+    const holdTargetOff =
+      laneDirective && laneDirective.targetLaneOff !== null
+        ? laneDirective.targetLaneOff
+        : ruleCtx
+          ? ruleCtx.lockedLaneOff
+          : null;
     const laneInfo = this._laneInfo;
     const hasLaneFn = Boolean(costmap && costmap.sampleLaneInfo);
     const guideOut = this._guideOut;
@@ -551,6 +611,25 @@ export class MPPIPlanner {
     const recoveringWrongSide = Boolean(ruleCtx && (ruleCtx.egoInOpen || ruleCtx.alreadyInOncoming));
     const startWd = costmap.sampleWallDist(ego.x, ego.y);
     const hardWallThresh = useLocalTarget && startWd < 1.15 ? 0.68 : 0.85;
+    const escapingCurb =
+      !allowOncomingBorrow &&
+      !allowReverse &&
+      !useLocalTarget &&
+      ego.v < 2.5 &&
+      startWd < 2.2 &&
+      !atStopLine &&
+      !hasYieldStop;
+    let startOnRoad = false;
+    let startRoadDirX = 0;
+    let startRoadDirY = 0;
+    if (hasLaneFn) {
+      costmap.sampleLaneInfo(ego.x, ego.y, ego.theta, laneInfo);
+      if (laneInfo.onRoad) {
+        startOnRoad = true;
+        startRoadDirX = laneInfo.dirX;
+        startRoadDirY = laneInfo.dirY;
+      }
+    }
 
     for (let t = 0; t < T; t++) {
       const aCmd = accelArr[offset + t];
@@ -562,6 +641,10 @@ export class MPPIPlanner {
 
       outX[outOffset + t + 1] = s.x;
       outY[outOffset + t + 1] = s.y;
+      if (useLocalTarget && !allowReverse) {
+        const ldStep = Math.hypot(s.x - localTarget.x, s.y - localTarget.y);
+        if (ldStep < minLocalDist) minLocalDist = ldStep;
+      }
 
       const cosT = Math.cos(s.theta);
       const sinT = Math.sin(s.theta);
@@ -596,12 +679,24 @@ export class MPPIPlanner {
             }
           }
         }
+        let isCurbRecovery = false;
+        if (escapingCurb && !isActiveRightReturn && !isStuckRightReturn) {
+          if (hasLaneFn && !laneSampled) {
+            costmap.sampleLaneInfo(s.x, s.y, s.theta, laneInfo, cosT, sinT);
+            laneSampled = true;
+          }
+          if (!hasLaneFn || !laneInfo.onRoad || laneInfo.signedOff * laneInfo.desiredSign >= -0.15) {
+            isCurbRecovery = true;
+          }
+        }
         const rawSc = costmap.sampleSoftCost(s.x, s.y, s.theta, cosT, sinT);
         const sc = isActiveRightReturn
           ? Math.min(rawSc, 16.0)
           : isStuckRightReturn
             ? Math.min(rawSc, 20.0)
-            : rawSc;
+            : isCurbRecovery
+              ? Math.min(rawSc, 8.0)
+              : rawSc;
         cost += effRuleW * sc * (allowReverse ? 0.12 : 0.78);
         if (rawSc > 38.0 && wd > 1.8 && !isActiveRightReturn) borrowedLane = true;
       }
@@ -613,6 +708,9 @@ export class MPPIPlanner {
           laneSampled = true;
         }
         if (laneInfo.onRoad) {
+          const sameStartRoad =
+            startOnRoad &&
+            laneInfo.dirX * startRoadDirX + laneInfo.dirY * startRoadDirY > 0.72;
           if (laneInfo.absProj > 0.35) {
             const signedSide = laneInfo.signedOff * laneInfo.desiredSign;
             if (signedSide < -0.15) {
@@ -627,27 +725,25 @@ export class MPPIPlanner {
             }
           }
           if (
-            ruleCtx &&
-            ruleCtx.yieldSpeedNotLane &&
+            laneHoldW > 0.01 &&
+            holdTargetOff !== null &&
             laneInfo.absProj > 0.40 &&
-            laneInfo.desiredSign === ruleCtx.desiredSign
+            sameStartRoad
           ) {
-            let laneDrift = (laneInfo.signedOff - ruleCtx.lockedLaneOff) * laneInfo.desiredSign;
-            if (ruleCtx.yieldForOncomingIntruder && laneDrift > 0) {
+            let laneDrift = (laneInfo.signedOff - holdTargetOff) * laneInfo.desiredSign;
+            if (ruleCtx && ruleCtx.yieldForOncomingIntruder && laneDrift > 0) {
               laneDrift = Math.max(0, laneDrift - 0.55);
             }
-            cost += ruleW * (38.0 * Math.min(12.0, laneDrift * laneDrift) + 95.0 * (1.0 - laneInfo.absProj));
+            cost += ruleW * laneHoldW * (38.0 * Math.min(12.0, laneDrift * laneDrift) + 95.0 * (1.0 - laneInfo.absProj));
           }
           if (
-            ruleCtx &&
-            ruleCtx.preferredTurnLaneOff !== null &&
-            ruleCtx.allowSameDirLaneChange &&
-            !ruleCtx.egoInConflictBox &&
+            committedLaneTarget !== null &&
+            (!ruleCtx || !ruleCtx.egoInConflictBox) &&
             laneInfo.lanesPerDir >= 2 &&
-            laneInfo.desiredSign === ruleCtx.desiredSign
+            sameStartRoad
           ) {
-            const pErr = laneInfo.signedOff - ruleCtx.preferredTurnLaneOff;
-            cost += effRuleW * 1.8 * Math.min(9.0, pErr * pErr);
+            const pErr = laneInfo.signedOff - committedLaneTarget;
+            cost += effRuleW * 4.5 * Math.min(12.0, pErr * pErr);
           }
         }
       }
@@ -711,7 +807,7 @@ export class MPPIPlanner {
           laneInfo.absProj > 0.5 &&
           !(recoveringWrongSide && laneInfo.signedOff * laneInfo.desiredSign < 0.25)
         ) {
-          cost += effRuleW * 260.0 * (1.0 - laneInfo.absProj);
+          cost += effRuleW * (allowLaneDev ? 0.12 : 1.0) * 260.0 * (1.0 - laneInfo.absProj);
         }
       }
 
@@ -796,7 +892,8 @@ export class MPPIPlanner {
     // Terminal progress & alignment
     if (useLocalTarget) {
       const endDist = Math.hypot(s.x - localTarget.x, s.y - localTarget.y);
-      cost += (endDist - localStartDist) * 28.0;
+      const termDist = allowReverse ? endDist : Math.min(endDist, minLocalDist * 0.8 + endDist * 0.2);
+      cost += (termDist - localStartDist) * 28.0;
       if (localTarget.theta !== undefined) {
         cost += Math.abs(angleDiff(localTarget.theta, s.theta)) * 48.0;
       }
@@ -808,9 +905,9 @@ export class MPPIPlanner {
       cost += (endDist - startDist) * 26.0;
       if (startGuideS >= 0) {
         queryTurnGuide(turnGuide, s.x, s.y, guideOut);
-        if (guideOut.dist < 6.0 && guideOut.s > startGuideS) {
-          // Reward progress through an open exit even if a turn briefly climbs the global flow field.
-          const progressWeight = clearSignal && !hadCollision ? 18.0 : 3.5;
+        if (guideOut.dist < 6.0 && guideOut.s > startGuideS && !hadCollision) {
+          // Uniform guide arc-length progress across all junction topologies
+          const progressWeight = atStopLine || hasYieldStop ? 3.5 : 18.0;
           cost -= progressWeight * (guideOut.s - startGuideS);
         }
       }
@@ -842,6 +939,7 @@ export class MPPIPlanner {
     const planDt = opts.planDt !== undefined ? opts.planDt : 0.0667;
     const turnGuide = opts.turnGuide || null;
     const ruleCtx = opts.ruleCtx || null;
+    const laneDirective = opts.laneDirective || null;
 
     this.shiftWarmStart(planDt);
     const preparedObs = preparePredictedObstacles(allObstacles, patienceRelief, ego, costmap, ruleCtx);
@@ -856,7 +954,8 @@ export class MPPIPlanner {
       localTarget,
       allowOncomingBorrow,
       turnGuide,
-      ruleCtx
+      ruleCtx,
+      laneDirective
     );
     this.sampleColoredNoiseCandidates(1.50, 0.20);
 
@@ -891,7 +990,8 @@ export class MPPIPlanner {
         allowOncomingBorrow,
         trafficLights,
         turnGuide,
-        ruleCtx
+        ruleCtx,
+        laneDirective
       );
       this.costs[k] = res.cost;
       if (res.cost < minCost) {
@@ -963,7 +1063,8 @@ export class MPPIPlanner {
       allowOncomingBorrow,
       trafficLights,
       turnGuide,
-      ruleCtx
+      ruleCtx,
+      laneDirective
     );
 
     const useWeighted = !wEval.hadCollision && wEval.cost <= minCost * 1.12 + 60;

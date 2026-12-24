@@ -62,7 +62,6 @@ export function createDynamicBuffers(maxAgents, useShared) {
     res: makeBuf(Float32Array, cap * RES_STRIDE, useShared),
     traj: makeBuf(Float32Array, cap * TRAJ_STRIDE, useShared),
     trajLen: makeBuf(Uint8Array, cap, useShared),
-    redWait: makeBuf(Uint8Array, cap, useShared),
     stalled: makeBuf(Float32Array, MAX_STALLED * STALL_STRIDE, useShared),
   };
 }

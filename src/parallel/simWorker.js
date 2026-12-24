@@ -52,7 +52,6 @@ let vehicleProxies = [];
 let stalledProxies = [];
 const activeVehList = [];
 const activeStallList = [];
-const redWaitSet = new Set();
 const ownedAgents = new Map();
 let sortedOwned = [];
 
@@ -158,12 +157,55 @@ function handleRegisterFlowFields(msg, reply) {
 function exportAgents(slots) {
   return slots.map((slotIdx) => {
     const { id, idNum, controller } = ownedAgents.get(slotIdx);
-    const { flowField, mppi, perception, _aebBuf, _stallBuf, ...state } = controller;
+    const {
+      flowField,
+      mppi,
+      perception,
+      ruleRng,
+      laneChanger,
+      _ruleScratch,
+      _guideQ,
+      _junctionResolver,
+      _aebBuf,
+      _stallBuf,
+      _radarBuf,
+      _seenIdsBuf,
+      lastRuleCtx,
+      lastStopDirective,
+      lastLaneDirective,
+      arbiterState,
+      ...state
+    } = controller;
+    const serializedStop = lastStopDirective
+      ? {
+          ...lastStopDirective,
+          stopPoint: lastStopDirective.stopPoint ? { ...lastStopDirective.stopPoint } : null,
+          stopDir: lastStopDirective.stopDir ? { ...lastStopDirective.stopDir } : null,
+        }
+      : null;
+    const serializedRuleCtx = lastRuleCtx
+      ? {
+          ...lastRuleCtx,
+          stopDirective: serializedStop,
+          obstaclePriorities: lastRuleCtx.obstaclePriorities
+            ? Array.from(lastRuleCtx.obstaclePriorities.entries())
+            : null,
+        }
+      : null;
     return {
       slotIdx,
       id,
       idNum,
-      state,
+      state: {
+        ...state,
+        lastRuleCtx: serializedRuleCtx,
+        lastStopDirective: serializedStop,
+        lastLaneDirective: lastLaneDirective ? { ...lastLaneDirective } : null,
+      },
+      ruleRngState: ruleRng.getState(),
+      arbiterState: { ...arbiterState },
+      laneChangerState: laneChanger.getState(),
+      lastPlanTime: controller.lastPlanTime,
       flowFieldKey: flowFieldCacheKey(flowField.goalX, flowField.goalY, flowField.goalRadius),
       planner: {
         rngState: mppi.rng.getState(),
@@ -175,18 +217,50 @@ function exportAgents(slots) {
         lastSamples: mppi.lastSamples,
         lastMode: mppi.lastMode,
       },
-      perception: { history: perception.history, noiseState: perception.noiseState, rngState: perception.rng.getState() },
+      perception: {
+        history: perception.history,
+        noiseState: perception.noiseState,
+        stationaryMemory: Array.from(perception.stationaryMemory.entries()),
+        rngState: perception.rng.getState(),
+      },
     };
   });
 }
 
 function importAgents(agents) {
   for (const snapshot of agents) {
-    const { slotIdx, id, idNum, state, flowFieldKey, planner, perception } = snapshot;
+    const {
+      slotIdx,
+      id,
+      idNum,
+      state,
+      ruleRngState,
+      arbiterState,
+      laneChangerState,
+      lastPlanTime,
+      flowFieldKey,
+      planner,
+      perception,
+    } = snapshot;
     const vehicle = Object.assign(new Vehicle(), state.vehicle);
     const flowField = lookupFlowField(flowFieldKey, state.goal.x, state.goal.y, state.goal.radius);
     const controller = new AgentController({ ...state, vehicle, flowField, costmap });
-    Object.assign(controller, state, { vehicle });
+    const restoredRuleCtx = state.lastRuleCtx
+      ? {
+          ...state.lastRuleCtx,
+          obstaclePriorities: state.lastRuleCtx.obstaclePriorities
+            ? new Map(state.lastRuleCtx.obstaclePriorities)
+            : new Map(),
+        }
+      : null;
+    Object.assign(controller, state, {
+      vehicle,
+      lastRuleCtx: restoredRuleCtx,
+      lastPlanTime: lastPlanTime || 0,
+      arbiterState: { ...arbiterState },
+      ruleRng: createRng(ruleRngState),
+    });
+    controller.laneChanger.setState(laneChangerState);
     const { rngState, uAccel, uSteer, ...lastPlan } = planner;
     controller.mppi.rng = createRng(rngState);
     controller.mppi.uAccel.set(uAccel);
@@ -194,6 +268,7 @@ function importAgents(agents) {
     Object.assign(controller.mppi, lastPlan);
     controller.perception.history = perception.history;
     controller.perception.noiseState = perception.noiseState;
+    controller.perception.stationaryMemory = new Map(perception.stationaryMemory || []);
     controller.perception.rng = createRng(perception.rngState);
     ownedAgents.set(slotIdx, { slotIdx, id, idNum, controller });
   }
@@ -253,7 +328,13 @@ function applySyncOps(ops) {
         ctrl.stuckStartPos = null;
         ctrl.ruleWaitSec = 0;
         ctrl.lastRuleCtx = null;
+        ctrl.lastStopDirective = null;
+        ctrl.lastLaneDirective = null;
         ctrl.activeJunctionState = null;
+        ctrl.laneChanger.reset();
+        ctrl.arbiterState.standoffSec = 0;
+        ctrl.arbiterState.creepTimer = 0;
+        ctrl.arbiterState.backoffTimer = 0;
         ctrl.progressAnchor = { x: ctrl.vehicle.x, y: ctrl.vehicle.y, t: op.simTime || 0 };
         break;
       }
@@ -288,7 +369,15 @@ function applySyncOps(ops) {
         ctrl.hybridTimer = 0;
         ctrl.stuckStartPos = null;
         ctrl.lastRuleCtx = null;
+        ctrl.lastStopDirective = null;
+        ctrl.lastLaneDirective = null;
         ctrl.activeJunctionState = null;
+        ctrl.laneChanger.reset();
+        ctrl.ruleRng = createRng((op.mppiSeed !== undefined ? op.mppiSeed : ctrl.seed) + 313);
+        ctrl.arbiterState.standoffSec = 0;
+        ctrl.arbiterState.creepTimer = 0;
+        ctrl.arbiterState.backoffTimer = 0;
+        ctrl.arbiterState.creepThreshold = 0.25 + ctrl.ruleRng() * 0.75;
         ctrl.progressAnchor = { x: v.x, y: v.y, t: op.simTime || 0 };
         break;
       }
@@ -344,7 +433,6 @@ function handleStep(msg, reply) {
   if (!useShared) {
     buffers.inVeh.set(msg.inVeh);
     buffers.idNums.set(msg.idNums);
-    buffers.redWait.set(msg.redWait);
     if (stalledCount > 0 && msg.stalled) {
       buffers.stalled.set(msg.stalled);
     }
@@ -353,14 +441,12 @@ function handleStep(msg, reply) {
   const inVeh = buffers.inVeh;
   const outVeh = buffers.outVeh;
   const idNums = buffers.idNums;
-  const redWait = buffers.redWait;
   const stalledBuf = buffers.stalled;
   const resBuf = buffers.res;
   const trajBuf = buffers.traj;
   const trajLenBuf = buffers.trajLen;
 
   activeVehList.length = 0;
-  redWaitSet.clear();
   for (let i = 0; i < highWater; i++) {
     const flags = inVeh[i * VEH_STRIDE + 15];
     if (!(flags & FLAG_ACTIVE)) continue;
@@ -371,7 +457,6 @@ function handleStep(msg, reply) {
     proxy.isEgo = Boolean(flags & FLAG_EGO);
     proxy.isStalled = false;
     activeVehList.push(proxy);
-    if (redWait[i] === 1) redWaitSet.add(idStr);
   }
 
   activeStallList.length = 0;
@@ -395,11 +480,11 @@ function handleStep(msg, reply) {
   let planMsSum = 0;
   let inspectedOverlay = null;
 
+  const shieldOpts = { trafficLights, simTime };
   for (let i = 0; i < sortedOwned.length; i++) {
     const entry = sortedOwned[i];
     const slotIdx = entry.slotIdx;
     const ctrl = entry.controller;
-    ctrl.waitingAtRedLight = redWaitSet.has(entry.id);
 
     let plannedThisStep = false;
     let borrowedLane = false;
@@ -411,7 +496,6 @@ function handleStep(msg, reply) {
         holdAtGoal: isEgoHold,
         exportSamples: slotIdx === inspectedSlot,
         trafficLights,
-        redLightWaitSet: redWaitSet,
         spatialGrid,
       });
       plannedThisStep = true;
@@ -423,7 +507,7 @@ function handleStep(msg, reply) {
       }
     }
 
-    const wrongWay = ctrl.physicsStep(dt, costmap, activeVehList, activeStallList, spatialGrid);
+    const wrongWay = ctrl.physicsStep(dt, costmap, activeVehList, activeStallList, spatialGrid, shieldOpts);
 
     let outFlags = FLAG_ACTIVE;
     if (ctrl.isEgo) outFlags |= FLAG_EGO;

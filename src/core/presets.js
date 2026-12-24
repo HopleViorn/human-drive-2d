@@ -14,6 +14,14 @@ export const VEHICLE_PARAMS = Object.freeze({
   circleRadius: 1.0,
 });
 
+export const RULE_GEOMETRY = Object.freeze({
+  stopLineBuffer: 2.2,
+  blindSpotRadius: 6.0,
+  stationaryBlockSec: 1.2,
+  stationarySpeedThresh: 0.25,
+  stationaryMoveThresh: 0.35,
+});
+
 export const DRIVER_PRESETS = Object.freeze({
   cautious: {
     id: 'cautious',

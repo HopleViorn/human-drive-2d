@@ -1,3 +1,5 @@
+import { RULE_GEOMETRY } from '../core/presets.js';
+
 export const SIGNAL_CYCLE_SEC = 18.0;
 
 export class TrafficLightManager {
@@ -100,11 +102,12 @@ export class TrafficLightManager {
       if (lat > sl.halfWidth + 1.4) continue;
 
       const s = dx * sl.nx + dy * sl.ny;
-      if (s > -2.0) {
+      const stopBuf = RULE_GEOMETRY.stopLineBuffer;
+      if (s > -(stopBuf - 0.2)) {
         const base = sl.color === 'red' ? 1100.0 : 420.0;
-        total += ruleWeight * base * (1.0 + Math.max(0, s + 2.0) * 0.5);
+        total += ruleWeight * base * (1.0 + Math.max(0, s + (stopBuf - 0.2)) * 0.5);
       } else if (s > -18.5) {
-        const distToStop = Math.max(0, -2.1 - s);
+        const distToStop = Math.max(0, -(stopBuf - 0.1) - s);
         const vAllow = Math.sqrt(2.0 * 2.0 * distToStop);
         if (v > vAllow + 0.25) {
           const ex = v - (vAllow + 0.25);
@@ -148,6 +151,23 @@ export class TrafficLightManager {
       const edy = ego.y - light.y;
       if (edx * edx + edy * edy > 34 * 34) continue;
       const state = this.getLightState(light, simTime);
+      const apps = light.approaches;
+      if (apps && apps.length > 0) {
+        let bestDot = 0.55;
+        let bestApp = null;
+        for (let j = 0; j < apps.length; j++) {
+          const app = apps[j];
+          const dot = fx * app.nx + fy * app.ny;
+          if (dot > bestDot) {
+            bestDot = dot;
+            bestApp = app;
+          }
+        }
+        if (bestApp) {
+          return (bestApp.axis === 'ew' ? state.ew : state.ns) === 'green';
+        }
+        continue;
+      }
       if (Math.abs(fx) > 0.65 && state.ew === 'green') return true;
       if (Math.abs(fy) > 0.65 && state.ns === 'green') return true;
     }

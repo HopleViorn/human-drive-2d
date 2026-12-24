@@ -29,8 +29,7 @@ export class SimulationWorld {
 
     this.egoCooldown = 0;
     this.pairCooldowns = new Map();
-    this.redLightWaitSet = new Set();
-    this.prevRedLightSet = new Set();
+    this._prevRedStopIds = new Set();
 
     this.loadScenario(this.scenarioId, this.seed, this.requestedAgentCount);
   }
@@ -113,8 +112,7 @@ export class SimulationWorld {
     this.goalExitCursor = 0;
     this.egoCooldown = 0;
     this.pairCooldowns.clear();
-    this.redLightWaitSet.clear();
-    this.prevRedLightSet.clear();
+    this._prevRedStopIds.clear();
 
     this.stats = {
       elapsedSec: 0,
@@ -241,8 +239,7 @@ export class SimulationWorld {
   setTrafficLightsEnabled(enabled) {
     this.trafficLights.setEnabled(enabled);
     if (!enabled) {
-      this.redLightWaitSet.clear();
-      this.prevRedLightSet.clear();
+      this._prevRedStopIds.clear();
       for (const a of this.getAllAgents()) {
         a.waitingAtRedLight = false;
         a.activeStopLines = [];
@@ -407,61 +404,7 @@ export class SimulationWorld {
       }
     }
 
-    // 2b. Multi-car red-light queue propagation (3 fast passes so queues stay coherent)
-    if (this.trafficLights && this.trafficLights.enabled) {
-      const nextRedSet = new Set();
-      for (let i = 0; i < allAgents.length; i++) {
-        const a = allAgents[i];
-        const v = a.vehicle;
-        if (v.v < 2.2 && a.driverParams.ruleWeight >= 0.65) {
-          const sls = this.trafficLights.getActiveStopLinesForAgent(v, this.simTime);
-          if (sls.some((sl) => sl.color === 'red' && sl.s0 > -13.0)) {
-            nextRedSet.add(v.id);
-          }
-        }
-      }
-      for (let pass = 0; pass < 2; pass++) {
-        for (let i = 0; i < allAgents.length; i++) {
-          const a = allAgents[i];
-          const v = a.vehicle;
-          if (nextRedSet.has(v.id) || v.v >= 2.2 || a.driverParams.ruleWeight < 0.65) continue;
-          const fx = Math.cos(v.theta);
-          const fy = Math.sin(v.theta);
-          const nearby = this.spatialGrid.queryRadius(v.x, v.y, 13.0, this._queryBuf);
-          for (let j = 0; j < nearby.length; j++) {
-            const ov = nearby[j];
-            if (ov.id === v.id || !nextRedSet.has(ov.id)) continue;
-            const dx = ov.x - v.x;
-            const dy = ov.y - v.y;
-            const along = dx * fx + dy * fy;
-            const lat = Math.abs(-dx * fy + dy * fx);
-            const headingDot = fx * Math.cos(ov.theta) + fy * Math.sin(ov.theta);
-            if (along >= 1.5 && along <= 12.0 && lat < 2.15 && headingDot > 0.65) {
-              nextRedSet.add(v.id);
-              break;
-            }
-          }
-        }
-      }
-      for (let i = 0; i < allAgents.length; i++) {
-        const a = allAgents[i];
-        const id = a.vehicle.id;
-        if (nextRedSet.has(id)) {
-          a.waitingAtRedLight = true;
-          this.redLightWaitSet.add(id);
-          if (!this.prevRedLightSet.has(id)) {
-            this.stats.redLightStops++;
-            this.prevRedLightSet.add(id);
-          }
-        } else {
-          a.waitingAtRedLight = false;
-          this.redLightWaitSet.delete(id);
-          this.prevRedLightSet.delete(id);
-        }
-      }
-    }
-
-    // 3. Staggered unified planning across ALL agents (identical stack!)
+    // 2b. Staggered unified planning across ALL agents (each agent detects red-light queues locally!)
     const slot = this.frameCount % this.planInterval;
     const planDt = dt * this.planInterval;
     const inspectedId = this.getInspectedAgent().vehicle.id;
@@ -476,21 +419,17 @@ export class SimulationWorld {
         holdAtGoal: isEgoHold,
         exportSamples: agent.vehicle.id === inspectedId,
         trafficLights: this.trafficLights,
-        redLightWaitSet: this.redLightWaitSet,
         spatialGrid: this.spatialGrid,
       });
 
-      if (this.trafficLights && this.trafficLights.enabled && this.redLightWaitSet.has(agent.vehicle.id)) {
-        agent.waitingAtRedLight = true;
-      } else if (agent.waitingAtRedLight) {
-        if (!this.prevRedLightSet.has(agent.vehicle.id)) {
+      // Read-only telemetry tracking of per-agent red-light stops
+      if (agent.waitingAtRedLight) {
+        if (!this._prevRedStopIds.has(agent.vehicle.id)) {
           this.stats.redLightStops++;
-          this.prevRedLightSet.add(agent.vehicle.id);
+          this._prevRedStopIds.add(agent.vehicle.id);
         }
-        this.redLightWaitSet.add(agent.vehicle.id);
       } else {
-        this.redLightWaitSet.delete(agent.vehicle.id);
-        this.prevRedLightSet.delete(agent.vehicle.id);
+        this._prevRedStopIds.delete(agent.vehicle.id);
       }
 
       if (res.computeMs > 0) {
@@ -512,8 +451,9 @@ export class SimulationWorld {
     this.stats.hybridTriggers = this.egoController.hybridTriggers;
 
     // 4. Step 60Hz kinematics + unified AEB safety shield for ALL agents
+    const shieldOpts = { trafficLights: this.trafficLights, simTime: this.simTime };
     for (let i = 0; i < allAgents.length; i++) {
-      const wrongWay = allAgents[i].physicsStep(dt, this.costmap, allVehicles, this.stalledCars, this.spatialGrid);
+      const wrongWay = allAgents[i].physicsStep(dt, this.costmap, allVehicles, this.stalledCars, this.spatialGrid, shieldOpts);
       if (Math.abs(allAgents[i].vehicle.v) > 1.0) {
         this.stats.movingFrames++;
         if (wrongWay) this.stats.wrongWayFrames++;

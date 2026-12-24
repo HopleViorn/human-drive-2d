@@ -1,5 +1,10 @@
 import { clamp } from '../core/math.js';
-import { VEHICLE_PARAMS } from '../core/presets.js';
+import { VEHICLE_PARAMS, RULE_GEOMETRY } from '../core/presets.js';
+
+function smoothstep(edge0, edge1, x) {
+  const t = clamp((x - edge0) / (edge1 - edge0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
 
 function isInOpenZone(costmap, x, y) {
   if (!costmap || !costmap.isOpenZone) return false;
@@ -24,7 +29,7 @@ export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoS
       const dx = o.x - egoState.x;
       const dy = o.y - egoState.y;
       const d2 = dx * dx + dy * dy;
-      if (d2 <= 36 * 36) {
+      if (d2 <= 42 * 42) {
         const along = dx * egoFx + dy * egoFy;
         const effD2 = along < -4.5 ? d2 * 6.0 : d2;
         reals.push({ o, effD2 });
@@ -62,95 +67,67 @@ export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoS
     let isOncoming = false;
     let isCrossing = false;
     let isOncomingIntruder = false;
-    if (egoState && !o.isPhantom && !o.isStalled) {
+    let isStationary = Boolean(o.isStalled || o.v < RULE_GEOMETRY.stationarySpeedThresh);
+    if (egoState && !o.isPhantom) {
       const dx = o.x - egoState.x;
       const dy = o.y - egoState.y;
       const along = dx * egoFx + dy * egoFy;
       const rightDot = dx * egoRx + dy * egoRy;
       const cosRel = egoFx * cos + egoFy * sin;
       const headingDot = Math.abs(cosRel);
+      const mov = clamp(o.v / 1.0, 0, 1);
+      isStationary = o.v < RULE_GEOMETRY.stationarySpeedThresh && (o.observedStationarySec >= RULE_GEOMETRY.stationaryBlockSec || Boolean(o.isStalled));
       isCrossing = headingDot < 0.78;
       isOncoming = cosRel < -0.55;
-      const obsInOpen = isInOpenZone(costmap, o.x, o.y);
       isSameDir = cosRel > 0.72;
-      isParallelAdj = cosRel > 0.80 && Math.abs(rightDot) > 2.25;
       isRearFollower = isSameDir && along < -3.8 && Math.abs(rightDot) < 2.3;
+
+      // C1 smoothstep parallel-lane envelope transition (preserves stopped side-by-side queuing!)
+      const alignFactor = smoothstep(0.68, 0.88, cosRel);
+      const latFactor = smoothstep(1.90, 2.60, Math.abs(rightDot));
+      const parallelBlend = alignFactor * latFactor;
+      const targetLatMul = 0.48 + 0.18 * smoothstep(0.8, 2.0, o.v);
+      latMul = 1.0 + (targetLatMul - 1.0) * parallelBlend;
+      isParallelAdj = parallelBlend > 0.5;
+
+      const obsInOpen = isInOpenZone(costmap, o.x, o.y);
       isOncomingIntruder = Boolean(
-        isOncoming &&
+        !isStationary &&
+          isOncoming &&
           along > -1.0 &&
           Math.abs(rightDot) < 3.4 &&
           costmap &&
           costmap.isWrongWay(o.x, o.y, o.theta)
       );
 
-      if (isParallelAdj) {
-        // Confident parallel-lane comfort (including stopped side-by-side red-light queuing!)
-        latMul = o.v < 1.8 ? 0.48 : 0.66;
-      }
-
-      if (isOncoming && along > 0 && Math.abs(rightDot) < 5.0 && (obsInOpen || egoInOpen || (ruleCtx && !ruleCtx.allowOncomingBorrow))) {
+      if (!isStationary && isOncoming && along > 0 && Math.abs(rightDot) < 5.0 && (obsInOpen || egoInOpen || (ruleCtx && !ruleCtx.allowOncomingBorrow))) {
         if (o.v > 0.8 || egoState.v > 3.5) {
           headOnClosing = true;
         }
       }
 
-      if (ruleCtx && ruleCtx.egoApproachingRoundabout && ruleCtx.activeRoundabout) {
-        const rb = ruleCtx.activeRoundabout;
-        const dObs = Math.hypot(o.x - rb.x, o.y - rb.y);
-        if (dObs > rb.islandRadius - 0.5 && dObs < rb.outerRadius + 1.5) {
-          priorityMul = Math.max(priorityMul, 1.85);
-          extraFront = Math.max(extraFront, 2.2);
+      // Single source of truth: consume ruleCtx.obstaclePriorities directly when provided
+      if (ruleCtx && ruleCtx.obstaclePriorities) {
+        const pr = ruleCtx.obstaclePriorities.get(o.id);
+        if (pr) {
+          priorityMul = pr.priorityMul;
+          extraFront = pr.extraFront || 0;
         }
-      } else if (ruleCtx && ruleCtx.egoInRoundabout && ruleCtx.activeRoundabout) {
-        const rb = ruleCtx.activeRoundabout;
-        const dObs = Math.hypot(o.x - rb.x, o.y - rb.y);
-        if (dObs >= rb.outerRadius + 0.5) {
-          priorityMul = Math.min(priorityMul, 0.78);
-        }
-      }
-
-      if (ruleCtx && ruleCtx.egoInConflictBox && !obsInOpen) {
-        priorityMul = Math.min(priorityMul, 0.72);
-      }
-
-      if (o.v > 0.8) {
-        if (
-          ((egoState.delta || 0) < -0.14 || (ruleCtx && ruleCtx.turnType === 'left')) &&
-          isOncoming &&
-          along > 0 &&
-          along < 28 &&
-          o.v > 1.2 &&
-          o.turnSignal !== -1
-        ) {
-          // Left-turn yields to oncoming straight traffic
-          priorityMul = Math.max(priorityMul, 1.80);
-          extraFront = Math.max(extraFront, 2.0);
-        } else if (ruleCtx && ruleCtx.turnType === 'right' && isCrossing && obsInOpen && o.v > 1.0) {
-          // Right-turn yields to straight/circulating traffic inside junction
-          priorityMul = Math.max(priorityMul, 1.55);
-        } else if (
-          ((rightDot > 1.2 && along > -1.2 && isCrossing && !(ruleCtx && ruleCtx.egoAtGreenLight && !obsInOpen)) ||
-            (obsInOpen && !egoInOpen))
-        ) {
-          // Yield right-of-way to vehicle on our right or already inside the open junction
+      } else if (!isStationary && o.v > 0.8) {
+        // Minimal kinematic fallback for standalone DSF callers without evaluateTrafficRules
+        if (rightDot > 1.2 && along > -1.2 && isCrossing) {
+          priorityMul = Math.max(priorityMul, 1.48);
+        } else if (obsInOpen && !egoInOpen) {
           priorityMul = Math.max(priorityMul, 1.48);
         } else if (egoInOpen && !obsInOpen && o.v < 2.0) {
-          // Already inside junction; gently assert to break symmetric standoff
           priorityMul = Math.min(priorityMul, 0.80);
-        } else if (along > 0.5 && rightDot < -1.5 && isCrossing && egoState.v > o.v + 1.0 && !obsInOpen) {
-          priorityMul = Math.min(priorityMul, 0.92);
         }
       }
     }
 
-    const trimStoppedParallel = isParallelAdj && o.v < 1.2;
-    const baseFront = o.isStalled
-      ? 2.9
-      : trimStoppedParallel
-        ? 2.6
-        : !isSameDir && o.v < 0.8
-          ? 2.75 + 1.88 * o.v
-          : 3.6 + 0.82 * o.v;
+    const mov = clamp(o.v / 1.0, 0, 1);
+    const stoppedTrim = isParallelAdj ? 1.0 - clamp(o.v / 1.5, 0, 1) : 0;
+    const baseFront = 2.85 + mov * (0.75 + 0.82 * o.v) - stoppedTrim * 0.65;
     result[i] = {
       id: o.id,
       x: o.x,
@@ -161,7 +138,8 @@ export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoS
       vy: o.vy,
       circleOffset: o.circleOffset !== undefined ? o.circleOffset : VEHICLE_PARAMS.circleOffset,
       circleRadius: o.circleRadius !== undefined ? o.circleRadius : VEHICLE_PARAMS.circleRadius,
-      isStalled: o.isStalled,
+      isStalled: isStationary,
+      mov,
       isPhantom: o.isPhantom,
       isSameDir,
       isParallelAdj,
@@ -176,8 +154,8 @@ export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoS
       priorityMul,
       headOnClosing,
       lFront: (baseFront + extraFront) * relief,
-      lBack: (o.isStalled ? 2.7 : trimStoppedParallel ? 2.4 : 2.65 + 0.18 * o.v) * relief,
-      wLat: (o.isStalled ? 1.85 : 2.08 + 0.08 * o.v) * relief * latMul,
+      lBack: (2.65 + 0.18 * o.v - stoppedTrim * 0.25) * relief,
+      wLat: (1.90 + 0.18 * mov + 0.08 * o.v) * relief * latMul,
     };
   }
   return result;
@@ -282,12 +260,11 @@ export function evaluateDsfAtStep(
       dynamicRisk += pen;
       continue;
     }
-    const softThresh =
-      o.isParallelAdj && Math.abs(lat) > 2.30 && egoCos * o.cos + egoSin * o.sin > 0.75
-        ? o.v < 2.0
-          ? 0.68
-          : 0.92 * safetyScale
-        : 1.25 * safetyScale;
+    const parSoftFactor =
+      smoothstep(0.68, 0.85, egoCos * o.cos + egoSin * o.sin) *
+      smoothstep(2.0, 2.55, Math.abs(lat));
+    const targetParSoft = (o.v < 2.0 ? 0.68 : 0.92 * safetyScale);
+    const softThresh = 1.25 * safetyScale + (targetParSoft - 1.25 * safetyScale) * parSoftFactor;
     if (dMin < softThresh) {
       const p = softThresh - dMin;
       const pen = 520 * p * p * o.priorityMul;
@@ -335,7 +312,7 @@ export function evaluateDsfAtStep(
     const r2 = nx * nx + ny * ny;
     if (r2 < 6.8) {
       const speedFactor = 0.65 + 0.1 * egoPosV;
-      const gain = (o.isStalled ? 48.0 : 88.0) * o.priorityMul;
+      const gain = (48.0 + 40.0 * (o.mov !== undefined ? o.mov : (o.isStalled ? 0 : 1))) * o.priorityMul;
       const risk = gain * speedFactor * Math.exp(-1.05 * r2);
       totalCost += risk;
       dynamicRisk += risk;

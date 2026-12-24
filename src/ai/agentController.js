@@ -1,11 +1,12 @@
-import { clamp, angleDiff } from '../core/math.js';
-import { DRIVER_PRESETS, VEHICLE_PARAMS } from '../core/presets.js';
+import { clamp, angleDiff, createRng } from '../core/math.js';
+import { DRIVER_PRESETS, VEHICLE_PARAMS, RULE_GEOMETRY } from '../core/presets.js';
 import { getCachedFlowField } from '../map/flowfield.js';
-import { JunctionGuideResolver } from '../map/junctionGuides.js';
+import { JunctionGuideResolver, isPointInJunctionBox } from '../map/junctionGuides.js';
 import { HumanPerception } from './perception.js';
 import { MPPIPlanner } from './mppi.js';
 import { planHybridAStar } from './hybridAStar.js';
-import { evaluateTrafficRules } from './trafficRules.js';
+import { LaneChangeManager } from './laneChange.js';
+import { evaluateTrafficRules, createRuleScratch } from './trafficRules.js';
 
 export class AgentController {
   constructor(opts) {
@@ -39,7 +40,22 @@ export class AgentController {
     this.stuckTotalSec = 0;
     this.ruleWaitSec = 0;
     this.lastRuleCtx = null;
+    this.lastStopDirective = null;
+    this.lastLaneDirective = null;
     this.activeJunctionState = null;
+    this.lastPlanTime = 0;
+
+    this.ruleRng = createRng(this.seed + 313);
+    this.arbiterState = {
+      standoffSec: 0,
+      creepThreshold: 0.25 + this.ruleRng() * 0.75,
+      creepTimer: 0,
+      backoffTimer: 0,
+    };
+    this.laneChanger = new LaneChangeManager();
+    this._ruleScratch = createRuleScratch();
+    this._guideQ = { distSq: 0, dist: 0, tx: 1, ty: 0, s: 0 };
+    this._junctionResolver = null;
 
     this.mode = 'MPPI 巡航';
     this.lastPlanMs = 0;
@@ -47,6 +63,8 @@ export class AgentController {
     this.hybridTriggers = 0;
     this._aebBuf = [];
     this._stallBuf = [];
+    this._radarBuf = [];
+    this._seenIdsBuf = new Set();
     this.lastPerception = this.perception.update(
       0,
       1 / 60,
@@ -72,7 +90,13 @@ export class AgentController {
     this.hybridProgressAnchor = null;
     this.ruleWaitSec = 0;
     this.lastRuleCtx = null;
+    this.lastStopDirective = null;
+    this.lastLaneDirective = null;
     this.activeJunctionState = null;
+    this.laneChanger.reset();
+    this.arbiterState.standoffSec = 0;
+    this.arbiterState.creepTimer = 0;
+    this.arbiterState.backoffTimer = 0;
     this.progressAnchor = { x: this.vehicle.x, y: this.vehicle.y, t: simTime };
     return true;
   }
@@ -126,23 +150,57 @@ export class AgentController {
         ? Math.hypot(v.x - this.stuckStartPos.x, v.y - this.stuckStartPos.y)
         : 0;
 
+      let completedReverseCusp = false;
+      if (curWp && curWp.dir > 0) {
+        for (let i = 1; i < this.hybridCursor; i++) {
+          if (this.hybridPath[i].dir < 0) {
+            completedReverseCusp = true;
+            break;
+          }
+        }
+      }
       let earlyClear = false;
-      if (progressed >= 3.5 && curWp && curWp.dir > 0) {
+      if (curWp && curWp.dir > 0 && (progressed >= 3.5 || completedReverseCusp)) {
         const g = this.flowField.sampleGradient(v.x, v.y);
         const gAng = Math.atan2(g.y, g.x);
-        if (Math.abs(angleDiff(gAng, v.theta)) < 0.85) {
-          const fx = Math.cos(v.theta);
-          const fy = Math.sin(v.theta);
+        const fx = Math.cos(v.theta);
+        const fy = Math.sin(v.theta);
+        const curveAng = v.theta + v.delta * 0.6;
+        const clearForHandover =
+          progressed >= 3.5
+            ? Math.abs(angleDiff(gAng, v.theta)) < 0.85
+            : v.v > 0.35 &&
+              Math.abs(angleDiff(gAng, v.theta)) < 1.45 &&
+              costmap.sampleWallDist(v.x, v.y) >= 1.6 &&
+              costmap.sampleWallDist(v.x + Math.cos(curveAng) * 2.2, v.y + Math.sin(curveAng) * 2.2) >= 1.2;
+        if (clearForHandover) {
           let blockedAhead = false;
-          for (let i = 0; i < stalledCars.length; i++) {
-            const sc = stalledCars[i];
-            const dx = sc.x - v.x;
-            const dy = sc.y - v.y;
+          const blindR2 = RULE_GEOMETRY.blindSpotRadius * RULE_GEOMETRY.blindSpotRadius;
+          const percList = this.lastPerception.vehicles;
+          for (let i = 0; i < percList.length; i++) {
+            const o = percList[i];
+            if (o.v >= RULE_GEOMETRY.stationarySpeedThresh) continue;
+            const dx = o.x - v.x;
+            const dy = o.y - v.y;
             const along = dx * fx + dy * fy;
             const lat = Math.abs(-dx * fy + dy * fx);
             if (along > 0.5 && along < 6.0 && lat < 2.2) {
               blockedAhead = true;
               break;
+            }
+          }
+          if (!blockedAhead) {
+            for (let i = 0; i < stalledCars.length; i++) {
+              const sc = stalledCars[i];
+              const dx = sc.x - v.x;
+              const dy = sc.y - v.y;
+              if (dx * dx + dy * dy > blindR2) continue;
+              const along = dx * fx + dy * fy;
+              const lat = Math.abs(-dx * fy + dy * fx);
+              if (along > 0.5 && along < 6.0 && lat < 2.2) {
+                blockedAhead = true;
+                break;
+              }
             }
           }
           if (!blockedAhead) earlyClear = true;
@@ -214,10 +272,10 @@ export class AgentController {
       const dy = v.y - this.vehicle.y;
       const d = Math.hypot(dx, dy);
       if (d < 13.5) {
-        if (!v.isStalled && v.v > 2.2) waitingFastTraffic = true;
+        if (v.v > 2.2) waitingFastTraffic = true;
         else hasNearbySlowObs = true;
       }
-      if (!v.isStalled && d < 12.5) {
+      if (d < 12.5 && v.v >= RULE_GEOMETRY.stationarySpeedThresh) {
         const along = dx * fx + dy * fy;
         const lat = Math.abs(-dx * fy + dy * fx);
         const headingDot = fx * Math.cos(v.theta) + fy * Math.sin(v.theta);
@@ -256,7 +314,7 @@ export class AgentController {
     if (inBoxNow) {
       for (let i = 0; i < perceived.length; i++) {
         const pv = perceived[i];
-        if (!pv.isStalled && pv.v > 1.2 && Math.hypot(pv.x - this.vehicle.x, pv.y - this.vehicle.y) < 10.0) {
+        if (pv.v > 1.2 && Math.hypot(pv.x - this.vehicle.x, pv.y - this.vehicle.y) < 10.0) {
           boxClearingActive = true;
           break;
         }
@@ -268,15 +326,40 @@ export class AgentController {
       (!boxClearingActive || wallAhead) &&
       (hasNearbySlowObs || facingAway || wallDist < 2.2 || wallAhead || (inBoxNow && stuckDur > 5.2))
     ) {
+      // Perception-bounded static obstacles: slow perceived vehicles + <6m blind-spot radar
       const staticObs = [];
-      for (let i = 0; i < stalledCars.length; i++) staticObs.push(stalledCars[i]);
+      const seenIds = this._seenIdsBuf;
+      seenIds.clear();
+      const blindR = RULE_GEOMETRY.blindSpotRadius;
+      const blindR2 = blindR * blindR;
+      for (let i = 0; i < perceived.length; i++) {
+        const po = perceived[i];
+        if (po.v < 1.0 && Math.hypot(po.x - this.vehicle.x, po.y - this.vehicle.y) < 22) {
+          staticObs.push(po);
+          seenIds.add(po.id);
+        }
+      }
+      for (let i = 0; i < stalledCars.length; i++) {
+        const sc = stalledCars[i];
+        if (seenIds.has(sc.id)) continue;
+        const dx = sc.x - this.vehicle.x;
+        const dy = sc.y - this.vehicle.y;
+        if (dx * dx + dy * dy <= blindR2) {
+          staticObs.push(sc);
+          seenIds.add(sc.id);
+        }
+      }
       const candVehicles = spatialGrid
-        ? spatialGrid.queryRadius(this.vehicle.x, this.vehicle.y, 22.5, this._stallBuf)
+        ? spatialGrid.queryRadius(this.vehicle.x, this.vehicle.y, blindR, this._stallBuf)
         : allVehicles;
       for (let i = 0; i < candVehicles.length; i++) {
         const other = candVehicles[i];
-        if (other.id !== this.vehicle.id && other.v < 1.0 && Math.hypot(other.x - this.vehicle.x, other.y - this.vehicle.y) < 22) {
+        if (other.id === this.vehicle.id || seenIds.has(other.id) || other.v >= 1.0) continue;
+        const dx = other.x - this.vehicle.x;
+        const dy = other.y - this.vehicle.y;
+        if (dx * dx + dy * dy <= blindR2) {
           staticObs.push(other);
+          seenIds.add(other.id);
         }
       }
       const path = planHybridAStar(
@@ -305,7 +388,6 @@ export class AgentController {
     const holdAtGoal = Boolean(opts.holdAtGoal);
     const exportSamples = Boolean(opts.exportSamples);
     const trafficLights = opts.trafficLights || null;
-    const redLightWaitSet = opts.redLightWaitSet || null;
     const spatialGrid = opts.spatialGrid || null;
 
     this.lastPerception = this.perception.update(
@@ -323,28 +405,51 @@ export class AgentController {
       ? trafficLights.getActiveStopLinesForAgent(this.vehicle, simTime)
       : [];
 
-    const fx = Math.cos(this.vehicle.theta);
-    const fy = Math.sin(this.vehicle.theta);
     const perceived = this.lastPerception.vehicles;
 
-    // Detect if queued at a red light OR queued behind another car waiting at red
+    // Pure local red-light queue detection: own stop line OR visible stopped chain up to 3 cars ahead
     let waitingRed = false;
-    if (this.vehicle.v < 1.4 && this.driverParams.ruleWeight >= 0.65) {
-      if (this.activeStopLines.some((sl) => sl.color === 'red' && sl.s0 > -11.0)) {
+    if (
+      trafficLights &&
+      trafficLights.enabled &&
+      this.vehicle.v < 2.2 &&
+      this.driverParams.ruleWeight >= 0.65
+    ) {
+      if (this.activeStopLines.some((sl) => sl.color === 'red' && sl.s0 > -14.0)) {
         waitingRed = true;
-      } else if (redLightWaitSet && redLightWaitSet.size > 0) {
-        for (let i = 0; i < perceived.length; i++) {
-          const o = perceived[i];
-          if (!redLightWaitSet.has(o.id)) continue;
-          const dx = o.x - this.vehicle.x;
-          const dy = o.y - this.vehicle.y;
-          const along = dx * fx + dy * fy;
-          const lat = Math.abs(-dx * fy + dy * fx);
-          const headingDot = fx * Math.cos(o.theta) + fy * Math.sin(o.theta);
-          if (along > 1.0 && along < 10.5 && lat < 2.4 && headingDot > 0.65) {
+      } else {
+        let curX = this.vehicle.x;
+        let curY = this.vehicle.y;
+        let curTheta = this.vehicle.theta;
+        let curId = this.vehicle.id;
+        for (let hop = 0; hop < 3 && !waitingRed; hop++) {
+          const hfx = Math.cos(curTheta);
+          const hfy = Math.sin(curTheta);
+          let bestLead = null;
+          let bestAlong = Infinity;
+          for (let i = 0; i < perceived.length; i++) {
+            const o = perceived[i];
+            if (o.id === curId || o.v >= 1.5) continue;
+            const dx = o.x - curX;
+            const dy = o.y - curY;
+            const along = dx * hfx + dy * hfy;
+            const lat = Math.abs(-dx * hfy + dy * hfx);
+            const headingDot = hfx * Math.cos(o.theta) + hfy * Math.sin(o.theta);
+            if (along >= 1.0 && along <= 12.0 && lat < 2.2 && headingDot > 0.65 && along < bestAlong) {
+              bestAlong = along;
+              bestLead = o;
+            }
+          }
+          if (!bestLead) break;
+          const leadSls = trafficLights.getActiveStopLinesForAgent(bestLead, simTime);
+          if (leadSls.some((sl) => sl.color === 'red' && sl.s0 > -14.0)) {
             waitingRed = true;
             break;
           }
+          curX = bestLead.x;
+          curY = bestLead.y;
+          curTheta = bestLead.theta;
+          curId = bestLead.id;
         }
       }
     }
@@ -372,20 +477,72 @@ export class AgentController {
 
     let turnGuide = null;
     if (!localTarget && !allowReverse && costmap.junctions && costmap.junctions.length > 0) {
-      if (!costmap._junctionResolver) {
-        costmap._junctionResolver = new JunctionGuideResolver(costmap.junctions);
+      if (!this._junctionResolver || this._junctionResolver.junctions !== costmap.junctions) {
+        this._junctionResolver = new JunctionGuideResolver(costmap.junctions);
       }
-      this.activeJunctionState = costmap._junctionResolver.resolveForAgent(
+      this.activeJunctionState = this._junctionResolver.resolveForAgent(
         this.vehicle,
         this.flowField,
         this.activeJunctionState,
-        trafficLights,
-        simTime
+        {
+          committedLaneIdx: this.laneChanger.state === 'COMMITTED' ? this.laneChanger.targetLaneIdx : null,
+          qOut: this._guideQ,
+        }
       );
       turnGuide = this.activeJunctionState ? this.activeJunctionState.guide : null;
     } else {
       this.activeJunctionState = null;
     }
+
+    const egoInConflictBox = Boolean(
+      turnGuide && turnGuide.junction && isPointInJunctionBox(turnGuide.junction, this.vehicle.x, this.vehicle.y, 0.3)
+    );
+    const egoApproachProj =
+      turnGuide && turnGuide.junction && turnGuide.inLeg
+        ? (this.vehicle.x - turnGuide.junction.x) * turnGuide.inLeg.dirX +
+          (this.vehicle.y - turnGuide.junction.y) * turnGuide.inLeg.dirY
+        : Infinity;
+    const egoExitProj =
+      turnGuide && turnGuide.junction && turnGuide.outLeg
+        ? (this.vehicle.x - turnGuide.junction.x) * turnGuide.outLeg.dirX +
+          (this.vehicle.y - turnGuide.junction.y) * turnGuide.outLeg.dirY
+        : -Infinity;
+    const egoExitedBox = Boolean(
+      turnGuide &&
+        turnGuide.outLeg &&
+        !egoInConflictBox &&
+        egoExitProj >= turnGuide.outLeg.mouthDist - 0.5 &&
+        Math.cos(this.vehicle.theta) * turnGuide.outLeg.dirX +
+          Math.sin(this.vehicle.theta) * turnGuide.outLeg.dirY >
+          0.25
+    );
+    const egoApproachingJunction = Boolean(
+      turnGuide && turnGuide.inLeg && !egoInConflictBox && !egoExitedBox && egoApproachProj >= turnGuide.inLeg.mouthDist - 0.5
+    );
+    const distToJunctionEntry =
+      turnGuide && turnGuide.inLeg && egoApproachingJunction
+        ? Math.max(0, egoApproachProj - turnGuide.inLeg.mouthDist)
+        : Infinity;
+
+    const targetLanePreference =
+      turnGuide && egoApproachingJunction && turnGuide.preferredLaneIdx !== null
+        ? turnGuide.preferredLaneIdx
+        : null;
+
+    const laneDirective = this.laneChanger.update(this.vehicle, costmap, perceived, {
+      dt: planDt,
+      driverParams: this.driverParams,
+      patienceRelief,
+      targetLanePreference,
+      activeStopLines: this.activeStopLines,
+      waitingAtRedLight: this.waitingAtRedLight,
+      hasYieldStop: Boolean(this.lastRuleCtx && this.lastRuleCtx.hasYieldStop),
+      egoInConflictBox,
+      egoApproachingJunction,
+      distToJunctionEntry,
+      trafficLights,
+      simTime,
+    });
 
     const egoAtGreenLight = Boolean(
       trafficLights &&
@@ -399,8 +556,16 @@ export class AgentController {
       ruleWaitSec: this.ruleWaitSec,
       egoAtGreenLight,
       simTime,
+      planDt,
       trafficLights,
+      laneDirective,
+      arbiterState: this.arbiterState,
+      ruleRng: this.ruleRng,
+      scratch: this._ruleScratch,
     });
+    this.lastPlanTime = simTime;
+    this.lastLaneDirective = laneDirective;
+    this.lastStopDirective = ruleCtx.stopDirective;
     this.lastRuleCtx = ruleCtx;
 
     if (this.waitingAtRedLight) {
@@ -409,7 +574,11 @@ export class AgentController {
       this.ruleWaitSec += planDt;
     } else if (this.vehicle.v > 2.2) {
       this.ruleWaitSec = Math.max(0, this.ruleWaitSec - planDt * 2.5);
-    } else if (!ruleCtx.hasYieldStop && !ruleCtx.egoInConflictBox) {
+    } else if (
+      !ruleCtx.hasYieldStop &&
+      !ruleCtx.egoInConflictBox &&
+      (!ruleCtx.greenApproach || this.vehicle.v > 1.2)
+    ) {
       this.ruleWaitSec = Math.max(0, this.ruleWaitSec - planDt * 1.0);
     }
 
@@ -418,8 +587,8 @@ export class AgentController {
     const updatedAllowReverse = Boolean(updatedLocalTarget && updatedLocalTarget.dir < 0);
     this.allowReverse = updatedAllowReverse;
 
-    const stalledAhead = ruleCtx.stalledInOwnLane;
-    const allowOncomingBorrow = ruleCtx.allowOncomingBorrow;
+    const stalledAhead = laneDirective.blockageAhead;
+    const allowOncomingBorrow = laneDirective.allowOncomingBorrow;
 
     const res = this.mppi.plan(
       this.vehicle,
@@ -440,6 +609,7 @@ export class AgentController {
         trafficLights,
         turnGuide,
         ruleCtx,
+        laneDirective,
       }
     );
 
@@ -458,35 +628,81 @@ export class AgentController {
     return { ...res, waitingRed: this.waitingAtRedLight };
   }
 
-  applySafetyShield(accelCmd, allVehicles, stalledCars, spatialGrid = null) {
+  applySafetyShield(accelCmd, allVehicles, stalledCars, spatialGrid = null, opts = {}) {
     const ego = this.vehicle;
     const v = ego.v;
     const fx = Math.cos(ego.theta);
     const fy = Math.sin(ego.theta);
     const rx = -fy;
     const ry = fx;
+    const simTime = opts && opts.simTime !== undefined ? opts.simTime : this.lastPlanTime;
+    const trafficLights = opts && opts.trafficLights ? opts.trafficLights : null;
+    const elapsed = clamp(simTime - this.lastPlanTime, 0, 0.15);
+    const blindR = RULE_GEOMETRY.blindSpotRadius;
+    const blindR2 = blindR * blindR;
+
+    // Gather perception-bounded obstacle list: extrapolated lastPerception + <6m 360° blind-spot radar
+    const aebList = this._aebBuf;
+    aebList.length = 0;
+    const seenIds = this._seenIdsBuf;
+    seenIds.clear();
+    const perc = this.lastPerception ? this.lastPerception.vehicles : [];
+    for (let i = 0; i < perc.length; i++) {
+      const o = perc[i];
+      if (o.isPhantom) continue;
+      seenIds.add(o.id);
+      aebList.push({
+        id: o.id,
+        x: o.x + (o.vx || 0) * elapsed,
+        y: o.y + (o.vy || 0) * elapsed,
+        theta: o.theta,
+        v: o.v,
+        circleOffset: o.circleOffset,
+        circleRadius: o.circleRadius,
+        isStationary: o.v < RULE_GEOMETRY.stationarySpeedThresh && (o.observedStationarySec || 0) >= RULE_GEOMETRY.stationaryBlockSec,
+      });
+    }
+    const radarCands = spatialGrid
+      ? spatialGrid.queryRadius(ego.x, ego.y, blindR, this._radarBuf)
+      : allVehicles;
+    if (radarCands) {
+      for (let i = 0; i < radarCands.length; i++) {
+        const other = radarCands[i];
+        if (other.id === ego.id || seenIds.has(other.id)) continue;
+        const dx = other.x - ego.x;
+        const dy = other.y - ego.y;
+        if (dx * dx + dy * dy <= blindR2) {
+          seenIds.add(other.id);
+          aebList.push(other);
+        }
+      }
+    }
+    if (stalledCars) {
+      for (let i = 0; i < stalledCars.length; i++) {
+        const sc = stalledCars[i];
+        if (seenIds.has(sc.id)) continue;
+        const dx = sc.x - ego.x;
+        const dy = sc.y - ego.y;
+        if (dx * dx + dy * dy <= blindR2) {
+          seenIds.add(sc.id);
+          aebList.push(sc);
+        }
+      }
+    }
 
     // Reverse-gear safety guard: never back into traffic behind Ego
     if (this.allowReverse) {
       if (v >= -0.15) return accelCmd;
       let outRev = accelCmd;
-      const revVehicles = spatialGrid
-        ? spatialGrid.queryRadius(ego.x, ego.y, 7.5, this._aebBuf)
-        : allVehicles;
-      for (let group = 0; group < 2; group++) {
-        const list = group === 0 ? revVehicles : stalledCars;
-        if (!list) continue;
-        for (let i = 0; i < list.length; i++) {
-          const other = list[i];
-          if (other.id === ego.id) continue;
-          const dx0 = other.x - ego.x;
-          const dy0 = other.y - ego.y;
-          if (dx0 * dx0 + dy0 * dy0 > 49.0) continue; // 7.0m
-          const along = dx0 * fx + dy0 * fy;
-          const lat = dx0 * rx + dy0 * ry;
-          if (along < -0.5 && Math.abs(lat) < 2.25) {
-            outRev = Math.max(outRev, 3.8);
-          }
+      for (let i = 0; i < aebList.length; i++) {
+        const other = aebList[i];
+        const dx0 = other.x - ego.x;
+        const dy0 = other.y - ego.y;
+        if (dx0 * dx0 + dy0 * dy0 > 49.0) continue; // 7.0m
+        const along = dx0 * fx + dy0 * fy;
+        const lat = dx0 * rx + dy0 * ry;
+        if (along < -0.5 && Math.abs(lat) < 2.25) {
+          outRev = Math.max(outRev, 3.8);
         }
       }
       return outRev;
@@ -499,95 +715,88 @@ export class AgentController {
     const eOff = ego.circleOffset !== undefined ? ego.circleOffset : VEHICLE_PARAMS.circleOffset;
     const eRad = ego.circleRadius !== undefined ? ego.circleRadius : VEHICLE_PARAMS.circleRadius;
     const horizons = [0.15, 0.35, 0.55, 0.75];
-    const fwdVehicles = spatialGrid
-      ? spatialGrid.queryRadius(ego.x, ego.y, 12.0, this._aebBuf)
-      : allVehicles;
 
-    for (let group = 0; group < 2; group++) {
-      const list = group === 0 ? fwdVehicles : stalledCars;
-      if (!list) continue;
-      for (let i = 0; i < list.length; i++) {
-        const other = list[i];
-        if (other.id === ego.id) continue;
-        const dx0 = other.x - ego.x;
-        const dy0 = other.y - ego.y;
-        const d2 = dx0 * dx0 + dy0 * dy0;
-        if (d2 > 132.25) continue; // 11.5m fast reject
+    for (let i = 0; i < aebList.length; i++) {
+      const other = aebList[i];
+      if (other.id === ego.id) continue;
+      const dx0 = other.x - ego.x;
+      const dy0 = other.y - ego.y;
+      const d2 = dx0 * dx0 + dy0 * dy0;
+      if (d2 > 132.25) continue; // 11.5m fast reject
 
-        const along = dx0 * fx + dy0 * fy;
-        const lat = dx0 * rx + dy0 * ry;
-        const ov = other.isStalled ? 0 : other.v;
-        const oCos = Math.cos(other.theta);
-        const oSin = Math.sin(other.theta);
-        const ovx = ov * oCos;
-        const ovy = ov * oSin;
-        const oOff = other.circleOffset !== undefined ? other.circleOffset : VEHICLE_PARAMS.circleOffset;
-        const oRad = other.circleRadius !== undefined ? other.circleRadius : VEHICLE_PARAMS.circleRadius;
+      const along = dx0 * fx + dy0 * fy;
+      const lat = dx0 * rx + dy0 * ry;
+      const ov = other.isStationary ? 0 : other.v;
+      const oCos = Math.cos(other.theta);
+      const oSin = Math.sin(other.theta);
+      const ovx = ov * oCos;
+      const ovy = ov * oSin;
+      const oOff = other.circleOffset !== undefined ? other.circleOffset : VEHICLE_PARAMS.circleOffset;
+      const oRad = other.circleRadius !== undefined ? other.circleRadius : VEHICLE_PARAMS.circleRadius;
 
-        // Smooth car-following cap strictly for same-direction moving vehicles ahead
-        if (
-          !other.isStalled &&
-          along > 1.5 &&
-          along < 4.8 + v * 0.42 &&
-          Math.abs(lat) < 1.95 &&
-          fx * oCos + fy * oSin > 0.45
-        ) {
-          const vClose = v - (ovx * fx + ovy * fy);
-          if (vClose > 0.4) {
-            const cap = clamp(-2.2 - vClose * 1.4, VEHICLE_PARAMS.maxBrake, -1.8);
-            if (cap < outAccel) outAccel = cap;
-          }
+      // Smooth car-following cap strictly for same-direction moving vehicles ahead
+      if (
+        !other.isStationary &&
+        along > 1.5 &&
+        along < 4.8 + v * 0.42 &&
+        Math.abs(lat) < 1.95 &&
+        fx * oCos + fy * oSin > 0.45
+      ) {
+        const vClose = v - (ovx * fx + ovy * fy);
+        if (vClose > 0.4) {
+          const cap = clamp(-2.2 - vClose * 1.4, VEHICLE_PARAMS.maxBrake, -1.8);
+          if (cap < outAccel) outAccel = cap;
         }
+      }
 
-        // Short-horizon swept 2-circle collision check (AEB)
-        const obx1 = oCos * oOff;
-        const oby1 = oSin * oOff;
-        for (let hi = 0; hi < 4; hi++) {
-          const t = horizons[hi];
-          const midT = ego.theta + omega * t * 0.5;
-          const eX = ego.x + v * t * Math.cos(midT);
-          const eY = ego.y + v * t * Math.sin(midT);
-          const eT = ego.theta + omega * t;
-          const eCos = Math.cos(eT);
-          const eSin = Math.sin(eT);
+      // Short-horizon swept 2-circle collision check (AEB)
+      const obx1 = oCos * oOff;
+      const oby1 = oSin * oOff;
+      for (let hi = 0; hi < 4; hi++) {
+        const t = horizons[hi];
+        const midT = ego.theta + omega * t * 0.5;
+        const eX = ego.x + v * t * Math.cos(midT);
+        const eY = ego.y + v * t * Math.sin(midT);
+        const eT = ego.theta + omega * t;
+        const eCos = Math.cos(eT);
+        const eSin = Math.sin(eT);
 
-          const oX = other.x + ovx * t;
-          const oY = other.y + ovy * t;
+        const oX = other.x + ovx * t;
+        const oY = other.y + ovy * t;
 
-          const ex1 = eX + eCos * eOff;
-          const ey1 = eY + eSin * eOff;
-          const ex2 = eX - eCos * eOff;
-          const ey2 = eY - eSin * eOff;
-          const bx1 = oX + obx1;
-          const by1 = oY + oby1;
-          const bx2 = oX - obx1;
-          const by2 = oY - oby1;
+        const ex1 = eX + eCos * eOff;
+        const ey1 = eY + eSin * eOff;
+        const ex2 = eX - eCos * eOff;
+        const ey2 = eY - eSin * eOff;
+        const bx1 = oX + obx1;
+        const by1 = oY + oby1;
+        const bx2 = oX - obx1;
+        const by2 = oY - oby1;
 
-          let qx = ex1 - bx1;
-          let qy = ey1 - by1;
-          let minD2 = qx * qx + qy * qy;
-          qx = ex1 - bx2;
-          qy = ey1 - by2;
-          let c = qx * qx + qy * qy;
-          if (c < minD2) minD2 = c;
-          qx = ex2 - bx1;
-          qy = ey2 - by1;
-          c = qx * qx + qy * qy;
-          if (c < minD2) minD2 = c;
-          qx = ex2 - bx2;
-          qy = ey2 - by2;
-          c = qx * qx + qy * qy;
-          if (c < minD2) minD2 = c;
+        let qx = ex1 - bx1;
+        let qy = ey1 - by1;
+        let minD2 = qx * qx + qy * qy;
+        qx = ex1 - bx2;
+        qy = ey1 - by2;
+        let c = qx * qx + qy * qy;
+        if (c < minD2) minD2 = c;
+        qx = ex2 - bx1;
+        qy = ey2 - by1;
+        c = qx * qx + qy * qy;
+        if (c < minD2) minD2 = c;
+        qx = ex2 - bx2;
+        qy = ey2 - by2;
+        c = qx * qx + qy * qy;
+        if (c < minD2) minD2 = c;
 
-          const dPred = Math.sqrt(minD2) - (eRad + oRad);
-          if (dPred < 0.42 && along > 0.2) {
-            const reqBrake =
-              t <= 0.35 || dPred < 0.18
-                ? VEHICLE_PARAMS.maxBrake
-                : clamp(-(v * v) / Math.max(0.8, 2 * Math.max(0.4, along - 4.2)), VEHICLE_PARAMS.maxBrake, -4.5);
-            if (reqBrake < outAccel) outAccel = reqBrake;
-            break;
-          }
+        const dPred = Math.sqrt(minD2) - (eRad + oRad);
+        if (dPred < 0.42 && along > 0.2) {
+          const reqBrake =
+            t <= 0.35 || dPred < 0.18
+              ? VEHICLE_PARAMS.maxBrake
+              : clamp(-(v * v) / Math.max(0.8, 2 * Math.max(0.4, along - 4.2)), VEHICLE_PARAMS.maxBrake, -4.5);
+          if (reqBrake < outAccel) outAccel = reqBrake;
+          break;
         }
       }
     }
@@ -596,42 +805,50 @@ export class AgentController {
       this.mode = '紧急避障';
     }
 
-    // 60Hz entry-line yield guard to prevent creeping into blocked/conflicting intersection boxes
+    // 60Hz entry-line yield guard using live distance to world-coordinate stopDirective.stopPoint
+    const sd = (this.lastRuleCtx && this.lastRuleCtx.stopDirective) || this.lastStopDirective;
     if (
       !this.allowReverse &&
       v > 0.35 &&
       this.driverParams.ruleWeight >= 0.55 &&
       this.lastRuleCtx &&
       this.lastRuleCtx.egoApproachingJunction &&
-      this.lastRuleCtx.hasYieldStop &&
-      (this.lastRuleCtx.yieldReason === 'box_blocked' ||
-        this.lastRuleCtx.yieldReason === 'crossing' ||
-        this.lastRuleCtx.yieldReason === 'left_turn') &&
-      this.lastRuleCtx.yieldStopDist <= 4.5 &&
-      v * v > 2 * 2.2 * Math.max(0.1, this.lastRuleCtx.yieldStopDist)
+      sd &&
+      sd.active &&
+      sd.stopPoint &&
+      sd.stopDir &&
+      (sd.reason === 'box_blocked' || sd.reason === 'crossing' || sd.reason === 'left_turn')
     ) {
-      const reqBrake = clamp(
-        -(v * v) / Math.max(0.5, 2 * Math.max(0.2, this.lastRuleCtx.yieldStopDist - 0.15)),
-        VEHICLE_PARAMS.maxBrake,
-        -1.8
-      );
-      if (reqBrake < outAccel) {
-        outAccel = reqBrake;
+      const liveDist = Math.max(0, (sd.stopPoint.x - ego.x) * sd.stopDir.x + (sd.stopPoint.y - ego.y) * sd.stopDir.y);
+      if (liveDist <= 4.5 && v * v > 2 * 2.2 * Math.max(0.1, liveDist)) {
+        const reqBrake = clamp(
+          -(v * v) / Math.max(0.5, 2 * Math.max(0.2, liveDist - 0.15)),
+          VEHICLE_PARAMS.maxBrake,
+          -1.8
+        );
+        if (reqBrake < outAccel) {
+          outAccel = reqBrake;
+        }
       }
     }
 
-    // Crisp red-light stop-line halt guard when lawfulness is enabled
-    if (this.driverParams.ruleWeight >= 0.65 && this.activeStopLines.length > 0 && !this.allowReverse && v > 0.15) {
-      for (let i = 0; i < this.activeStopLines.length; i++) {
-        const sl = this.activeStopLines[i];
+    // Live 60Hz red-light stop-line halt guard (releases immediately when light turns green!)
+    const liveStopLines =
+      trafficLights && opts && opts.simTime !== undefined
+        ? trafficLights.getActiveStopLinesForAgent(ego, simTime)
+        : this.activeStopLines;
+    if (this.driverParams.ruleWeight >= 0.65 && liveStopLines && liveStopLines.length > 0 && !this.allowReverse && v > 0.15) {
+      const stopBuf = RULE_GEOMETRY.stopLineBuffer;
+      for (let i = 0; i < liveStopLines.length; i++) {
+        const sl = liveStopLines[i];
         if (sl.color !== 'red') continue;
         const dx = ego.x - sl.x;
         const dy = ego.y - sl.y;
         const s0 = dx * sl.nx + dy * sl.ny;
         const lat0 = Math.abs(-dx * sl.ny + dy * sl.nx);
-        if (lat0 <= sl.halfWidth + 1.2 && s0 >= -7.5 && s0 <= -1.6) {
+        if (lat0 <= sl.halfWidth + 1.2 && s0 >= -7.5 && s0 <= -(stopBuf - 0.6)) {
           const reqBrake = clamp(
-            -(v * v) / Math.max(0.6, 2 * Math.max(0.25, -2.2 - s0)),
+            -(v * v) / Math.max(0.6, 2 * Math.max(0.25, -stopBuf - s0)),
             VEHICLE_PARAMS.maxBrake,
             -1.5
           );
@@ -646,9 +863,9 @@ export class AgentController {
     return outAccel;
   }
 
-  physicsStep(dt, costmap, allVehicles = null, stalledCars = null, spatialGrid = null) {
+  physicsStep(dt, costmap, allVehicles = null, stalledCars = null, spatialGrid = null, shieldOpts = null) {
     const safeAccel = allVehicles
-      ? this.applySafetyShield(this.currentCmd.accel, allVehicles, stalledCars, spatialGrid)
+      ? this.applySafetyShield(this.currentCmd.accel, allVehicles, stalledCars, spatialGrid, shieldOpts || {})
       : this.currentCmd.accel;
 
     this.vehicle.step(
@@ -663,7 +880,9 @@ export class AgentController {
       this.activeJunctionState && this.activeJunctionState.guide
         ? this.activeJunctionState.guide.turnType
         : null;
-    if (guideTurn === 'left' || (this.lastRuleCtx && this.lastRuleCtx.allowOncomingBorrow)) {
+    if (this.lastLaneDirective && this.lastLaneDirective.desiredTurnSignal !== 0) {
+      this.vehicle.turnSignal = this.lastLaneDirective.desiredTurnSignal;
+    } else if (guideTurn === 'left') {
       this.vehicle.turnSignal = -1;
     } else if (guideTurn === 'right') {
       this.vehicle.turnSignal = 1;

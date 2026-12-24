@@ -171,26 +171,31 @@ describe('Phase 1: 全局去耦合与感知边界', () => {
       );
     }
 
-    const runSymmetricPair = (seedEgo, seedAgent) => {
+    // Test A: Perpendicular right-hand priority is ID-independent (swapping positions flips winner)
+    const runPerpendicular = (egoOnWest) => {
       const world = new SimulationWorld({
         scenarioId: 'urban_grid',
         agentCount: 1,
         presetId: 'balanced',
         autoRotateGoal: false,
-        seed: seedEgo,
+        seed: 101,
       });
       world.stalledCars = [];
       world.setTrafficLightsEnabled(false);
 
-      // Symmetric equidistant approach to unsignalized 2-lane junction (46, 36)
-      world.ego.x = 31.0;
-      world.ego.y = 38.85;
-      world.ego.theta = 0;
-      world.ego.v = 0.0;
-      world.setGoal(348, 38.85, 5.2);
+      const west = { x: 31.0, y: 38.85, theta: 0, gx: 348, gy: 38.85 };
+      const north = { x: 43.15, y: 21.0, theta: Math.PI * 0.5, gx: 43.15, gy: 230 };
+      const eStart = egoOnWest ? west : north;
+      const oStart = egoOnWest ? north : west;
 
-      const other = makeAgent('agent-1', 43.15, 21.0, Math.PI * 0.5, 0.0, 43.15, 230, world.costmap, {
-        seed: seedAgent,
+      world.ego.x = eStart.x;
+      world.ego.y = eStart.y;
+      world.ego.theta = eStart.theta;
+      world.ego.v = 3.5;
+      world.setGoal(eStart.gx, eStart.gy, 5.2);
+
+      const other = makeAgent('agent-1', oStart.x, oStart.y, oStart.theta, 3.5, oStart.gx, oStart.gy, world.costmap, {
+        seed: 101,
         planSlot: 1,
         initialVehicles: [world.ego],
       });
@@ -205,9 +210,52 @@ describe('Phase 1: 全局去耦合与感知边界', () => {
           if (Math.hypot(world.ego.x - 46, world.ego.y - 36) < 8.5) firstEntered = 'ego';
           else if (Math.hypot(other.vehicle.x - 46, other.vehicle.y - 36) < 8.5) firstEntered = 'agent-1';
         }
-        if (world.ego.x > 56 && other.vehicle.y > 46) break;
+        if (firstEntered && world.ego.x > 56 && other.vehicle.y > 46) break;
       }
-      assert.equal(world.stats.allAgentCollisions, 0, '对称无灯僵持必须零碰撞');
+      assert.equal(world.stats.allAgentCollisions, 0, '直角无灯让行必须零碰撞');
+      return firstEntered;
+    };
+
+    assert.equal(runPerpendicular(false), 'agent-1', 'West 车在 North 车右侧，agent-1 在西侧应先行');
+    assert.equal(runPerpendicular(true), 'ego', '互换位置后 ego 在西侧应先行（与 ID 字典序无关）');
+
+    // Test B: 180° mirror-symmetric opposing left turns at unsignalized 4-lane (246, 120)
+    const runOpposingLeft = (seedEgo, seedAgent) => {
+      const world = new SimulationWorld({
+        scenarioId: 'urban_grid',
+        agentCount: 1,
+        presetId: 'balanced',
+        autoRotateGoal: false,
+        seed: seedEgo,
+      });
+      world.stalledCars = [];
+      world.setTrafficLightsEnabled(false);
+
+      world.ego.x = 235.0;
+      world.ego.y = 121.9;
+      world.ego.theta = 0;
+      world.ego.v = 0.0;
+      world.setGoal(249.8, 10.0, 5.2);
+
+      const other = makeAgent('agent-1', 257.0, 118.1, Math.PI, 0.0, 242.2, 230.0, world.costmap, {
+        seed: seedAgent,
+        planSlot: 1,
+        initialVehicles: [world.ego],
+      });
+      world.trafficManager.agents = [other];
+      world.trafficManager.targetCount = 1;
+      world.trafficManager.maintainRoster = () => {};
+
+      let firstEntered = null;
+      for (let i = 0; i < 60 * 12; i++) {
+        world.step();
+        if (!firstEntered) {
+          if (Math.hypot(world.ego.x - 246, world.ego.y - 120) < 9.5) firstEntered = 'ego';
+          else if (Math.hypot(other.vehicle.x - 246, other.vehicle.y - 120) < 9.5) firstEntered = 'agent-1';
+        }
+        if (world.ego.y < 102 && other.vehicle.y > 138) break;
+      }
+      assert.equal(world.stats.allAgentCollisions, 0, '对向左转僵持必须零碰撞');
       return firstEntered;
     };
 
@@ -218,7 +266,7 @@ describe('Phase 1: 全局去耦合与感知边界', () => {
       [7, 999],
       [999, 7],
     ]) {
-      const w = runSymmetricPair(sA, sB);
+      const w = runOpposingLeft(sA, sB);
       assert.ok(w === 'ego' || w === 'agent-1', `应有一方先行通过路口，得到 ${w}`);
       winners.add(w);
     }

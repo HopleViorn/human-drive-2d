@@ -154,8 +154,7 @@ export class ParallelSimulationWorld {
 
     this.egoCooldown = 0;
     this.pairCooldowns = new Map();
-    this.redLightWaitSet = new Set();
-    this.prevRedLightSet = new Set();
+    this._prevRedStopIds = new Set();
 
     this.stalledCars = [];
     this._stalledDirty = true;
@@ -364,7 +363,6 @@ export class ParallelSimulationWorld {
     this._spatialGridValid = false;
     this.buffers.inVeh[slotIdx * VEH_STRIDE + 15] = 0;
     this.buffers.outVeh[slotIdx * VEH_STRIDE + 15] = 0;
-    this.buffers.redWait[slotIdx] = 0;
     this.buffers.trajLen[slotIdx] = 0;
     this._freeSlots.push(slotIdx);
   }
@@ -546,7 +544,6 @@ export class ParallelSimulationWorld {
     this._spatialGridValid = false;
     writeVehicleToBuf(this.buffers.inVeh, opts.slotIdx, veh, FLAG_ACTIVE | (opts.isEgo ? FLAG_EGO : 0));
     this.buffers.idNums[opts.slotIdx] = opts.idNum;
-    this.buffers.redWait[opts.slotIdx] = 0;
     return agent;
   }
 
@@ -836,8 +833,7 @@ export class ParallelSimulationWorld {
     this.goalExitCursor = 0;
     this.egoCooldown = 0;
     this.pairCooldowns.clear();
-    this.redLightWaitSet.clear();
-    this.prevRedLightSet.clear();
+    this._prevRedStopIds.clear();
 
     const loadMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
     const modeTag = this.useSharedBuffer ? 'SAB' : 'Msg';
@@ -1049,8 +1045,7 @@ export class ParallelSimulationWorld {
   setTrafficLightsEnabled(enabled) {
     this.trafficLights.setEnabled(enabled);
     if (!enabled) {
-      this.redLightWaitSet.clear();
-      this.prevRedLightSet.clear();
+      this._prevRedStopIds.clear();
       for (const m of this._mirrorBySlot.values()) {
         m.waitingAtRedLight = false;
       }
@@ -1453,62 +1448,6 @@ export class ParallelSimulationWorld {
       }
     }
 
-    // 2b. Red-light queue propagation via SpatialGrid
-    this.buffers.redWait.fill(0, 0, this._highWater);
-    if (this.trafficLights && this.trafficLights.enabled) {
-      const nextRedSet = new Set();
-      for (let i = 0; i < allAgents.length; i++) {
-        const a = allAgents[i];
-        const v = a.vehicle;
-        if (v.v < 2.2 && a.driverParams.ruleWeight >= 0.65) {
-          const sls = this.trafficLights.getActiveStopLinesForAgent(v, this.simTime);
-          if (sls.some((sl) => sl.color === 'red' && sl.s0 > -13.0)) {
-            nextRedSet.add(v.id);
-          }
-        }
-      }
-      for (let pass = 0; pass < 2; pass++) {
-        for (let i = 0; i < allAgents.length; i++) {
-          const a = allAgents[i];
-          const v = a.vehicle;
-          if (nextRedSet.has(v.id) || v.v >= 2.2 || a.driverParams.ruleWeight < 0.65) continue;
-          const fx = Math.cos(v.theta);
-          const fy = Math.sin(v.theta);
-          const nearby = this.spatialGrid.queryRadius(v.x, v.y, 13.0, this._queryBuf);
-          for (let j = 0; j < nearby.length; j++) {
-            const ov = nearby[j];
-            if (ov.id === v.id || !nextRedSet.has(ov.id)) continue;
-            const dx = ov.x - v.x;
-            const dy = ov.y - v.y;
-            const along = dx * fx + dy * fy;
-            const lat = Math.abs(-dx * fy + dy * fx);
-            const headingDot = fx * Math.cos(ov.theta) + fy * Math.sin(ov.theta);
-            if (along >= 1.5 && along <= 12.0 && lat < 2.15 && headingDot > 0.65) {
-              nextRedSet.add(v.id);
-              break;
-            }
-          }
-        }
-      }
-      for (let i = 0; i < allAgents.length; i++) {
-        const a = allAgents[i];
-        const id = a.vehicle.id;
-        if (nextRedSet.has(id)) {
-          a.waitingAtRedLight = true;
-          this.buffers.redWait[a.slotIdx] = 1;
-          this.redLightWaitSet.add(id);
-          if (!this.prevRedLightSet.has(id)) {
-            this.stats.redLightStops++;
-            this.prevRedLightSet.add(id);
-          }
-        } else {
-          a.waitingAtRedLight = false;
-          this.redLightWaitSet.delete(id);
-          this.prevRedLightSet.delete(id);
-        }
-      }
-    }
-
     if (this._stalledDirty) this._packStalled();
     const stalledCount = Math.min(this.stalledCars.length, MAX_STALLED);
 
@@ -1522,7 +1461,6 @@ export class ParallelSimulationWorld {
     // 3. Dispatch single-barrier step to all workers (piggybacking any pending sync ops)
     const inVehSlice = this.useSharedBuffer ? null : this.buffers.inVeh.slice(0, highWater * VEH_STRIDE);
     const idNumsSlice = this.useSharedBuffer ? null : this.buffers.idNums.slice(0, highWater);
-    const redWaitSlice = this.useSharedBuffer ? null : this.buffers.redWait.slice(0, highWater);
     const stalledSlice = this.useSharedBuffer || stalledCount === 0
       ? null
       : this.buffers.stalled.slice(0, stalledCount * STALL_STRIDE);
@@ -1547,7 +1485,6 @@ export class ParallelSimulationWorld {
             exportInspectedOverlay: this.exportInspectedOverlay,
             inVeh: inVehSlice,
             idNums: idNumsSlice,
-            redWait: redWaitSlice,
             stalled: stalledSlice,
           },
           'stepDone'
@@ -1619,18 +1556,14 @@ export class ParallelSimulationWorld {
 
       if (waitingRed) {
         m.waitingAtRedLight = true;
-        if (plannedThisStep) {
-          if (!this.prevRedLightSet.has(m.vehicle.id)) {
-            this.stats.redLightStops++;
-            this.prevRedLightSet.add(m.vehicle.id);
-          }
-          this.redLightWaitSet.add(m.vehicle.id);
+        if (plannedThisStep && !this._prevRedStopIds.has(m.vehicle.id)) {
+          this.stats.redLightStops++;
+          this._prevRedStopIds.add(m.vehicle.id);
         }
       } else {
         m.waitingAtRedLight = false;
         if (plannedThisStep) {
-          this.redLightWaitSet.delete(m.vehicle.id);
-          this.prevRedLightSet.delete(m.vehicle.id);
+          this._prevRedStopIds.delete(m.vehicle.id);
         }
       }
 
