@@ -1,5 +1,10 @@
-import { clamp, pointInPolygon, polygonEdges } from '../core/math.js';
+import { clamp, pointInPolygon, pointToSegmentDist, polygonEdges, segmentsIntersect } from '../core/math.js';
 import { ROAD_CLASS, ROAD_CLASS_META } from '../core/presets.js';
+
+export const SOLID_BIT_WHITE = 1;
+export const SOLID_BIT_YELLOW = 2;
+export const SOLID_BIT_GORE = 4;
+export const SOLID_BIT_JUNCTION = 8;
 
 function smoothstep01(edge0, edge1, x) {
   const t = clamp((x - edge0) / (edge1 - edge0), 0, 1);
@@ -29,6 +34,7 @@ export class CostMap {
       this.worldWidth = d.worldWidth;
       this.worldHeight = d.worldHeight;
       this.cellSize = d.cellSize;
+      this.invCellSize = 1.0 / this.cellSize;
       this.gridW = d.gridW;
       this.gridH = d.gridH;
       this.numLevels = d.numLevels || 1;
@@ -59,6 +65,13 @@ export class CostMap {
       this.rampProgress = d.rampProgress || new Float32Array(this.layerSize * this.numLevels).fill(-1);
       this.junctionCenterCost = d.junctionCenterCost;
       this.junctionFlowFactor = d.junctionFlowFactor;
+      this.solidBarrierMask = d.solidBarrierMask || new Uint8Array(this.layerSize * this.numLevels);
+      this.solidBarrierCost = d.solidBarrierCost || new Float32Array(this.layerSize * this.numLevels);
+      this.solidSegments = d.solidSegments || [];
+      this.solidBucketSize = 16;
+      this.solidBucketW = Math.ceil(this.worldWidth / this.solidBucketSize);
+      this.solidBucketH = Math.ceil(this.worldHeight / this.solidBucketSize);
+      this.solidLineBuckets = this._buildSolidLineBuckets();
 
       this.junctionCcwZones = d.junctionCcwZones || [];
       this.islands = d.islands || [];
@@ -76,6 +89,7 @@ export class CostMap {
     this.worldWidth = scenario.worldWidth;
     this.worldHeight = scenario.worldHeight;
     this.cellSize = scenario.cellSize || 1.0;
+    this.invCellSize = 1.0 / this.cellSize;
     this.gridW = Math.round(this.worldWidth / this.cellSize);
     this.gridH = Math.round(this.worldHeight / this.cellSize);
     this.numLevels =
@@ -117,6 +131,13 @@ export class CostMap {
     this.junctionCenterCost = allocArray(Float32Array, n, shared);
     this.junctionFlowFactor = allocArray(Float32Array, n, shared);
     this.junctionFlowFactor.fill(1.0);
+    this.solidBarrierMask = allocArray(Uint8Array, n, shared);
+    this.solidBarrierCost = allocArray(Float32Array, n, shared);
+    this.solidSegments = [];
+    this.solidBucketSize = 16;
+    this.solidBucketW = Math.ceil(this.worldWidth / this.solidBucketSize);
+    this.solidBucketH = Math.ceil(this.worldHeight / this.solidBucketSize);
+    this.solidLineBuckets = null;
     this.junctionCcwZones = [];
     this.islands = scenario.islands || [];
     this.roundabouts = scenario.roundabouts || [];
@@ -163,6 +184,9 @@ export class CostMap {
       rampProgress: this.rampProgress,
       junctionCenterCost: this.junctionCenterCost,
       junctionFlowFactor: this.junctionFlowFactor,
+      solidBarrierMask: this.solidBarrierMask,
+      solidBarrierCost: this.solidBarrierCost,
+      solidSegments: this.solidSegments,
       junctionCcwZones: this.junctionCcwZones,
       islands: this.islands,
       roundabouts: this.roundabouts,
@@ -648,6 +672,235 @@ export class CostMap {
         }
       }
     }
+
+    // 6. Universal solid-line & gore-zone barrier field + 16m spatial segment buckets
+    const capsuleHalfW = Math.max(0.75, cs * 0.68);
+    const rasterizeSolidSegment = (x1, y1, x2, y2, level, bit, peakCost, kind) => {
+      const lv = level > 0 && this.numLevels > 1 ? 1 : 0;
+      if (!Number.isFinite(x1) || !Number.isFinite(y1) || !Number.isFinite(x2) || !Number.isFinite(y2)) return;
+      if ((x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1) < 1e-4) return;
+      this.solidSegments.push({ x1, y1, x2, y2, level: lv, kind, bit });
+
+      const pad = capsuleHalfW + cs;
+      const gx0 = Math.max(0, Math.floor((Math.min(x1, x2) - pad) / cs));
+      const gx1 = Math.min(this.gridW - 1, Math.ceil((Math.max(x1, x2) + pad) / cs));
+      const gy0 = Math.max(0, Math.floor((Math.min(y1, y2) - pad) / cs));
+      const gy1 = Math.min(this.gridH - 1, Math.ceil((Math.max(y1, y2) + pad) / cs));
+      for (let gy = gy0; gy <= gy1; gy++) {
+        const wy = (gy + 0.5) * cs;
+        for (let gx = gx0; gx <= gx1; gx++) {
+          const i = this.idx(gx, gy, lv);
+          if (!this.walkable[i]) continue;
+          const wx = (gx + 0.5) * cs;
+          const d = pointToSegmentDist(wx, wy, x1, y1, x2, y2);
+          if (d <= capsuleHalfW) {
+            this.solidBarrierMask[i] |= bit;
+            const core = capsuleHalfW * 0.45;
+            const falloff = d <= core ? 1.0 : 1.0 - (d - core) / Math.max(0.05, capsuleHalfW - core);
+            const pen = peakCost * falloff;
+            if (pen > this.solidBarrierCost[i]) this.solidBarrierCost[i] = pen;
+          }
+        }
+      }
+    };
+
+    // 6a. Scenario custom solidLines (segments or polylines)
+    const solidLines = scenario.solidLines || [];
+    for (let sIdx = 0; sIdx < solidLines.length; sIdx++) {
+      const sl = solidLines[sIdx];
+      if (!sl) continue;
+      const kind = sl.kind || 'white';
+      const bit =
+        kind === 'yellow'
+          ? SOLID_BIT_YELLOW
+          : kind === 'gore_edge'
+            ? SOLID_BIT_WHITE | SOLID_BIT_GORE
+            : SOLID_BIT_WHITE;
+      const peakCost = sl.cost !== undefined ? sl.cost : 75.0;
+      const lv = sl.level || 0;
+      if (Array.isArray(sl.points) && sl.points.length >= 2) {
+        for (let k = 0; k < sl.points.length - 1; k++) {
+          rasterizeSolidSegment(sl.points[k][0], sl.points[k][1], sl.points[k + 1][0], sl.points[k + 1][1], lv, bit, peakCost, kind);
+        }
+      } else {
+        rasterizeSolidSegment(sl.x1, sl.y1, sl.x2, sl.y2, lv, bit, peakCost, kind);
+      }
+    }
+
+    // 6b. Gore zones: high plateau inside polygon + solid outer edges
+    for (let g = 0; g < goreZones.length; g++) {
+      const gz = goreZones[g];
+      if (!gz || !gz.polygon || gz.polygon.length < 3) continue;
+      const lv = gz.level > 0 && this.numLevels > 1 ? 1 : 0;
+      const barrierCost = gz.barrierCost !== undefined ? gz.barrierCost : Math.max(85.0, gz.cost !== undefined ? gz.cost : 85.0);
+      const poly = gz.polygon;
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      for (let k = 0; k < poly.length; k++) {
+        const px = poly[k][0];
+        const py = poly[k][1];
+        if (px < minX) minX = px;
+        if (px > maxX) maxX = px;
+        if (py < minY) minY = py;
+        if (py > maxY) maxY = py;
+      }
+      const gx0 = Math.max(0, Math.floor(minX / cs));
+      const gx1 = Math.min(this.gridW - 1, Math.ceil(maxX / cs));
+      const gy0 = Math.max(0, Math.floor(minY / cs));
+      const gy1 = Math.min(this.gridH - 1, Math.ceil(maxY / cs));
+      for (let gy = gy0; gy <= gy1; gy++) {
+        const wy = (gy + 0.5) * cs;
+        for (let gx = gx0; gx <= gx1; gx++) {
+          const i = this.idx(gx, gy, lv);
+          if (!this.walkable[i]) continue;
+          const wx = (gx + 0.5) * cs;
+          if (pointInPolygon(wx, wy, poly)) {
+            this.solidBarrierMask[i] |= SOLID_BIT_GORE;
+            if (barrierCost > this.solidBarrierCost[i]) this.solidBarrierCost[i] = barrierCost;
+          }
+        }
+      }
+      for (let k = 0; k < poly.length; k++) {
+        const a = poly[k];
+        const b = poly[(k + 1) % poly.length];
+        rasterizeSolidSegment(a[0], a[1], b[0], b[1], lv, SOLID_BIT_GORE, barrierCost, 'gore_edge');
+      }
+    }
+
+    // 6c. Multi-lane junction approach 14m white solid channelization lines (exact match with renderer.js)
+    const junctions = scenario.junctions || [];
+    for (let ji = 0; ji < junctions.length; ji++) {
+      const j = junctions[ji];
+      if (!j || !j.legs) continue;
+      const jLv = j.level > 0 && this.numLevels > 1 ? 1 : 0;
+      for (let li = 0; li < j.legs.length; li++) {
+        const leg = j.legs[li];
+        if (leg.allowIn === false) continue;
+        const lpd = Math.max(1, leg.lanesPerDir || 1);
+        if (lpd < 2) continue;
+        const inDirX = -leg.dirX;
+        const inDirY = -leg.dirY;
+        const rInX = -inDirY;
+        const rInY = inDirX;
+        const hw = leg.halfRoad || 5.7;
+        const stopD = (leg.mouthDist || 8.0) + 1.6;
+        const solidEnd = stopD + 14.0;
+        const laneW = leg.isOneWay ? (2 * hw) / lpd : hw / lpd;
+        const midOff = leg.isOneWay ? 0 : hw * 0.5;
+        const midX = j.x + leg.dirX * (stopD + 7.0) + rInX * midOff;
+        const midY = j.y + leg.dirY * (stopD + 7.0) + rInY * midOff;
+        if (!this.isWalkableWorld(midX, midY, jLv)) continue;
+        for (let k = 1; k < lpd; k++) {
+          const off = leg.isOneWay ? -hw + k * laneW : k * laneW;
+          const x1 = j.x + leg.dirX * (stopD + 0.3) + rInX * off;
+          const y1 = j.y + leg.dirY * (stopD + 0.3) + rInY * off;
+          const x2 = j.x + leg.dirX * solidEnd + rInX * off;
+          const y2 = j.y + leg.dirY * solidEnd + rInY * off;
+          rasterizeSolidSegment(x1, y1, x2, y2, jLv, SOLID_BIT_WHITE | SOLID_BIT_JUNCTION, 75.0, 'junction_white');
+        }
+      }
+    }
+
+    // 6d. Two-way solid yellow centerlines
+    if (lanes && lanes.length > 0) {
+      for (let l = 0; l < lanes.length; l++) {
+        const lane = lanes[l];
+        if (!lane || lane.isOneWay) continue;
+        const lpd = lane.lanesPerDir || 1;
+        if (!(lane.isDividerSolid || lpd >= 2)) continue;
+        rasterizeSolidSegment(lane.x1, lane.y1, lane.x2, lane.y2, lane.level || 0, SOLID_BIT_YELLOW, 55.0, 'yellow');
+      }
+    }
+
+    this.solidLineBuckets = this._buildSolidLineBuckets();
+  }
+
+  _buildSolidLineBuckets() {
+    const bs = this.solidBucketSize;
+    const bw = this.solidBucketW;
+    const bh = this.solidBucketH;
+    const buckets = new Array(this.numLevels * bw * bh);
+    const segs = this.solidSegments;
+    for (let i = 0; i < segs.length; i++) {
+      const s = segs[i];
+      const lv = s.level > 0 && this.numLevels > 1 ? 1 : 0;
+      const bx0 = clamp(Math.floor(Math.min(s.x1, s.x2) / bs), 0, bw - 1);
+      const bx1 = clamp(Math.floor(Math.max(s.x1, s.x2) / bs), 0, bw - 1);
+      const by0 = clamp(Math.floor(Math.min(s.y1, s.y2) / bs), 0, bh - 1);
+      const by1 = clamp(Math.floor(Math.max(s.y1, s.y2) / bs), 0, bh - 1);
+      const base = lv * bw * bh;
+      for (let by = by0; by <= by1; by++) {
+        for (let bx = bx0; bx <= bx1; bx++) {
+          const bIdx = base + by * bw + bx;
+          if (!buckets[bIdx]) buckets[bIdx] = [i];
+          else buckets[bIdx].push(i);
+        }
+      }
+    }
+    return buckets;
+  }
+
+  sampleSolidCost(x, y, level = 0) {
+    const lv = level > 0 && this.numLevels > 1 ? 1 : 0;
+    const gx = clamp(Math.floor(x / this.cellSize), 0, this.gridW - 1);
+    const gy = clamp(Math.floor(y / this.cellSize), 0, this.gridH - 1);
+    return this.solidBarrierCost[this.idx(gx, gy, lv)];
+  }
+
+  sampleSolidMask(x, y, level = 0) {
+    const lv = level > 0 && this.numLevels > 1 ? 1 : 0;
+    const gx = clamp(Math.floor(x / this.cellSize), 0, this.gridW - 1);
+    const gy = clamp(Math.floor(y / this.cellSize), 0, this.gridH - 1);
+    return this.solidBarrierMask[this.idx(gx, gy, lv)];
+  }
+
+  sampleSolidBarrier(x, y, level = 0, out = {}) {
+    const lv = level > 0 && this.numLevels > 1 ? 1 : 0;
+    const gx = clamp(Math.floor(x / this.cellSize), 0, this.gridW - 1);
+    const gy = clamp(Math.floor(y / this.cellSize), 0, this.gridH - 1);
+    const i = this.idx(gx, gy, lv);
+    out.cost = this.solidBarrierCost[i];
+    out.mask = this.solidBarrierMask[i];
+    return out;
+  }
+
+  hasSolidLineBetween(x1, y1, x2, y2, level = 0, maskFilter = 0xff) {
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    for (let k = 0; k < 5; k++) {
+      const t = 0.15 + k * 0.175;
+      if ((this.sampleSolidMask(x1 + dx * t, y1 + dy * t, level) & maskFilter) !== 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  findSolidLineCrossing(x1, y1, x2, y2, level = 0) {
+    if (!this.solidLineBuckets || this.solidSegments.length === 0) return 0;
+    const lv = level > 0 && this.numLevels > 1 ? 1 : 0;
+    const bs = this.solidBucketSize;
+    const bw = this.solidBucketW;
+    const bh = this.solidBucketH;
+    const bx0 = clamp(Math.floor(Math.min(x1, x2) / bs), 0, bw - 1);
+    const bx1 = clamp(Math.floor(Math.max(x1, x2) / bs), 0, bw - 1);
+    const by0 = clamp(Math.floor(Math.min(y1, y2) / bs), 0, bh - 1);
+    const by1 = clamp(Math.floor(Math.max(y1, y2) / bs), 0, bh - 1);
+    const base = lv * bw * bh;
+    const segs = this.solidSegments;
+    let mask = 0;
+    for (let by = by0; by <= by1; by++) {
+      for (let bx = bx0; bx <= bx1; bx++) {
+        const list = this.solidLineBuckets[base + by * bw + bx];
+        if (!list) continue;
+        for (let k = 0; k < list.length; k++) {
+          const s = segs[list[k]];
+          if (segmentsIntersect(x1, y1, x2, y2, s.x1, s.y1, s.x2, s.y2)) {
+            mask |= s.bit;
+          }
+        }
+      }
+    }
+    return mask;
   }
 
   computeWallDistance() {
@@ -709,8 +962,8 @@ export class CostMap {
   }
 
   sampleWallDist(x, y, level = 0) {
-    const fx = x / this.cellSize - 0.5;
-    const fy = y / this.cellSize - 0.5;
+    const fx = x * this.invCellSize - 0.5;
+    const fy = y * this.invCellSize - 0.5;
     const x0 = Math.floor(fx);
     const y0 = Math.floor(fy);
     if (x0 < 0 || y0 < 0 || x0 >= this.gridW - 1 || y0 >= this.gridH - 1) {
@@ -718,13 +971,13 @@ export class CostMap {
     }
     const tx = fx - x0;
     const ty = fy - y0;
-    const base = (level > 0 && this.numLevels > 1 ? 1 : 0) * this.layerSize;
-    const i00 = base + y0 * this.gridW + x0;
+    const wd = this.wallDist;
+    const i00 = (level > 0 && this.numLevels > 1 ? this.layerSize : 0) + y0 * this.gridW + x0;
     const i10 = i00 + 1;
     const i01 = i00 + this.gridW;
     const i11 = i01 + 1;
-    const top = this.wallDist[i00] + (this.wallDist[i10] - this.wallDist[i00]) * tx;
-    const bot = this.wallDist[i01] + (this.wallDist[i11] - this.wallDist[i01]) * tx;
+    const top = wd[i00] + (wd[i10] - wd[i00]) * tx;
+    const bot = wd[i01] + (wd[i11] - wd[i01]) * tx;
     return top + (bot - top) * ty;
   }
 
@@ -806,17 +1059,29 @@ export class CostMap {
     return level > 0 ? 12.0 : 8.2;
   }
 
-  sampleSoftCost(x, y, heading = 0, cosHeading = undefined, sinHeading = undefined, level = 0) {
+  sampleSoftCost(x, y, heading = 0, cosHeading = undefined, sinHeading = undefined, level = 0, laneOut = null) {
     const lv = level > 0 && this.numLevels > 1 ? 1 : 0;
-    const gx = clamp(Math.floor(x / this.cellSize), 0, this.gridW - 1);
-    const gy = clamp(Math.floor(y / this.cellSize), 0, this.gridH - 1);
-    const i = this.idx(gx, gy, lv);
-    if (!this.walkable[i]) return 200;
+    const invCs = this.invCellSize;
+    let gx = Math.floor(x * invCs);
+    let gy = Math.floor(y * invCs);
+    if (gx < 0) gx = 0; else if (gx >= this.gridW) gx = this.gridW - 1;
+    if (gy < 0) gy = 0; else if (gy >= this.gridH) gy = this.gridH - 1;
+    const i = (lv > 0 ? this.layerSize : 0) + gy * this.gridW + gx;
+    if (!this.walkable[i]) {
+      if (laneOut) {
+        laneOut.onRoad = false;
+        laneOut.isOneWay = false;
+        laneOut.roadClass = 0;
+        laneOut.speedLimit = 0;
+      }
+      return 200;
+    }
 
+    const isOpen = this.isOpenZone[i] === 1;
     let cosH = cosHeading;
     let sinH = sinHeading;
     let cost = this.staticSoftCost[i] + this.junctionCenterCost[i];
-    if (this.roundabouts.length > 0 && this.isOpenZone[i] === 1) {
+    if (this.roundabouts.length > 0 && isOpen) {
       for (let k = 0; k < this.roundabouts.length; k++) {
         const rb = this.roundabouts[k];
         if ((rb.level || 0) !== lv) continue;
@@ -853,8 +1118,44 @@ export class CostMap {
       const rdx = this.roadDirX[i];
       const rdy = this.roadDirY[i];
       const proj = cosH * rdx + sinH * rdy;
+      const needLane = laneOut && !isOpen;
       if (proj < -0.15) {
         cost += 95.0 * -proj + 45.0;
+        if (needLane) {
+          const cx = (gx + 0.5) * this.cellSize;
+          const cy = (gy + 0.5) * this.cellSize;
+          const signedOff = this.roadSignedOffset[i] + (x - cx) * -rdy + (y - cy) * rdx;
+          const hw = this.roadHalfWidth[i];
+          const lpd = Math.max(1, this.roadLanesPerDir[i] || 1);
+          const laneWidth = (2 * hw) / lpd;
+          let idx = Math.floor((signedOff + hw) / laneWidth);
+          if (idx < 0) idx = 0; else if (idx >= lpd) idx = lpd - 1;
+          const center = -hw + (idx + 0.5) * laneWidth;
+          laneOut.onRoad = true;
+          laneOut.isOneWay = true;
+          laneOut.roadClass = this.roadClass[i];
+          laneOut.speedLimit = this.roadSpeedLimit[i];
+          laneOut.proj = proj;
+          laneOut.dirX = rdx;
+          laneOut.dirY = rdy;
+          laneOut.absProj = Math.max(0, proj);
+          laneOut.signedOff = signedOff;
+          laneOut.halfWidth = hw;
+          laneOut.laneCount = lpd;
+          laneOut.laneWidth = laneWidth;
+          laneOut.laneIndex = idx;
+          laneOut.lanesPerDir = lpd;
+          laneOut.desiredSign = 1;
+          laneOut.isSolid = false;
+          laneOut.laneErr = signedOff - center;
+          laneOut.innerOff = -hw + 0.5 * laneWidth;
+          laneOut.outerOff = -hw + (lpd - 0.5) * laneWidth;
+        } else if (laneOut) {
+          laneOut.onRoad = false;
+          laneOut.isOneWay = false;
+          laneOut.roadClass = 0;
+          laneOut.speedLimit = 0;
+        }
       } else {
         cost += (1.0 - Math.max(0, proj)) * 22.0;
         const cx = (gx + 0.5) * this.cellSize;
@@ -863,7 +1164,8 @@ export class CostMap {
         const hw = this.roadHalfWidth[i];
         const lpd = Math.max(1, this.roadLanesPerDir[i] || 1);
         const laneWidth = (2 * hw) / lpd;
-        const idx = clamp(Math.floor((signedOff + hw) / laneWidth), 0, lpd - 1);
+        let idx = Math.floor((signedOff + hw) / laneWidth);
+        if (idx < 0) idx = 0; else if (idx >= lpd) idx = lpd - 1;
         const center = -hw + (idx + 0.5) * laneWidth;
         const err = Math.abs(signedOff - center);
         let dirCost = Math.min(16.0, 2.6 * err * err);
@@ -877,6 +1179,32 @@ export class CostMap {
           }
         }
         cost += dirCost * clamp(proj / 0.35, 0, 1);
+        if (needLane) {
+          laneOut.onRoad = true;
+          laneOut.isOneWay = true;
+          laneOut.roadClass = this.roadClass[i];
+          laneOut.speedLimit = this.roadSpeedLimit[i];
+          laneOut.proj = proj;
+          laneOut.dirX = rdx;
+          laneOut.dirY = rdy;
+          laneOut.absProj = Math.max(0, proj);
+          laneOut.signedOff = signedOff;
+          laneOut.halfWidth = hw;
+          laneOut.laneCount = lpd;
+          laneOut.laneWidth = laneWidth;
+          laneOut.laneIndex = idx;
+          laneOut.lanesPerDir = lpd;
+          laneOut.desiredSign = 1;
+          laneOut.isSolid = false;
+          laneOut.laneErr = signedOff - center;
+          laneOut.innerOff = -hw + 0.5 * laneWidth;
+          laneOut.outerOff = -hw + (lpd - 0.5) * laneWidth;
+        } else if (laneOut) {
+          laneOut.onRoad = false;
+          laneOut.isOneWay = false;
+          laneOut.roadClass = 0;
+          laneOut.speedLimit = 0;
+        }
       }
       return cost;
     }
@@ -899,49 +1227,93 @@ export class CostMap {
       cost += divPen + perpPenalty;
 
       const alignFade = clamp(absProj / 0.35, 0, 1);
-      if (alignFade > 0.01) {
+      const needLane = laneOut && !isOpen;
+      if (alignFade > 0.01 || needLane) {
         const desiredSign = proj >= 0 ? 1 : -1;
         const hw = this.roadHalfWidth[i];
         const lpd = Math.max(1, this.roadLanesPerDir[i] || 1);
-        let dirCost = 0;
+        const laneWidth = hw / lpd;
+        const absSide = signedOff * desiredSign;
+        let idx = Math.floor(absSide / laneWidth);
+        if (idx < 0) idx = 0; else if (idx >= lpd) idx = lpd - 1;
+        const center = desiredSign * (idx + 0.5) * laneWidth;
 
-        if (lpd >= 2) {
-          const laneWidth = hw / lpd;
-          const absSide = signedOff * desiredSign;
-          const idx = clamp(Math.floor(absSide / laneWidth), 0, lpd - 1);
-          const center = desiredSign * (idx + 0.5) * laneWidth;
-          const err = Math.abs(signedOff - center);
-          dirCost = Math.min(16.0, 2.6 * err * err);
-          // Mild ripple on dashed white separators between same-direction lanes
-          if (absSide > 0) {
-            for (let k = 1; k < lpd; k++) {
-              if (Math.abs(absSide - k * laneWidth) < 0.52) {
-                dirCost += 3.2;
-                break;
+        if (alignFade > 0.01) {
+          let dirCost = 0;
+          if (lpd >= 2) {
+            const err = Math.abs(signedOff - center);
+            dirCost = Math.min(16.0, 2.6 * err * err);
+            // Mild ripple on dashed white separators between same-direction lanes
+            if (absSide > 0) {
+              for (let k = 1; k < lpd; k++) {
+                if (Math.abs(absSide - k * laneWidth) < 0.52) {
+                  dirCost += 3.2;
+                  break;
+                }
               }
             }
+          } else {
+            const err = signedOff - center;
+            dirCost = Math.min(18.0, 2.8 * err * err);
           }
-        } else {
-          const desiredOff = desiredSign * hw * 0.5;
-          const err = signedOff - desiredOff;
-          dirCost = Math.min(18.0, 2.8 * err * err);
-        }
 
-        // Strong everyday wrong-way penalty (still overridden when a stalled car forces bypass!)
-        if (signedOff * desiredSign < -0.35) {
-          dirCost += 68.0 + 3.0 * Math.abs(signedOff);
+          // Strong everyday wrong-way penalty (still overridden when a stalled car forces bypass!)
+          if (absSide < -0.35) {
+            dirCost += 68.0 + 3.0 * Math.abs(signedOff);
+          }
+          cost += dirCost * alignFade;
         }
-        cost += dirCost * alignFade;
+        if (needLane) {
+          laneOut.onRoad = true;
+          laneOut.isOneWay = false;
+          laneOut.roadClass = this.roadClass[i];
+          laneOut.speedLimit = this.roadSpeedLimit[i];
+          laneOut.proj = proj;
+          laneOut.dirX = rdx * desiredSign;
+          laneOut.dirY = rdy * desiredSign;
+          laneOut.absProj = absProj;
+          laneOut.signedOff = signedOff;
+          laneOut.halfWidth = hw;
+          laneOut.laneCount = lpd;
+          laneOut.laneWidth = laneWidth;
+          laneOut.laneIndex = idx;
+          laneOut.lanesPerDir = lpd;
+          laneOut.desiredSign = desiredSign;
+          laneOut.isSolid = this.roadIsSolid[i] === 1;
+          laneOut.laneErr = (signedOff - center) * desiredSign;
+          laneOut.innerOff = desiredSign * 0.5 * laneWidth;
+          laneOut.outerOff = desiredSign * (lpd - 0.5) * laneWidth;
+        } else if (laneOut) {
+          laneOut.onRoad = false;
+          laneOut.isOneWay = false;
+          laneOut.roadClass = 0;
+          laneOut.speedLimit = 0;
+        }
+      } else if (laneOut) {
+        laneOut.onRoad = false;
+        laneOut.isOneWay = false;
+        laneOut.roadClass = 0;
+        laneOut.speedLimit = 0;
       }
+      return cost;
+    }
+    if (laneOut) {
+      laneOut.onRoad = false;
+      laneOut.isOneWay = false;
+      laneOut.roadClass = 0;
+      laneOut.speedLimit = 0;
     }
     return cost;
   }
 
   sampleLaneInfo(x, y, heading, out, cosHeading = undefined, sinHeading = undefined, level = 0) {
     const lv = level > 0 && this.numLevels > 1 ? 1 : 0;
-    const gx = clamp(Math.floor(x / this.cellSize), 0, this.gridW - 1);
-    const gy = clamp(Math.floor(y / this.cellSize), 0, this.gridH - 1);
-    const i = this.idx(gx, gy, lv);
+    const invCs = this.invCellSize;
+    let gx = Math.floor(x * invCs);
+    let gy = Math.floor(y * invCs);
+    if (gx < 0) gx = 0; else if (gx >= this.gridW) gx = this.gridW - 1;
+    if (gy < 0) gy = 0; else if (gy >= this.gridH) gy = this.gridH - 1;
+    const i = (lv > 0 ? this.layerSize : 0) + gy * this.gridW + gx;
     if (!this.walkable[i] || this.isOpenZone[i] || (this.roadIsTwoWay[i] !== 1 && this.roadIsOneWay[i] !== 1)) {
       out.onRoad = false;
       out.isOneWay = false;
@@ -963,8 +1335,9 @@ export class CostMap {
 
     if (this.roadIsOneWay[i] === 1) {
       const laneWidth = (2 * hw) / lpd;
-      const laneIndex = clamp(Math.floor((signedOff + hw) / laneWidth), 0, lpd - 1);
-      const targetOff = getLaneCenterOffset(laneIndex, 1, hw, lpd, true);
+      let laneIndex = Math.floor((signedOff + hw) / laneWidth);
+      if (laneIndex < 0) laneIndex = 0; else if (laneIndex >= lpd) laneIndex = lpd - 1;
+      const targetOff = -hw + (laneIndex + 0.5) * laneWidth;
       out.onRoad = true;
       out.isOneWay = true;
       out.roadClass = this.roadClass[i];
@@ -982,17 +1355,18 @@ export class CostMap {
       out.desiredSign = 1;
       out.isSolid = false;
       out.laneErr = signedOff - targetOff;
-      out.innerOff = getLaneCenterOffset(0, 1, hw, lpd, true);
-      out.outerOff = getLaneCenterOffset(lpd - 1, 1, hw, lpd, true);
+      out.innerOff = -hw + 0.5 * laneWidth;
+      out.outerOff = -hw + (lpd - 0.5) * laneWidth;
       return out;
     }
 
     const desiredSign = proj >= 0 ? 1 : -1;
     const laneWidth = hw / lpd;
-    const laneIndex = clamp(Math.floor((signedOff * desiredSign) / laneWidth), 0, lpd - 1);
-    const targetOff = getLaneCenterOffset(laneIndex, desiredSign, hw, lpd, false);
-    const innerOff = getLaneCenterOffset(0, desiredSign, hw, lpd, false);
-    const outerOff = getLaneCenterOffset(lpd - 1, desiredSign, hw, lpd, false);
+    let laneIndex = Math.floor((signedOff * desiredSign) / laneWidth);
+    if (laneIndex < 0) laneIndex = 0; else if (laneIndex >= lpd) laneIndex = lpd - 1;
+    const targetOff = desiredSign * (laneIndex + 0.5) * laneWidth;
+    const innerOff = desiredSign * 0.5 * laneWidth;
+    const outerOff = desiredSign * (lpd - 0.5) * laneWidth;
 
     out.onRoad = true;
     out.isOneWay = false;

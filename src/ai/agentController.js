@@ -543,6 +543,7 @@ export class AgentController {
           committedLaneIdx: this.laneChanger.state === 'COMMITTED' ? this.laneChanger.targetLaneIdx : null,
           qOut: this._guideQ,
           heavy: heavyKeepRightEnabled && isHeavyVehicle(this.vehicle),
+          vehicle: this.vehicle,
         }
       );
       turnGuide = this.activeJunctionState ? this.activeJunctionState.guide : null;
@@ -580,7 +581,7 @@ export class AgentController {
       this.vehicle.v < 2.2 &&
       this.driverParams.ruleWeight >= 0.65
     ) {
-      if (this.activeStopLines.some((sl) => sl.color === 'red' && sl.s0 > -14.0)) {
+      if (this.activeStopLines.some((sl) => sl.color === 'red' && sl.s0 > -18.5)) {
         waitingRed = true;
       } else {
         let curX = this.vehicle.x;
@@ -657,6 +658,41 @@ export class AgentController {
           ? 0
           : null;
 
+    const egoLv = this.vehicle.level || 0;
+    const navTurnHint =
+      this.navSession &&
+      this.navSession.route &&
+      typeof this.navSession.getNextTurnHint === 'function'
+        ? this.navSession.getNextTurnHint(this.vehicle)
+        : null;
+
+    // Early TBT turn-lane pre-selection before entering JunctionGuideResolver range
+    // Also pre-bias within an intermediate straight junction's allowedLaneIndices (no ping-pong).
+    if (
+      targetLanePreference === null &&
+      (!turnGuide || (egoApproachingJunction && turnGuide.turnType === 'straight')) &&
+      navTurnHint &&
+      navTurnHint.level === egoLv &&
+      costmap.sampleLaneInfo
+    ) {
+      const laneTmp = this._ruleScratch.egoLane;
+      costmap.sampleLaneInfo(this.vehicle.x, this.vehicle.y, this.vehicle.theta, laneTmp, undefined, undefined, egoLv);
+      const maxHintDist = laneTmp.laneCount >= 3 ? 135.0 : 115.0;
+      if (laneTmp.onRoad && laneTmp.laneCount >= 2 && navTurnHint.distM <= maxHintDist) {
+        const straightAllowed =
+          turnGuide && turnGuide.turnType === 'straight' && turnGuide.allowedLaneIndices && turnGuide.allowedLaneIndices.length > 0
+            ? turnGuide.allowedLaneIndices
+            : null;
+        if (navTurnHint.turnType === 'left' || navTurnHint.turnType === 'uturn') {
+          targetLanePreference = straightAllowed ? straightAllowed[0] : 0;
+        } else if (navTurnHint.turnType === 'right' || navTurnHint.turnType === 'ramp_enter') {
+          targetLanePreference = straightAllowed
+            ? straightAllowed[straightAllowed.length - 1]
+            : laneTmp.laneCount - 1;
+        }
+      }
+    }
+
     // Look ahead on multi-lane one-way carriageways (e.g. elevated expressway) to merge right early for off-ramps
     if (targetLanePreference === null && !turnGuide && costmap.numLevels > 1 && costmap.sampleLaneInfo) {
       const egoLv = this.vehicle.level || 0;
@@ -686,6 +722,12 @@ export class AgentController {
       driverParams: this.driverParams,
       patienceRelief,
       targetLanePreference,
+      upcomingLeftTurn: Boolean(
+        navTurnHint &&
+          (navTurnHint.turnType === 'left' || navTurnHint.turnType === 'uturn') &&
+          navTurnHint.distM <= 160.0 &&
+          navTurnHint.level === egoLv
+      ),
       allowedLaneIndices: turnGuide && egoApproachingJunction ? turnGuide.allowedLaneIndices : null,
       activeStopLines: this.activeStopLines,
       waitingAtRedLight: this.waitingAtRedLight,

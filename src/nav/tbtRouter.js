@@ -555,6 +555,7 @@ export function planTbtRoute(roadGraph, startPose, goalPose, edgeTravelTime, opt
   const presetId = opts.presetId || 'balanced';
   const diversityStrength = opts.diversityStrength != null ? opts.diversityStrength : 0.12;
   const forcedStartEdgeId = opts.forcedStartEdgeId != null ? opts.forcedStartEdgeId : -1;
+  const forcedPrevEdgeId = opts.prevEdgeId != null ? opts.prevEdgeId : -1;
   const goalRadius = opts.goalRadius != null ? opts.goalRadius : 5.0;
 
   // 1. Resolve start edge and startS
@@ -697,12 +698,27 @@ export function planTbtRoute(roadGraph, startPose, goalPose, edgeTravelTime, opt
     const outs = outgoing ? outgoing[u] : null;
     if (!outs || outs.length === 0) continue;
 
+    const uEdge = edges[u];
+    const uLpd = Math.max(1, uEdge.lanesPerDir || 1);
+    const prevU = cameFrom[u] >= 0 ? cameFrom[u] : (u === startEdgeId ? forcedPrevEdgeId : -1);
+    let shortRampWeaveBase = false;
+    if (prevU >= 0 && uLpd >= 2 && edges[prevU] && edges[prevU].kind === 'ramp') {
+      const prevTurn = findTurn(outgoing, prevU, u);
+      const minWeaveDist = 16.0 + (uLpd - 1) * 14.0;
+      if (prevTurn && prevTurn.turnType === 'ramp_exit' && (uEdge.length || 0) < minWeaveDist) {
+        shortRampWeaveBase = true;
+      }
+    }
+
     for (let i = 0; i < outs.length; i++) {
       const turn = outs[i];
       const v = turn.toEdge;
       if (v < 0 || v >= edgeCount) continue;
 
-      const turnPen = turn.turnPenaltySec || 0;
+      let turnPen = turn.turnPenaltySec || 0;
+      if (shortRampWeaveBase && (turn.turnType === 'left' || turn.turnType === 'uturn')) {
+        turnPen += 75.0;
+      }
       const vCost = getCost(v);
       const vEdge = edges[v];
       const vLen = Math.max(0.01, vEdge.length || 0);
@@ -955,6 +971,7 @@ export class NavSession {
             presetId: this.presetId,
             diversityStrength: this.diversityStrength,
             forcedStartEdgeId: curEdgeId,
+            prevEdgeId: this.edgeCursor > 0 ? edgeIds[this.edgeCursor - 1] : -1,
             goalRadius: this.route.goal.radius != null ? this.route.goal.radius : 5.0,
           }
         );
@@ -1089,6 +1106,44 @@ export class NavSession {
       rerouteHighlight: (simTime - this.lastRerouteSimTime < 4.0) && this.rerouteCount > 0,
       offCorridor: this.offCorridor,
       polyline: this.route.polyline ? this.route.polyline.map(p => [p[0], p[1], p[2]]) : [],
+    };
+  }
+
+  /**
+   * Lightweight read-only next turn hint for early lane pre-selection.
+   */
+  getNextTurnHint(vehicle) {
+    if (!this.route || !this.route.maneuvers || this.route.maneuvers.length === 0) return null;
+    const rg = this.roadGraph;
+    const edgeIds = this.route.edgeIds;
+    if (!rg || !edgeIds || edgeIds.length === 0) return null;
+    const cursor = this.edgeCursor;
+    const maneuvers = this.route.maneuvers;
+    let chosen = null;
+    for (let i = 0; i < maneuvers.length; i++) {
+      const m = maneuvers[i];
+      if (m.index < cursor) continue;
+      if (m.turnType === 'ramp_exit') continue;
+      chosen = m;
+      break;
+    }
+    if (!chosen || chosen.turnType === 'arrive') return null;
+    const curEdge = rg.edges[edgeIds[cursor]];
+    if (!curEdge) return null;
+    const fallbackS = (cursor === 0 && this.route.startS != null) ? this.route.startS : 0;
+    const curS = getVehicleSOnEdge(rg, edgeIds[cursor], vehicle, fallbackS);
+    let distM = Math.max(0, (curEdge.length || 0) - curS);
+    if (chosen.index > cursor) {
+      for (let k = cursor + 1; k <= chosen.index && k < edgeIds.length; k++) {
+        distM += rg.edges[edgeIds[k]].length || 0;
+      }
+    }
+    return {
+      turnType: chosen.turnType,
+      distM,
+      x: chosen.x,
+      y: chosen.y,
+      level: chosen.level || 0,
     };
   }
 

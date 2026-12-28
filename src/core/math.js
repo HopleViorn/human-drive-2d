@@ -42,6 +42,44 @@ export function pointToSegmentDist(px, py, x1, y1, x2, y2) {
   return Math.hypot(px - cx, py - cy);
 }
 
+function orient2d(ax, ay, bx, by, cx, cy) {
+  return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+}
+
+function onSegment2d(ax, ay, bx, by, px, py) {
+  return (
+    px >= Math.min(ax, bx) - 1e-9 &&
+    px <= Math.max(ax, bx) + 1e-9 &&
+    py >= Math.min(ay, by) - 1e-9 &&
+    py <= Math.max(ay, by) + 1e-9
+  );
+}
+
+export function segmentsIntersect(ax, ay, bx, by, cx, cy, dx, dy) {
+  if (
+    Math.max(ax, bx) < Math.min(cx, dx) - 1e-9 ||
+    Math.max(cx, dx) < Math.min(ax, bx) - 1e-9 ||
+    Math.max(ay, by) < Math.min(cy, dy) - 1e-9 ||
+    Math.max(cy, dy) < Math.min(ay, by) - 1e-9
+  ) {
+    return false;
+  }
+  const o1 = orient2d(ax, ay, bx, by, cx, cy);
+  const o2 = orient2d(ax, ay, bx, by, dx, dy);
+  const o3 = orient2d(cx, cy, dx, dy, ax, ay);
+  const o4 = orient2d(cx, cy, dx, dy, bx, by);
+  const eps = 1e-9;
+
+  if (((o1 > eps && o2 < -eps) || (o1 < -eps && o2 > eps)) && ((o3 > eps && o4 < -eps) || (o3 < -eps && o4 > eps))) {
+    return true;
+  }
+  if (Math.abs(o1) <= eps && onSegment2d(ax, ay, bx, by, cx, cy)) return true;
+  if (Math.abs(o2) <= eps && onSegment2d(ax, ay, bx, by, dx, dy)) return true;
+  if (Math.abs(o3) <= eps && onSegment2d(cx, cy, dx, dy, ax, ay)) return true;
+  if (Math.abs(o4) <= eps && onSegment2d(cx, cy, dx, dy, bx, by)) return true;
+  return false;
+}
+
 export function pointInPolygon(px, py, polygon) {
   let inside = false;
   for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
@@ -314,7 +352,8 @@ function sampleWallEdge(costmap, x, y, level) {
 }
 
 export function sampleBodyWallClearance(costmap, x, y, cos, sin, halfLength, halfWidth, level, center = costmap.sampleWallDist(x, y, level)) {
-  if (center > halfLength + halfWidth + 1.1) return center - halfLength - halfWidth;
+  const reach = Math.hypot(halfLength, halfWidth);
+  if (center > reach + 1.1) return center - reach;
   const fx = cos * halfLength;
   const fy = sin * halfLength;
   const sx = -sin * halfWidth;

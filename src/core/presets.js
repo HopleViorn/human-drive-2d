@@ -39,12 +39,12 @@ export const VEHICLE_TYPES = Object.freeze({
     bodyCircleCount: 3, circleOffset: 1.73, circleRadius: 1.07, keepRightWeight: 0.25, fleetShare: 0.16,
   }),
   bus: vehicleType('bus', '城市客车', 2, {
-    length: 8.8, width: 2.35, wheelbase: 4.6, maxSteer: 0.68, maxSteerRate: 0.95,
+    length: 8.8, width: 2.35, wheelbase: 4.6, maxSteer: 0.72, maxSteerRate: 0.95,
     maxAccel: 1.8, maxBrake: -5.2, maxSpeed: 12.5,
     bodyCircleCount: 4, circleOffset: 3.2, circleRadius: 1.2, keepRightWeight: 0.85, fleetShare: 0.11,
   }),
   articulated_bus: vehicleType('articulated_bus', '铰接公交', 3, {
-    length: 6.0, width: 2.35, wheelbase: 3.7, maxSteer: 0.64, maxSteerRate: 0.95,
+    length: 6.0, width: 2.35, wheelbase: 3.7, maxSteer: 0.70, maxSteerRate: 0.95,
     maxAccel: 1.6, maxBrake: -5.0, maxSpeed: 11.8, maxReverseSpeed: -2.0,
     bodyCircleCount: 3, circleOffset: 1.8, circleRadius: 1.2, keepRightWeight: 0.95, fleetShare: 0.07,
     totalLength: 11.1, hitchOffset: -3.15, hitchRearOffset: -1.7, trailerCenterOffset: 2.55,
@@ -52,7 +52,7 @@ export const VEHICLE_TYPES = Object.freeze({
     trailer: { length: 4.8, width: 2.35, wheelbase: 3.6, circleCount: 3, circleOffset: 1.2, circleRadius: 1.2 },
   }),
   semi_truck: vehicleType('semi_truck', '半挂牵引车', 4, {
-    length: 4.6, width: 2.35, wheelbase: 3.0, maxSteer: 0.63, maxSteerRate: 0.95,
+    length: 4.6, width: 2.35, wheelbase: 3.0, maxSteer: 0.72, maxSteerRate: 0.95,
     maxAccel: 1.4, maxBrake: -4.6, maxSpeed: 11.5, maxReverseSpeed: -2.0,
     bodyCircleCount: 2, circleOffset: 1.1, circleRadius: 1.2, keepRightWeight: 1, fleetShare: 0.10,
     totalLength: 11.0, hitchOffset: -1.1, hitchRearOffset: 0, trailerCenterOffset: 4.1,
@@ -70,6 +70,42 @@ export function getVehicleType(keyOrId) {
 
 export function isHeavyVehicle(vehicle) {
   return (vehicle.vehicleParams?.keepRightWeight ?? 0) >= 0.85;
+}
+
+export function getVehicleTurningMetrics(vp) {
+  const p = vp || VEHICLE_PARAMS;
+  const wb = p.wheelbase ?? VEHICLE_PARAMS.wheelbase;
+  const maxSteer = Math.max(0.05, p.maxSteer ?? VEHICLE_PARAMS.maxSteer);
+  const minTurnRadius = wb / Math.tan(maxSteer);
+  const trailerWheelbase = p.trailer ? (p.trailer.wheelbase ?? 0) : 0;
+  const overhangMargin = Math.max(0, ((p.length ?? VEHICLE_PARAMS.length) - wb) * 0.12);
+  const turnClass = p.trailer
+    ? 'T'
+    : (p.length ?? 4.4) >= 7.0 || (p.keepRightWeight ?? 0) >= 0.85
+      ? 'B'
+      : 'N';
+  const offTrackingAt = (R) => {
+    const r = Math.max(0.5, R);
+    if (trailerWheelbase > 0) {
+      return r - Math.sqrt(Math.max(0.25, r * r - trailerWheelbase * trailerWheelbase)) + overhangMargin * 0.5;
+    }
+    return overhangMargin;
+  };
+  let requiredRightTurnRadius;
+  if (turnClass === 'T') {
+    requiredRightTurnRadius = trailerWheelbase >= 4.5 ? 8.6 : 7.8;
+  } else if (turnClass === 'B') {
+    requiredRightTurnRadius = 7.4;
+  } else {
+    requiredRightTurnRadius = (p.length ?? 4.4) >= 5.2 ? 5.6 : 4.6;
+  }
+  return {
+    minTurnRadius,
+    trailerWheelbase,
+    offTrackingAt,
+    requiredRightTurnRadius,
+    turnClass,
+  };
 }
 
 export const RULE_GEOMETRY = Object.freeze({

@@ -6,13 +6,13 @@ const CELL_RES = 1.5;
 const HEADING_BINS = 24;
 const TRAILER_BINS = 8;
 const STEP_LEN = 2.2;
-const PRIMITIVES = [
-  { dir: 1, steer: -0.52, costMul: 1.15 },
-  { dir: 1, steer: 0.0, costMul: 1.0 },
-  { dir: 1, steer: 0.52, costMul: 1.15 },
-  { dir: -1, steer: -0.52, costMul: 2.35 },
-  { dir: -1, steer: 0.0, costMul: 2.0 },
-  { dir: -1, steer: 0.52, costMul: 2.35 },
+const PRIMITIVE_SPECS = [
+  { dir: 1, steerSign: -1, costMul: 1.15 },
+  { dir: 1, steerSign: 0, costMul: 1.0 },
+  { dir: 1, steerSign: 1, costMul: 1.15 },
+  { dir: -1, steerSign: -1, costMul: 2.35 },
+  { dir: -1, steerSign: 0, costMul: 2.0 },
+  { dir: -1, steerSign: 1, costMul: 2.35 },
 ];
 
 const _hyTrailerPose = { x: 0, y: 0, theta: 0, length: 0, width: 0 };
@@ -105,6 +105,12 @@ export function planHybridAStar(start, goal, costmap, staticObstacles = [], maxE
     VEHICLE_PARAMS.wheelbase;
   const maxSteer = spec.maxSteer ?? VEHICLE_PARAMS.maxSteer;
   const maxArt = spec.maxArticulation ?? Math.PI * 0.75;
+  const steerMag = Math.min(maxSteer, Math.max(0.52, maxSteer * 0.9));
+  const primitives = PRIMITIVE_SPECS.map((ps) => ({
+    dir: ps.dir,
+    steer: ps.steerSign * steerMag,
+    costMul: ps.costMul,
+  }));
 
   const egoProxy = {
     x: start.x,
@@ -259,8 +265,8 @@ export function planHybridAStar(start, goal, costmap, staticObstacles = [], maxE
       }
     }
 
-    for (let p = 0; p < PRIMITIVES.length; p++) {
-      const prim = PRIMITIVES[p];
+    for (let p = 0; p < primitives.length; p++) {
+      const prim = primitives[p];
       const steer = clamp(prim.steer, -maxSteer, maxSteer);
       const tanD = Math.tan(steer);
       const subSteps = 3;

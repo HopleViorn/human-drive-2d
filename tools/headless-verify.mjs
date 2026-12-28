@@ -29,10 +29,18 @@ for (const cfg of BENCHMARKS) {
     cfg.scenarioId === 'urban_grid'
       ? new JunctionFlowMonitor(world.scenario, { lightsEnabled: lightsOn })
       : null;
+  const dMonitor = world.createLaneDisciplineMonitor();
+  const sMonitor = world.createStuckMonitor({ stuckThresholdSec: 10.0 });
 
   const steps = Math.round(cfg.maxSec * 60);
   for (let i = 0; i < steps; i++) {
     world.step();
+    if (i % 6 === 5) {
+      dMonitor.sample(world.getAllAgents(), 0.1, world.simTime);
+    }
+    if (i % 12 === 11) {
+      sMonitor.sample(world.getAllAgents(), 0.2, world.simTime);
+    }
     if (jMonitor && i % 15 === 0) {
       jMonitor.sample(world.getAllAgents(), 0.25, lightsOn);
     }
@@ -45,6 +53,8 @@ for (const cfg of BENCHMARKS) {
   }
 
   const jSummary = jMonitor ? jMonitor.getSummary({ jamThresholdSec: 7.0 }) : null;
+  const dSummary = dMonitor.getSummary();
+  const sSummary = sMonitor.getSummary({ stuckThresholdSec: 10.0 });
   const s = world.stats;
   const checks = {
     egoNoCollision: s.collisions === 0,
@@ -76,6 +86,13 @@ for (const cfg of BENCHMARKS) {
   if (jSummary) {
     checks.junctionFlow = jSummary.deadlockedCount === 0 && jSummary.worstJamStreakSec < 7.0;
   }
+  if (cfg.scenarioId === 'urban_grid') {
+    checks.laneDiscipline = dSummary.weavingPerAgentMin <= 1.5 && dSummary.wrongTurnLanePct <= 15.0;
+  }
+  checks.noStuck =
+    cfg.scenarioId === 'five_way'
+      ? sSummary.activeStuckAtEnd === 0 && sSummary.worstStuckSec < 20.0
+      : sSummary.stuckVehicleCount === 0;
 
   const passed = Object.values(checks).every(Boolean);
   if (!passed) allPassed = false;
@@ -97,6 +114,12 @@ for (const cfg of BENCHMARKS) {
     cornerV: Number.isFinite(s.minCornerSpeed) ? Number(s.minCornerSpeed.toFixed(2)) : null,
     jamS: jSummary ? Number(jSummary.worstJamStreakSec.toFixed(1)) : null,
     jDead: jSummary ? jSummary.deadlockedCount : null,
+    weave: dSummary.weavingEvents,
+    solidX: dSummary.solidWhiteCrossings,
+    gore: dSummary.goreZoneIntrusions,
+    wrongLn: dSummary.wrongTurnLaneEntries,
+    stuck: sSummary.stuckVehicleCount,
+    maxStK: Number(sSummary.worstStuckSec.toFixed(1)),
     checks,
   });
 }
@@ -117,6 +140,12 @@ console.log(
   'FrmMs'.padEnd(7),
   'JamS'.padEnd(6),
   'JDead'.padEnd(6),
+  'Weave'.padEnd(6),
+  'SolidX'.padEnd(7),
+  'Gore'.padEnd(5),
+  'WrongLn'.padEnd(8),
+  'Stuck'.padEnd(6),
+  'MaxStK'.padEnd(7),
   'Borrow'.padEnd(7),
   'CrnrV'
 );
@@ -136,6 +165,12 @@ for (const r of results) {
     String(r.frameMs).padEnd(7),
     (r.jamS === null ? '-' : `${r.jamS}s`).padEnd(6),
     (r.jDead === null ? '-' : String(r.jDead)).padEnd(6),
+    String(r.weave).padEnd(6),
+    String(r.solidX).padEnd(7),
+    String(r.gore).padEnd(5),
+    String(r.wrongLn).padEnd(8),
+    String(r.stuck).padEnd(6),
+    `${r.maxStK}s`.padEnd(7),
     String(r.borrow).padEnd(7),
     r.cornerV === null ? '-' : String(r.cornerV)
   );

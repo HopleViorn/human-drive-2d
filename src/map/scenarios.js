@@ -1240,8 +1240,8 @@ function buildPlazaChaosScenario() {
   ];
   const westRoad = rectanglePolygon(11, 40, 28, 13, 0);
   const eastRoad = rectanglePolygon(109, 40, 28, 13, 0);
-  const northRoad = rectanglePolygon(60, 9, 12, 22, Math.PI * 0.5);
-  const southRoad = rectanglePolygon(60, 71, 12, 22, Math.PI * 0.5);
+  const northRoad = rectanglePolygon(60, 9, 22, 12, Math.PI * 0.5);
+  const southRoad = rectanglePolygon(60, 71, 22, 12, Math.PI * 0.5);
 
   const buildings = [
     rectanglePolygon(10, 12, 24, 18, 0),
@@ -1348,6 +1348,7 @@ export function createScenario(id = 'five_way') {
   if (!s.bridgePiers) s.bridgePiers = [];
   if (!s.goreZones) s.goreZones = [];
   if (!s.mergeLines) s.mergeLines = [];
+  if (!s.solidLines) s.solidLines = [];
   if (s.enableRoadHierarchy === undefined) s.enableRoadHierarchy = false;
   return s;
 }

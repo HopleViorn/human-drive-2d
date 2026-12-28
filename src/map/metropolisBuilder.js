@@ -629,6 +629,7 @@ export function buildMetropolisRingScenario() {
   // Natural flared acceleration/deceleration transitions, dashed merge/diverge lines & gore zones
   const goreZones = [];
   const mergeLines = [];
+  const solidLines = [];
   const rampTransitions = [];
   const addTransition = (rampIdx, kind, level, mx, my, dir, mainHalfW, tLen = 20, pLen = 10) => {
     const tr = buildRampTransition({
@@ -687,6 +688,28 @@ export function buildMetropolisRingScenario() {
   addTransition(18, 'merge',   1, IN_E_X,  426,   [0, 1],  W_EXP * 0.5,  14, 6, 3.4);
   addTransition(19, 'diverge', 1, OUT_E_X, 426,   [0, -1], W_EXP * 0.5,  14, 6, 3.4);
   addTransition(19, 'merge',   0, 876,     H_MID, [1, 0],  W_ART8 * 0.5, 14, 6, 3.4);
+
+  // Upstream 20m white solid channelization lines before diverge gore zones
+  solidLines.push(
+    // L1 3-lane expressway diverges (divider between lane 1 and outermost exit lane 2 at +1.8m right of travel dir)
+    { x1: 616, y1: OUT_N_Y - 1.8, x2: 596, y2: OUT_N_Y - 1.8, level: 1, kind: 'white', cost: 75.0 },
+    { x1: 344, y1: IN_N_Y + 1.8, x2: 364, y2: IN_N_Y + 1.8, level: 1, kind: 'white', cost: 75.0 },
+    { x1: 616, y1: IN_S_Y - 1.8, x2: 596, y2: IN_S_Y - 1.8, level: 1, kind: 'white', cost: 75.0 },
+    { x1: 344, y1: OUT_S_Y + 1.8, x2: 364, y2: OUT_S_Y + 1.8, level: 1, kind: 'white', cost: 75.0 },
+    // L0 8-lane H_MID cloverleaf outer diverges (divider between lane 2 and outermost exit lane 3 at ±10.5m)
+    { x1: 646, y1: H_MID + 10.5, x2: 666, y2: H_MID + 10.5, level: 0, kind: 'white', cost: 75.0 },
+    { x1: 892, y1: H_MID - 10.5, x2: 876, y2: H_MID - 10.5, level: 0, kind: 'white', cost: 75.0 }
+  );
+
+  // Mid-block 36m white no-lane-change solid lines
+  for (const off of [-7.2, -3.6, 3.6, 7.2]) {
+    solidLines.push({ x1: 382, y1: H_N + off, x2: 418, y2: H_N + off, level: 0, kind: 'white', cost: 75.0 });
+    solidLines.push({ x1: 542, y1: H_S + off, x2: 578, y2: H_S + off, level: 0, kind: 'white', cost: 75.0 });
+  }
+  for (const off of [-1.8, 1.8]) {
+    solidLines.push({ x1: 455, y1: OUT_N_Y + off, x2: 491, y2: OUT_N_Y + off, level: 1, kind: 'white', cost: 75.0 });
+    solidLines.push({ x1: 455, y1: IN_N_Y + off, x2: 491, y2: IN_N_Y + off, level: 1, kind: 'white', cost: 75.0 });
+  }
 
   // Ground intersection openZones & junctions (with exact 2/4/6/8-lane channelization)
   const openZones = [makeCirclePoly(RB_X, RB_Y, RB_OUTER_R + 0.6, 40)];
@@ -1184,6 +1207,7 @@ export function buildMetropolisRingScenario() {
     rampTransitions,
     goreZones,
     mergeLines,
+    solidLines,
     bridgePiers,
     openZones,
     islands: [{ x: RB_X, y: RB_Y, radius: RB_ISLAND_R, level: 0 }],

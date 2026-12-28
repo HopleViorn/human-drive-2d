@@ -12,6 +12,8 @@ import { PedestrianManager } from '../ped/pedestrianManager.js';
 import { Vehicle } from './vehicle.js';
 import { TrafficManager } from './traffic.js';
 import { TrafficLightManager } from './trafficLights.js';
+import { LaneDisciplineMonitor } from './laneDisciplineMetrics.js';
+import { StuckVehicleMonitor } from './stuckMetrics.js';
 import { AgentController } from '../ai/agentController.js';
 import { buildRoadGraph } from '../nav/roadGraph.js';
 import { TrafficStateEstimator } from '../nav/trafficState.js';
@@ -711,6 +713,14 @@ export class SimulationWorld {
     }
     if (!chosen) chosen = exits[(this.goalExitCursor + 1) % exits.length];
     this.setGoal(chosen.x, chosen.y, goalRadius, chosen.level || 0);
+  }
+
+  createLaneDisciplineMonitor(opts = {}) {
+    return new LaneDisciplineMonitor(this.scenario, this.costmap, opts);
+  }
+
+  createStuckMonitor(opts = {}) {
+    return new StuckVehicleMonitor(this.scenario, this.costmap, opts);
   }
 
   getClearanceToNearestObstacle() {

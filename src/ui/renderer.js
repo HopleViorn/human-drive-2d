@@ -1189,6 +1189,44 @@ export class SimulationRenderer {
       ctx.stroke();
       ctx.restore();
     }
+
+    const solidLines = scenario.solidLines || [];
+    if (solidLines.length > 0) {
+      ctx.save();
+      ctx.setLineDash([]);
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      for (let i = 0; i < solidLines.length; i++) {
+        const sl = solidLines[i];
+        if (!sl || (sl.level || 0) !== level) continue;
+        if (sl.kind === 'yellow') {
+          ctx.strokeStyle = 'rgba(250, 204, 21, 0.88)';
+          ctx.lineWidth = 0.28;
+        } else {
+          ctx.strokeStyle = 'rgba(248, 250, 252, 0.90)';
+          ctx.lineWidth = 0.26;
+        }
+        if (Array.isArray(sl.points) && sl.points.length >= 2) {
+          ctx.beginPath();
+          ctx.moveTo(sl.points[0][0], sl.points[0][1]);
+          for (let k = 1; k < sl.points.length; k++) {
+            ctx.lineTo(sl.points[k][0], sl.points[k][1]);
+          }
+          ctx.stroke();
+        } else if (
+          Number.isFinite(sl.x1) &&
+          Number.isFinite(sl.y1) &&
+          Number.isFinite(sl.x2) &&
+          Number.isFinite(sl.y2)
+        ) {
+          ctx.beginPath();
+          ctx.moveTo(sl.x1, sl.y1);
+          ctx.lineTo(sl.x2, sl.y2);
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
+    }
   }
 
   drawJunctionMarkings(ctx, world) {

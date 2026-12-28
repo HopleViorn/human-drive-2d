@@ -405,10 +405,17 @@ export class TrafficManager {
     let x = baseX;
     let y = baseY;
     let shifted = false;
+    const nearJunction =
+      Array.isArray(this.scenario?.junctions) &&
+      this.scenario.junctions.some(
+        (j) => (j.level || 0) === level && Math.hypot(j.x - baseX, j.y - baseY) < 35.0
+      );
     if (
       heavyKeepRightEnabled &&
-      spec.keepRightWeight > 0 &&
+      spec.keepRightWeight >= 0.85 &&
       laneInfo.onRoad &&
+      laneInfo.roadClass === ROAD_CLASS.EXPRESSWAY &&
+      !nearJunction &&
       laneInfo.laneCount >= 2 &&
       laneInfo.laneIndex < laneInfo.laneCount - 1 &&
       laneInfo.outerOff !== undefined &&
