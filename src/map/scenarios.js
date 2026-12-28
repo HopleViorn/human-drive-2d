@@ -1346,6 +1346,8 @@ export function createScenario(id = 'five_way') {
   if (!s.elevatedRoadPolygons) s.elevatedRoadPolygons = [];
   if (!s.ramps) s.ramps = [];
   if (!s.bridgePiers) s.bridgePiers = [];
+  if (!s.goreZones) s.goreZones = [];
+  if (!s.mergeLines) s.mergeLines = [];
   if (s.enableRoadHierarchy === undefined) s.enableRoadHierarchy = false;
   return s;
 }

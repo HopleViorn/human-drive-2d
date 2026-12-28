@@ -678,8 +678,19 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
     let slowInBoxCount = 0;
     const exitPt = turnGuide.points[turnGuide.points.length - 1];
     const guideMid = turnGuide.points[Math.floor(turnGuide.points.length * 0.5)];
-    const wrongLeft = isMultiLane && turnGuide.turnType === 'left' && laneIndex > 0;
-    const wrongRight = isMultiLane && turnGuide.turnType === 'right' && laneIndex < laneCount - 1;
+    const allowedLanes = turnGuide.allowedLaneIndices;
+    const wrongLeft =
+      isMultiLane &&
+      turnGuide.turnType === 'left' &&
+      (allowedLanes && allowedLanes.length > 0
+        ? laneIndex > allowedLanes[allowedLanes.length - 1]
+        : laneIndex > 0);
+    const wrongRight =
+      isMultiLane &&
+      turnGuide.turnType === 'right' &&
+      (allowedLanes && allowedLanes.length > 0
+        ? laneIndex < allowedLanes[0]
+        : laneIndex < laneCount - 1);
 
     for (let i = 0; i < list.length; i++) {
       const o = list[i];

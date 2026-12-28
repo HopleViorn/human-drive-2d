@@ -93,10 +93,12 @@ export class TrafficLightManager {
     for (let i = 0; i < this.lights.length; i++) {
       const light = this.lights[i];
       if (Math.abs(vz - (light.level || 0)) >= RULE_GEOMETRY.elevationSep) continue;
-      // Fast reject outside 42m of intersection center
+      // Fast reject outside intersection influence radius (scales up for 6/8-lane arterials)
       const ldx = vx - light.x;
       const ldy = vy - light.y;
-      if (ldx * ldx + ldy * ldy > 42 * 42) continue;
+      const maxHalf = Math.max(light.ewHalfRoad || 0, light.nsHalfRoad || 0);
+      const maxR = maxHalf >= 10.0 ? maxHalf + 36 : 42;
+      if (ldx * ldx + ldy * ldy > maxR * maxR) continue;
 
       const state = this.getLightState(light, simTime);
       const apps = light.approaches;
@@ -193,10 +195,12 @@ export class TrafficLightManager {
       if (Math.abs(egoZ - (light.level || 0)) >= RULE_GEOMETRY.elevationSep) continue;
       const pdx = x - light.x;
       const pdy = y - light.y;
-      if (pdx * pdx + pdy * pdy > 17 * 17) continue;
+      const boxR = Math.max(17, Math.max(light.ewHalfRoad || 8, light.nsHalfRoad || 8) + 8.5);
+      if (pdx * pdx + pdy * pdy > boxR * boxR) continue;
       const edx = ego.x - light.x;
       const edy = ego.y - light.y;
-      if (edx * edx + edy * edy > 34 * 34) continue;
+      const egoR = Math.max(34, boxR * 2);
+      if (edx * edx + edy * edy > egoR * egoR) continue;
       const state = this.getLightState(light, simTime);
       const apps = light.approaches;
       if (apps && apps.length > 0) {

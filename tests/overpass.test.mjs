@@ -5,6 +5,7 @@ import { DRIVER_PRESETS, ROAD_CLASS } from '../src/core/presets.js';
 import { createScenario } from '../src/map/scenarios.js';
 import { CostMap } from '../src/map/costmap.js';
 import { FlowField, buildFlowField, getCachedFlowField } from '../src/map/flowfield.js';
+import { getLegLaneTurns, getAllowedLanesForTurn, JunctionGuideResolver } from '../src/map/junctionGuides.js';
 import { Vehicle } from '../src/sim/vehicle.js';
 import { AgentController } from '../src/ai/agentController.js';
 import { SimulationWorld } from '../src/sim/world.js';
@@ -441,13 +442,15 @@ test('ParallelSimulationWorld dynamic worker scaling (2 -> 4 -> 1) stays bit-exa
   }
 });
 
-test('metropolis_ring topology, dual-level FlowField reachability, and pedestrian invariants', () => {
+test('metropolis_ring topology, 6/8-lane CostMap, gore transitions, reachability, and pedestrian invariants', () => {
   const s = createScenario('metropolis_ring');
   assert.equal(s.worldWidth, 960);
   assert.equal(s.worldHeight, 640);
   assert.equal(s.numLevels, 2);
   assert.equal(s.enableRoadHierarchy, true);
   assert.equal(s.ramps.length, 20, 'Expected 3 diamonds (12) + 1 cloverleaf (8) = 20 ramps');
+  assert.ok(s.goreZones.length >= 20, `Expected >= 20 gore zones, got ${s.goreZones.length}`);
+  assert.ok(s.mergeLines.length >= 20, `Expected >= 20 merge/diverge lines, got ${s.mergeLines.length}`);
 
   const cm = new CostMap(s, { useSharedBuffer: true });
   assert.equal(cm.numLevels, 2);
@@ -455,47 +458,82 @@ test('metropolis_ring topology, dual-level FlowField reachability, and pedestria
   assert.equal(cm.gridW, 768);
   assert.equal(cm.gridH, 512);
 
-  // All 4 straight sides of both L1 loops are continuously walkable
-  for (let x = 226; x <= 734; x += 4) {
-    assert.equal(cm.isWalkableWorld(x, 152, 1), true, `Outer N WB gap at x=${x}`);
-    assert.equal(cm.isWalkableWorld(x, 164, 1), true, `Inner N EB gap at x=${x}`);
-    assert.equal(cm.isWalkableWorld(x, 488, 1), true, `Outer S EB gap at x=${x}`);
-    assert.equal(cm.isWalkableWorld(x, 476, 1), true, `Inner S WB gap at x=${x}`);
+  // Verify 8-lane (lpd=4), 6-lane (lpd=3), 4-lane (lpd=2) & 3-lane one-way L1 expressway CostMap semantics
+  const info = {};
+  cm.sampleLaneInfo(370, 320 + 12.25, 0, info, undefined, undefined, 0);
+  assert.equal(info.onRoad, true);
+  assert.equal(info.laneCount, 4, 'Central H_MID must be 8-lane (4 lanes per dir)');
+  assert.equal(info.laneIndex, 3);
+  cm.sampleLaneInfo(370, 320 + 1.75, 0, info, undefined, undefined, 0);
+  assert.equal(info.laneIndex, 0);
+
+  cm.sampleLaneInfo(400, 46 + 9.0, 0, info, undefined, undefined, 0);
+  assert.equal(info.onRoad, true);
+  assert.equal(info.laneCount, 3, 'Perimeter H_N must be 6-lane (3 lanes per dir)');
+  assert.equal(info.laneIndex, 2);
+
+  cm.sampleLaneInfo(330 + 5.4, 210, -Math.PI * 0.5, info, undefined, undefined, 0);
+  assert.equal(info.onRoad, true);
+  assert.equal(info.laneCount, 2, 'Collector V_C1 must be 4-lane (2 lanes per dir)');
+
+  cm.sampleLaneInfo(460, 163 + 3.6, 0, info, undefined, undefined, 1);
+  assert.equal(info.onRoad, true);
+  assert.equal(info.isOneWay, true);
+  assert.equal(info.laneCount, 3, 'L1 Elevated Ring must be 3-lane one-way per deck');
+  assert.equal(info.laneIndex, 2);
+
+  // All 4 straight sides of both 3-lane L1 loops are continuously walkable
+  for (let x = 225; x <= 735; x += 4) {
+    assert.equal(cm.isWalkableWorld(x, 148, 1), true, `Outer N WB gap at x=${x}`);
+    assert.equal(cm.isWalkableWorld(x, 163, 1), true, `Inner N EB gap at x=${x}`);
+    assert.equal(cm.isWalkableWorld(x, 492, 1), true, `Outer S EB gap at x=${x}`);
+    assert.equal(cm.isWalkableWorld(x, 477, 1), true, `Inner S WB gap at x=${x}`);
   }
-  for (let y = 194; y <= 446; y += 4) {
-    assert.equal(cm.isWalkableWorld(184, y, 1), true, `Outer W SB gap at y=${y}`);
-    assert.equal(cm.isWalkableWorld(196, y, 1), true, `Inner W NB gap at y=${y}`);
-    assert.equal(cm.isWalkableWorld(776, y, 1), true, `Outer E NB gap at y=${y}`);
-    assert.equal(cm.isWalkableWorld(764, y, 1), true, `Inner E SB gap at y=${y}`);
+  for (let y = 193; y <= 447; y += 4) {
+    assert.equal(cm.isWalkableWorld(180, y, 1), true, `Outer W SB gap at y=${y}`);
+    assert.equal(cm.isWalkableWorld(195, y, 1), true, `Inner W NB gap at y=${y}`);
+    assert.equal(cm.isWalkableWorld(780, y, 1), true, `Outer E NB gap at y=${y}`);
+    assert.equal(cm.isWalkableWorld(765, y, 1), true, `Inner E SB gap at y=${y}`);
   }
   // All 4 curved corner arcs on both loops are continuously walkable
   for (const [cx, cy, a0, a1] of [
-    [226, 194, -Math.PI * 0.5, -Math.PI],
-    [226, 446, Math.PI, Math.PI * 0.5],
-    [734, 446, Math.PI * 0.5, 0],
-    [734, 194, 0, -Math.PI * 0.5],
+    [225, 193, -Math.PI * 0.5, -Math.PI],
+    [225, 447, Math.PI, Math.PI * 0.5],
+    [735, 447, Math.PI * 0.5, 0],
+    [735, 193, 0, -Math.PI * 0.5],
   ]) {
     for (let k = 0; k <= 16; k++) {
       const a = a0 + ((a1 - a0) * k) / 16;
-      assert.equal(cm.isWalkableWorld(cx + Math.cos(a) * 42, cy + Math.sin(a) * 42, 1), true, `Outer arc gap at (${cx},${cy}) k=${k}`);
+      assert.equal(cm.isWalkableWorld(cx + Math.cos(a) * 45, cy + Math.sin(a) * 45, 1), true, `Outer arc gap at (${cx},${cy}) k=${k}`);
       assert.equal(cm.isWalkableWorld(cx + Math.cos(a) * 30, cy + Math.sin(a) * 30, 1), true, `Inner arc gap at (${cx},${cy}) k=${k}`);
     }
   }
 
-  // East cloverleaf grade separation: H_MID (L0) & East Ring (L1) both walkable & classified
-  assert.equal(cm.isWalkableWorld(770, 320, 0), true);
-  assert.equal(cm.isWalkableWorld(776, 320, 1), true);
-  assert.equal(cm.sampleRoadClass(776, 250, 1), ROAD_CLASS.EXPRESSWAY);
-  assert.equal(cm.sampleRoadClass(880, 325.7, 0), ROAD_CLASS.ARTERIAL);
+  // Zero blockages on all 20 ramps and zero piers on ground roads
+  for (const r of s.ramps) {
+    for (const p of r.centerline) {
+      if (p.uElev <= 0.66) assert.equal(cm.isWalkableWorld(p.x, p.y, 0), true, `Ramp ${r.id} blocked on L0 at (${p.x.toFixed(1)},${p.y.toFixed(1)})`);
+      if (p.uElev >= 0.34) assert.equal(cm.isWalkableWorld(p.x, p.y, 1), true, `Ramp ${r.id} blocked on L1 at (${p.x.toFixed(1)},${p.y.toFixed(1)})`);
+    }
+  }
+  for (const pier of s.bridgePiers) {
+    assert.equal(cm.isWalkableWorld(pier.x, pier.y, 0), false, `Bridge pier (${pier.x},${pier.y}) must not sit on roadway`);
+  }
+
+  // East cloverleaf grade separation: 8-lane H_MID (L0) & 3-lane East Ring (L1) both walkable & classified
+  assert.equal(cm.isWalkableWorld(772, 320, 0), true);
+  assert.equal(cm.isWalkableWorld(780, 320, 1), true);
+  assert.equal(cm.sampleRoadClass(780, 250, 1), ROAD_CLASS.EXPRESSWAY);
+  assert.equal(cm.sampleRoadClass(882, 332.25, 0), ROAD_CLASS.ARTERIAL);
 
   // Cross-network FlowField reachability
-  const ffEastRing = new FlowField(cm, 777.9, 214, 6.5, { goalLevel: 1 });
-  assert.ok(Number.isFinite(ffEastRing.sampleDist(485.7, 560, 0)), 'L0 V_MID must reach L1 East Ring');
-  assert.ok(Number.isFinite(ffEastRing.sampleDist(18, 325.7, 0)), 'L0 West H_MID must reach L1 East Ring');
-  const ffEastExit = new FlowField(cm, 944, 323.8, 5.2, { goalLevel: 0 });
-  assert.ok(Number.isFinite(ffEastExit.sampleDist(400, 489.9, 1)), 'L1 South Ring EB must reach L0 East H_MID via cloverleaf');
-  const ffNorthExit = new FlowField(cm, 483.8, 16, 5.2, { goalLevel: 0 });
-  assert.ok(Number.isFinite(ffNorthExit.sampleDist(400, 489.9, 1)), 'L1 South Ring EB must reach L0 North V_MID via diamond');
+  const ffEastRing = new FlowField(cm, 783.6, 204, 6.5, { goalLevel: 1 });
+  assert.ok(Number.isFinite(ffEastRing.sampleDist(492.25, 564, 0)), 'L0 8-lane V_MID must reach L1 East Ring');
+  assert.ok(Number.isFinite(ffEastRing.sampleDist(18, 332.25, 0)), 'L0 West H_MID must reach L1 East Ring');
+  const ffEastExit = new FlowField(cm, 944, 325.25, 5.2, { goalLevel: 0 });
+  assert.ok(Number.isFinite(ffEastExit.sampleDist(400, 495.6, 1)), 'L1 South Ring EB must reach L0 East H_MID via cloverleaf');
+  const ffNorthExit = new FlowField(cm, 485.25, 16, 5.2, { goalLevel: 0 });
+  assert.ok(Number.isFinite(ffNorthExit.sampleDist(400, 495.6, 1)), 'L1 South Ring EB must reach L0 North V_MID via diamond');
 
   // Pedestrian graph invariants: 100% connected, off ground roads, off buildings
   const g = s.sidewalkGraph;
@@ -518,6 +556,52 @@ test('metropolis_ring topology, dual-level FlowField reachability, and pedestria
     const gy = Math.floor(n.y / cm.cellSize);
     assert.equal(cm.isBuilding[cm.idx(gx, gy, 0)], 0, `Ped node ${n.id} (${n.x},${n.y}) must not be inside building`);
   }
+});
+
+test('Per-lane turn channelization: 6/8-lane turn arrows and straight vehicle leaves dedicated left-turn lane', () => {
+  const s = createScenario('metropolis_ring');
+  const j8x6 = s.junctions.find((j) => j.x === 480 && j.y === 46); // V_MID (8-lane) x H_N (6-lane)
+  assert.ok(j8x6, 'Expected V_MID x H_N junction');
+  const idxVmidSouth = j8x6.legs.findIndex((l) => l.dirX === 0 && l.dirY === 1);
+  const idxHnWest = j8x6.legs.findIndex((l) => l.dirX === -1 && l.dirY === 0);
+  assert.deepEqual(getLegLaneTurns(j8x6, idxVmidSouth), ['L', 'S', 'S', 'R']);
+  assert.deepEqual(getLegLaneTurns(j8x6, idxHnWest), ['L', 'S', 'SR']);
+  assert.deepEqual(getAllowedLanesForTurn(j8x6, idxVmidSouth, 'left'), [0]);
+  assert.deepEqual(getAllowedLanesForTurn(j8x6, idxVmidSouth, 'straight'), [1, 2]);
+  assert.deepEqual(getAllowedLanesForTurn(j8x6, idxVmidSouth, 'right'), [3]);
+
+  // Straight car starting in dedicated left-turn Lane 0 of 8-lane H_MID approaching V_C1 (330, 320) shifts out to Lane 1
+  const world = new SimulationWorld({
+    scenarioId: 'metropolis_ring',
+    agentCount: 1,
+    pedestrianCount: 0,
+    autoRotateGoal: false,
+    seed: 2026,
+  });
+  world.setTrafficLightsEnabled(false);
+  world.ego.x = 276;
+  world.ego.y = 320 + 1.75; // Lane 0 ('L' only) on EB H_MID
+  world.ego.theta = 0;
+  world.ego.level = 0;
+  world.ego.z = 0;
+  world.ego.v = 6.0;
+  world.setGoal(420, 320 + 5.25, 5.5, 0);
+
+  const resolver = new JunctionGuideResolver(world.scenario.junctions);
+  const resolved = resolver.resolveForAgent(world.ego, world.egoFlowField, null);
+  assert.ok(resolved && resolved.guide.turnType === 'straight');
+  assert.equal(resolved.guide.preferredLaneIdx, 1, 'Straight car in dedicated L lane 0 must target straight lane 1');
+
+  let shiftedOutOfLane0 = false;
+  for (let i = 0; i < 60 * 10; i++) {
+    world.step();
+    if (world.ego.x > 316 && world.ego.x < 340 && world.ego.y > 320 + 3.5) {
+      shiftedOutOfLane0 = true;
+      break;
+    }
+  }
+  assert.equal(world.stats.allAgentCollisions, 0);
+  assert.equal(shiftedOutOfLane0, true, `Expected straight car to shift out of dedicated left lane 0 before (330,320), y=${world.ego.y.toFixed(2)}`);
 });
 
 test('metropolis_ring: Ego climbs South Diamond onto L1 Ring, curves SE viaduct, and reaches East Ring goal', () => {
@@ -544,7 +628,7 @@ test('metropolis_ring: Ego climbs South Diamond onto L1 Ring, curves SE viaduct,
   assert.equal(world.stats.goalReached, true, `Expected Ego to reach L1 East Ring goal, ended at (${world.ego.x.toFixed(1)},${world.ego.y.toFixed(1)},L${world.ego.level})`);
 });
 
-test('metropolis_ring (80 cars + 50 peds, 4 workers SAB) circulates 55s across L0 and L1 smoothly', async () => {
+test('metropolis_ring (80 cars + 50 peds, 4 workers SAB) circulates 60s across L0 and L1 smoothly', async () => {
   const world = await ParallelSimulationWorld.create({
     scenarioId: 'metropolis_ring',
     agentCount: 80,
@@ -558,7 +642,7 @@ test('metropolis_ring (80 cars + 50 peds, 4 workers SAB) circulates 55s across L
   try {
     world.setTrafficLightsEnabled(true);
     const monitor = new JunctionFlowMonitor(world.scenario, { lightsEnabled: true });
-    for (let step = 0; step < 55 * 60; step++) {
+    for (let step = 0; step < 60 * 60; step++) {
       await world.step();
       if (step % 15 === 0) {
         monitor.sample(world.getAllAgents(), 0.25, true, world.simTime, world.trafficLights);
@@ -569,9 +653,10 @@ test('metropolis_ring (80 cars + 50 peds, 4 workers SAB) circulates 55s across L
     const l0Count = agents.filter((a) => (a.vehicle.level || 0) === 0).length;
     const l1Count = agents.filter((a) => (a.vehicle.level || 0) === 1).length;
     assert.equal(world.stats.pedestrianCollisions, 0, `Expected 0 ped collisions, got ${world.stats.pedestrianCollisions}`);
+    assert.ok(world.stats.allAgentCollisions <= 1, `Expected <= 1 vehicle collision, got ${world.stats.allAgentCollisions}`);
     assert.equal(summary.deadlockedCount, 0, `Expected 0 deadlocks, got ${summary.deadlockedCount}: ${JSON.stringify(summary.junctions.filter((j) => j.deadlocked))}`);
     assert.ok(l0Count >= 20, `Expected active L0 traffic >= 20, got ${l0Count}`);
-    assert.ok(l1Count >= 8, `Expected active L1 ring traffic >= 8, got ${l1Count}`);
+    assert.ok(l1Count >= 10, `Expected active L1 ring traffic >= 10, got ${l1Count}`);
     assert.ok(world.stats.npcTripsCompleted >= 6, `Expected >= 6 trips completed, got ${world.stats.npcTripsCompleted}`);
     assert.ok(world.stats.fleetWrongWayPct < 3.5, `Expected wrong-way < 3.5%, got ${world.stats.fleetWrongWayPct.toFixed(2)}%`);
   } finally {

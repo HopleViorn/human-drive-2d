@@ -236,6 +236,14 @@ export class CostMap {
 
     const gRoadPolys = [...(roadPolygons || [])];
     const eRoadPolys = [...elevatedRoadPolygons];
+    const rampTransitions = scenario.rampTransitions || [];
+    for (let t = 0; t < rampTransitions.length; t++) {
+      const tr = rampTransitions[t];
+      if (!tr) continue;
+      const target = (tr.level || 0) === 1 ? eRoadPolys : gRoadPolys;
+      if (tr.auxiliaryPolygon) target.push(tr.auxiliaryPolygon);
+      if (tr.goreDeckPolygon) target.push(tr.goreDeckPolygon);
+    }
     for (let r = 0; r < ramps.length; r++) {
       if (ramps[r].groundPolygon) gRoadPolys.push(ramps[r].groundPolygon);
       if (ramps[r].elevatedPolygon) eRoadPolys.push(ramps[r].elevatedPolygon);
@@ -376,6 +384,42 @@ export class CostMap {
         this.staticSoftCost[i] = 16 * p * p;
       } else {
         this.staticSoftCost[i] = 0;
+      }
+    }
+
+    // 3b. Painted ramp gore zones (gentle soft-cost deterrence so vehicles follow merge/diverge lines)
+    const goreZones = scenario.goreZones || [];
+    if (goreZones.length > 0) {
+      for (let g = 0; g < goreZones.length; g++) {
+        const gz = goreZones[g];
+        if (!gz || !gz.polygon || gz.polygon.length < 3) continue;
+        const lv = gz.level > 0 && this.numLevels > 1 ? 1 : 0;
+        const pen = gz.cost !== undefined ? gz.cost : 10.0;
+        if (pen <= 0) continue;
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+        for (let k = 0; k < gz.polygon.length; k++) {
+          const px = gz.polygon[k][0];
+          const py = gz.polygon[k][1];
+          if (px < minX) minX = px;
+          if (px > maxX) maxX = px;
+          if (py < minY) minY = py;
+          if (py > maxY) maxY = py;
+        }
+        const gx0 = Math.max(0, Math.floor(minX / cs));
+        const gx1 = Math.min(this.gridW - 1, Math.ceil(maxX / cs));
+        const gy0 = Math.max(0, Math.floor(minY / cs));
+        const gy1 = Math.min(this.gridH - 1, Math.ceil(maxY / cs));
+        for (let gy = gy0; gy <= gy1; gy++) {
+          const wy = (gy + 0.5) * cs;
+          for (let gx = gx0; gx <= gx1; gx++) {
+            const wx = (gx + 0.5) * cs;
+            const i = this.idx(gx, gy, lv);
+            if (!this.walkable[i]) continue;
+            if (pointInPolygon(wx, wy, gz.polygon)) {
+              this.staticSoftCost[i] = Math.max(this.staticSoftCost[i], pen);
+            }
+          }
+        }
       }
     }
 

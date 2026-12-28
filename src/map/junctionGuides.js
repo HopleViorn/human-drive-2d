@@ -13,6 +13,91 @@ function pickLaneOff(leg, laneIdx) {
   return leg.halfRoad * ((idx + 0.5) / lpd);
 }
 
+export function getLegLaneTurns(junction, legIdx) {
+  if (!junction || !junction.legs || legIdx < 0 || legIdx >= junction.legs.length) {
+    return ['LSR'];
+  }
+  const inLeg = junction.legs[legIdx];
+  const lpd = Math.max(1, inLeg.lanesPerDir || 1);
+  if (Array.isArray(inLeg.laneTurns) && inLeg.laneTurns.length === lpd) {
+    return inLeg.laneTurns;
+  }
+
+  const inDirX = -inLeg.dirX;
+  const inDirY = -inLeg.dirY;
+  let canL = false;
+  let canS = false;
+  let canR = false;
+  for (let li = 0; li < junction.legs.length; li++) {
+    if (li === legIdx) continue;
+    const out = junction.legs[li];
+    if (out.allowOut === false) continue;
+    const dot = inDirX * out.dirX + inDirY * out.dirY;
+    if (dot <= -0.35) continue;
+    const cross = inDirX * out.dirY - inDirY * out.dirX;
+    if (dot > 0.82) canS = true;
+    else if (cross < 0) canL = true;
+    else canR = true;
+  }
+
+  const combo = `${canL ? 'L' : ''}${canS ? 'S' : ''}${canR ? 'R' : ''}` || 'S';
+  if (lpd === 1) return [combo];
+  if (lpd === 2) {
+    if (canL && canS && canR) return ['LS', 'SR'];
+    if (canL && canS) return ['LS', 'S'];
+    if (canS && canR) return ['S', 'SR'];
+    if (canL && canR) return ['L', 'R'];
+    return [combo, combo];
+  }
+  if (lpd === 3) {
+    if (canL && canS && canR) return ['L', 'S', 'SR'];
+    if (canL && canS) return ['L', 'S', 'S'];
+    if (canS && canR) return ['S', 'S', 'SR'];
+    if (canL && canR) return ['L', 'LR', 'R'];
+    return [combo, combo, combo];
+  }
+  // lpd >= 4 (8-lane or wider two-way arterials)
+  const out = new Array(lpd);
+  if (canL && canS && canR) {
+    out[0] = 'L';
+    for (let k = 1; k < lpd - 1; k++) out[k] = 'S';
+    out[lpd - 1] = 'R';
+    return out;
+  }
+  if (canL && canS) {
+    out[0] = 'L';
+    for (let k = 1; k < lpd; k++) out[k] = 'S';
+    return out;
+  }
+  if (canS && canR) {
+    for (let k = 0; k < lpd - 1; k++) out[k] = 'S';
+    out[lpd - 1] = 'R';
+    return out;
+  }
+  if (canL && canR) {
+    const mid = Math.floor(lpd * 0.5);
+    for (let k = 0; k < lpd; k++) out[k] = k < mid ? 'L' : 'R';
+    return out;
+  }
+  out.fill(combo);
+  return out;
+}
+
+export function getAllowedLanesForTurn(junction, legIdx, turnType) {
+  const turns = getLegLaneTurns(junction, legIdx);
+  const code = turnType === 'left' ? 'L' : turnType === 'right' ? 'R' : 'S';
+  const allowed = [];
+  for (let i = 0; i < turns.length; i++) {
+    if (turns[i].includes(code)) allowed.push(i);
+  }
+  if (allowed.length === 0) {
+    if (turnType === 'left') return [0];
+    if (turnType === 'right') return [turns.length - 1];
+    for (let i = 0; i < turns.length; i++) allowed.push(i);
+  }
+  return allowed;
+}
+
 export function isPointInJunctionBox(junction, x, y, margin = -0.2) {
   if (!junction || !junction.legs || junction.legs.length === 0) return false;
   const dx = x - junction.x;
@@ -138,22 +223,27 @@ export function buildJunctionTurnGuide(junction, inLeg, outLeg, laneSlot = 0) {
 
   let inOff;
   let outOff;
+  const leftLaneOff = (leg, idx) => {
+    const lpd = Math.max(1, leg.lanesPerDir || 1);
+    if (lpd === 2 && idx === 0) return leg.halfRoad * 0.38;
+    return pickLaneOff(leg, idx);
+  };
   if (inLeg.isOneWay || outLeg.isOneWay) {
     inOff = inLeg.isOneWay
       ? pickLaneOff(inLeg, slot)
       : turnType === 'left'
-        ? (slot > 0 ? pickLaneOff(inLeg, slot) : inLpd >= 2 ? inLeg.halfRoad * 0.38 : inLeg.halfRoad * 0.5)
+        ? leftLaneOff(inLeg, slot)
         : pickLaneOff(inLeg, slot);
     outOff = outLeg.isOneWay
       ? pickLaneOff(outLeg, Math.min(slot, outLpd - 1))
       : turnType === 'left'
-        ? (outLpd >= 2 ? outLeg.halfRoad * 0.38 : outLeg.halfRoad * 0.5)
+        ? leftLaneOff(outLeg, 0)
         : turnType === 'right'
           ? (outLpd >= 2 ? pickLaneOff(outLeg, outLpd - 1) : outLeg.halfRoad * 0.5)
           : pickLaneOff(outLeg, Math.min(slot, outLpd - 1));
   } else if (turnType === 'left') {
-    inOff = slot > 0 ? pickLaneOff(inLeg, slot) : inLpd >= 2 ? inLeg.halfRoad * 0.38 : inLeg.halfRoad * 0.5;
-    outOff = outLpd >= 2 ? outLeg.halfRoad * 0.38 : outLeg.halfRoad * 0.5;
+    inOff = leftLaneOff(inLeg, slot);
+    outOff = leftLaneOff(outLeg, 0);
   } else if (turnType === 'right') {
     // Start in the lane the vehicle actually occupies, even when too close to change lanes.
     inOff = pickLaneOff(inLeg, slot);
@@ -168,14 +258,30 @@ export function buildJunctionTurnGuide(junction, inLeg, outLeg, laneSlot = 0) {
   const pOutX = jx + outLeg.dirX * outLeg.mouthDist + rOutX * outOff;
   const pOutY = jy + outLeg.dirY * outLeg.mouthDist + rOutY * outOff;
 
-  const preferredLaneIdx =
-    inLpd >= 2
-      ? turnType === 'left'
-        ? 0
-        : turnType === 'right'
-          ? inLpd - 1
-          : null
-      : null;
+  const inLegIdx = junction.legs ? junction.legs.indexOf(inLeg) : -1;
+  const allowedLaneIndices =
+    inLegIdx >= 0 ? getAllowedLanesForTurn(junction, inLegIdx, turnType) : null;
+  let preferredLaneIdx = null;
+  if (inLpd >= 2 && allowedLaneIndices && allowedLaneIndices.length > 0) {
+    if (inLpd === 2 && turnType === 'straight' && allowedLaneIndices.length === 2) {
+      preferredLaneIdx = null;
+    } else if (allowedLaneIndices.includes(slot)) {
+      preferredLaneIdx = turnType === 'straight' ? null : slot;
+    } else {
+      let best = allowedLaneIndices[0];
+      let bestD = Math.abs(best - slot);
+      for (let i = 1; i < allowedLaneIndices.length; i++) {
+        const d = Math.abs(allowedLaneIndices[i] - slot);
+        if (d < bestD) {
+          bestD = d;
+          best = allowedLaneIndices[i];
+        }
+      }
+      preferredLaneIdx = best;
+    }
+  } else if (inLpd >= 2) {
+    preferredLaneIdx = turnType === 'left' ? 0 : turnType === 'right' ? inLpd - 1 : null;
+  }
   const preferredLaneOff = preferredLaneIdx !== null ? pickLaneOff(inLeg, preferredLaneIdx) : null;
 
   if (turnType === 'straight') {
@@ -206,6 +312,7 @@ export function buildJunctionTurnGuide(junction, inLeg, outLeg, laneSlot = 0) {
       exitLineDist: outLeg.mouthDist,
       preferredLaneIdx,
       preferredLaneOff,
+      allowedLaneIndices,
     };
   }
 
@@ -251,8 +358,14 @@ export function buildJunctionTurnGuide(junction, inLeg, outLeg, laneSlot = 0) {
       if (nearSideLeft) {
         dFillet = Math.min(PARALLEL_LEFT_RADIUS * tanHalf, dIn + ext, dOut + ext);
       } else if (turnType === 'left') {
-        const rTarget = Math.max(inLeg.halfRoad, outLeg.halfRoad) >= 7.0 ? 4.9 : 4.5;
-        dFillet = clamp(rTarget * tanHalf, 3.0, Math.min(dIn - 0.6, dOut - 0.6, 5.6));
+        const maxHalf = Math.max(inLeg.halfRoad, outLeg.halfRoad);
+        if (maxHalf >= 10.0) {
+          const rTarget = Math.min(9.5, maxHalf * 0.68);
+          dFillet = clamp(rTarget * tanHalf, 3.0, Math.min(dIn - 0.6, dOut - 0.6, 10.5));
+        } else {
+          const rTarget = maxHalf >= 7.0 ? 4.9 : 4.5;
+          dFillet = clamp(rTarget * tanHalf, 3.0, Math.min(dIn - 0.6, dOut - 0.6, 5.6));
+        }
       } else {
         const rTarget = 5.4;
         dFillet = clamp(rTarget * tanHalf, 2.5, Math.min(dIn + ext - 0.4, dOut + ext - 0.4, 6.4));
@@ -315,6 +428,7 @@ export function buildJunctionTurnGuide(junction, inLeg, outLeg, laneSlot = 0) {
     exitLineDist: outLeg.mouthDist,
     preferredLaneIdx,
     preferredLaneOff,
+    allowedLaneIndices,
   };
 }
 
@@ -481,14 +595,15 @@ export class JunctionGuideResolver {
     let bestJ = -1;
     let bestIn = -1;
     let bestUsedFallback = false;
-    let bestDist = 34.0;
+    let bestDist = 64.0;
     for (let jIdx = 0; jIdx < this.junctions.length; jIdx++) {
       const j = this.junctions[jIdx];
       if ((j.level || 0) !== vehLevel) continue;
       const dx = j.x - vehicle.x;
       const dy = j.y - vehicle.y;
       const dist = Math.hypot(dx, dy);
-      if (dist >= bestDist) continue;
+      const maxRange = (j.boxRadius || 10.0) >= 13.5 ? 62.0 : 34.0;
+      if (dist >= Math.min(bestDist, maxRange)) continue;
       const along = dx * fx + dy * fy;
       const inBoxFallback = isPointInJunctionBox(j, vehicle.x, vehicle.y, 0.5);
       if (along <= -2.0 && !inBoxFallback) continue;

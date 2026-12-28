@@ -554,7 +554,12 @@ export class AgentController {
         const rny = rdx;
         const g20 = this.flowField.sampleGradient(this.vehicle.x + rdx * 20, this.vehicle.y + rdy * 20, false, egoLv);
         const g30 = this.flowField.sampleGradient(this.vehicle.x + rdx * 30, this.vehicle.y + rdy * 30, false, egoLv);
-        if (g20.x * rnx + g20.y * rny > 0.25 || g30.x * rnx + g30.y * rny > 0.25) {
+        let needRightExit = g20.x * rnx + g20.y * rny > 0.25 || g30.x * rnx + g30.y * rny > 0.25;
+        if (!needRightExit && laneTmp.laneCount >= 3) {
+          const g45 = this.flowField.sampleGradient(this.vehicle.x + rdx * 45, this.vehicle.y + rdy * 45, false, egoLv);
+          needRightExit = g45.x * rnx + g45.y * rny > 0.25;
+        }
+        if (needRightExit) {
           targetLanePreference = laneTmp.laneCount - 1;
         }
       }
@@ -565,6 +570,7 @@ export class AgentController {
       driverParams: this.driverParams,
       patienceRelief,
       targetLanePreference,
+      allowedLaneIndices: turnGuide && egoApproachingJunction ? turnGuide.allowedLaneIndices : null,
       activeStopLines: this.activeStopLines,
       waitingAtRedLight: this.waitingAtRedLight,
       hasYieldStop: Boolean(this.lastRuleCtx && this.lastRuleCtx.hasYieldStop),

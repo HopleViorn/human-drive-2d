@@ -194,6 +194,7 @@ export class LaneChangeManager {
     const patienceRelief = opts.patienceRelief || 0;
     const targetLanePreference =
       opts.targetLanePreference !== undefined ? opts.targetLanePreference : null;
+    const allowedLaneIndices = opts.allowedLaneIndices || null;
     const activeStopLines = opts.activeStopLines || null;
     const waitingAtRedLight = Boolean(opts.waitingAtRedLight);
     const hasYieldStop = Boolean(opts.hasYieldStop);
@@ -507,6 +508,16 @@ export class LaneChangeManager {
         if (curIdx - 1 >= 0) cands.push(curIdx - 1); // prefer inner/left overtake first
         if (curIdx + 1 < laneCount) cands.push(curIdx + 1);
         for (let i = 0; i < cands.length; i++) {
+          if (
+            !mandatory &&
+            costmap.hasRoadHierarchy &&
+            allowedLaneIndices &&
+            allowedLaneIndices.length > 0 &&
+            distToJunctionEntry < 48.0 &&
+            !allowedLaneIndices.includes(cands[i])
+          ) {
+            continue;
+          }
           if (checkTargetLane(cands[i], mandatory).safe) return cands[i];
         }
         return -1;
@@ -531,6 +542,7 @@ export class LaneChangeManager {
         slowLeadInLane &&
         !hasActiveRedStop &&
         !hasYieldStop &&
+        !(costmap.hasRoadHierarchy && distToJunctionEntry < 14.0) &&
         this.cooldownTimer <= 0 &&
         ((slowLeadV < 1.6 && this.slowLeadTimer >= 0.45) ||
           (patienceRelief > 0.15 && slowLeadV < targetSpeed * 0.6))

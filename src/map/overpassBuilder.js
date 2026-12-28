@@ -61,7 +61,7 @@ export function resamplePolyline(rawPts, stepLen = 2.2) {
   return out;
 }
 
-export function buildRibbonPolygon(pts, width) {
+function buildRibbonEdges(pts, width) {
   const hw = width * 0.5;
   const right = [];
   const left = [];
@@ -72,6 +72,11 @@ export function buildRibbonPolygon(pts, width) {
     right.push([p.x + rx * hw, p.y + ry * hw]);
     left.push([p.x - rx * hw, p.y - ry * hw]);
   }
+  return [right, left];
+}
+
+export function buildRibbonPolygon(pts, width) {
+  const [right, left] = buildRibbonEdges(pts, width);
   return [...right, ...left.reverse()];
 }
 
@@ -89,6 +94,134 @@ function sliceByUElev(pts, fromLevel, uMin, uMax) {
   return out;
 }
 
+function sliceIndicesByUElev(pts, fromLevel, iStart, iEnd, uMin, uMax) {
+  const indices = [];
+  const a = Math.max(0, iStart);
+  const b = Math.min(pts.length - 1, iEnd);
+  for (let i = a; i <= b; i++) {
+    const uElev = fromLevel === 0 ? pts[i].u : 1 - pts[i].u;
+    if (uElev >= uMin - 1e-4 && uElev <= uMax + 1e-4) {
+      indices.push(i);
+    }
+  }
+  return indices;
+}
+
+export function finalizeRampVisuals(ramp) {
+  const pts = ramp._pts;
+  if (!pts || pts.length < 2) return;
+  const n = pts.length;
+  const [rightAll, leftAll] = buildRibbonEdges(pts, ramp.width);
+
+  const sRight = ramp.startSide === -1 ? (ramp.startInnerTrim || 0) : (ramp.startOuterTrim || 0);
+  const sLeft = ramp.startSide === -1 ? (ramp.startOuterTrim || 0) : (ramp.startInnerTrim || 0);
+  const eRight = n - 1 - (ramp.endSide === -1 ? (ramp.endInnerTrim || 0) : (ramp.endOuterTrim || 0));
+  const eLeft = n - 1 - (ramp.endSide === -1 ? (ramp.endOuterTrim || 0) : (ramp.endInnerTrim || 0));
+
+  const fillStart = Math.max(0, ramp.startOuterTrim || 0);
+  const fillEnd = Math.min(n - 1, n - 1 - (ramp.endOuterTrim || 0));
+
+  const buildStripPoly = (indices) => {
+    if (indices.length < 2) return null;
+    const rSide = [];
+    const lSide = [];
+    for (let k = 0; k < indices.length; k++) {
+      const i = indices[k];
+      rSide.push(i >= sRight && i <= eRight ? rightAll[i] : [pts[i].x, pts[i].y]);
+      lSide.push(i >= sLeft && i <= eLeft ? leftAll[i] : [pts[i].x, pts[i].y]);
+    }
+    return [...rSide, ...lSide.reverse()];
+  };
+
+  const buildFineStrips = (uMin, uMax) => {
+    const strips = [];
+    // Step in overlapping 2-segment chunks for continuous smooth gradient with zero AA hairline cracks
+    const idx = sliceIndicesByUElev(pts, ramp.fromLevel, fillStart, fillEnd, uMin, uMax);
+    for (let k = 0; k < idx.length - 1; k++) {
+      const i0 = idx[k];
+      const i1 = idx[k + 1];
+      const u0 = ramp.fromLevel === 0 ? pts[i0].u : 1 - pts[i0].u;
+      const u1 = ramp.fromLevel === 0 ? pts[i1].u : 1 - pts[i1].u;
+      // Extend forward slightly by 0.25m along tangent to eliminate sub-pixel anti-aliasing seams
+      const r0 = i0 >= sRight && i0 <= eRight ? rightAll[i0] : [pts[i0].x, pts[i0].y];
+      const l0 = i0 >= sLeft && i0 <= eLeft ? leftAll[i0] : [pts[i0].x, pts[i0].y];
+      const r1Raw = i1 >= sRight && i1 <= eRight ? rightAll[i1] : [pts[i1].x, pts[i1].y];
+      const l1Raw = i1 >= sLeft && i1 <= eLeft ? leftAll[i1] : [pts[i1].x, pts[i1].y];
+      const pad = k < idx.length - 2 ? 0.28 : 0.0;
+      const r1 = pad > 0 ? [r1Raw[0] + pts[i1].dx * pad, r1Raw[1] + pts[i1].dy * pad] : r1Raw;
+      const l1 = pad > 0 ? [l1Raw[0] + pts[i1].dx * pad, l1Raw[1] + pts[i1].dy * pad] : l1Raw;
+      strips.push({
+        poly: [r0, r1, l1, l0],
+        uMid: (u0 + u1) * 0.5,
+      });
+    }
+    return strips;
+  };
+
+  const buildFineEdgeSegments = (isElevated) => {
+    const segs = [];
+    const emitSide = (edgeArr, iA, iB) => {
+      const a = Math.max(0, iA);
+      const b = Math.min(n - 1, iB);
+      for (let i = a; i < b; i++) {
+        const u0 = ramp.fromLevel === 0 ? pts[i].u : 1 - pts[i].u;
+        const u1 = ramp.fromLevel === 0 ? pts[i + 1].u : 1 - pts[i + 1].u;
+        const uMid = (u0 + u1) * 0.5;
+        if (isElevated ? uMid >= 0.5 : uMid < 0.5) {
+          segs.push({
+            points: [edgeArr[i], edgeArr[i + 1]],
+            uMid,
+          });
+        }
+      }
+    };
+    emitSide(rightAll, sRight, eRight);
+    emitSide(leftAll, sLeft, eLeft);
+    return segs;
+  };
+
+  // Continuous per-segment strips & guardrails for butter-smooth L0<->L1 grade, shadow & parapet blending.
+  // Edge segments partition cleanly by uMid (<0.5 vs >=0.5) so zero segment is ever skipped; asphalt strips overlap ±0.04 past 0.50!
+  ramp.groundVisualStrips = buildFineStrips(0.0, 0.54);
+  ramp.elevatedVisualStrips = buildFineStrips(0.46, 1.0);
+  ramp.groundEdgeSegments = buildFineEdgeSegments(false);
+  ramp.elevatedEdgeSegments = buildFineEdgeSegments(true);
+
+  // Single continuous smoothly-lifted shadow polygon (zero staircase steps!)
+  const shadowIdx = sliceIndicesByUElev(pts, ramp.fromLevel, fillStart, fillEnd, 0.49, 1.0);
+  if (shadowIdx.length >= 2) {
+    const sr = [];
+    const sl = [];
+    for (let k = 0; k < shadowIdx.length; k++) {
+      const i = shadowIdx[k];
+      const u = ramp.fromLevel === 0 ? pts[i].u : 1 - pts[i].u;
+      const lift = Math.max(0, Math.min(1, (u - 0.50) / 0.36));
+      const sx = 2.6 * lift;
+      const sy = 3.4 * lift;
+      const rp = i >= sRight && i <= eRight ? rightAll[i] : [pts[i].x, pts[i].y];
+      const lp = i >= sLeft && i <= eLeft ? leftAll[i] : [pts[i].x, pts[i].y];
+      sr.push([rp[0] + sx, rp[1] + sy]);
+      sl.push([lp[0] + sx, lp[1] + sy]);
+    }
+    ramp.elevatedShadowPolygon = [...sr, ...sl.reverse()];
+  } else {
+    ramp.elevatedShadowPolygon = null;
+  }
+
+  // Backwards-compatible summary polygons & polylines
+  const gVisIdx = sliceIndicesByUElev(pts, ramp.fromLevel, fillStart, fillEnd, 0.0, 0.52);
+  const eVisIdx = sliceIndicesByUElev(pts, ramp.fromLevel, fillStart, fillEnd, 0.48, 1.0);
+  ramp.groundVisualPolygon = buildStripPoly(gVisIdx) || ramp.groundPolygon;
+  ramp.elevatedVisualPolygon = buildStripPoly(eVisIdx) || ramp.elevatedPolygon;
+
+  const gR = sliceIndicesByUElev(pts, ramp.fromLevel, sRight, eRight, 0.0, 0.52).map((i) => rightAll[i]);
+  const gL = sliceIndicesByUElev(pts, ramp.fromLevel, sLeft, eLeft, 0.0, 0.52).map((i) => leftAll[i]);
+  const eR = sliceIndicesByUElev(pts, ramp.fromLevel, sRight, eRight, 0.48, 1.0).map((i) => rightAll[i]);
+  const eL = sliceIndicesByUElev(pts, ramp.fromLevel, sLeft, eLeft, 0.48, 1.0).map((i) => leftAll[i]);
+  ramp.groundEdgePolylines = [gR, gL];
+  ramp.elevatedEdgePolylines = [eR, eL];
+}
+
 export function buildRampGeometry(opts) {
   const {
     id,
@@ -103,13 +236,9 @@ export function buildRampGeometry(opts) {
   const pts = resamplePolyline(points, 2.2);
   const gPts = sliceByUElev(pts, fromLevel, 0.0, 0.70);
   const ePts = sliceByUElev(pts, fromLevel, 0.30, 1.0);
-  const gVisPts = sliceByUElev(pts, fromLevel, 0.0, 0.52);
-  const eVisPts = sliceByUElev(pts, fromLevel, 0.48, 1.0);
 
   const groundPolygon = buildRibbonPolygon(gPts, width);
   const elevatedPolygon = buildRibbonPolygon(ePts, width);
-  const groundVisualPolygon = buildRibbonPolygon(gVisPts, width);
-  const elevatedVisualPolygon = buildRibbonPolygon(eVisPts, width);
 
   const meta = ROAD_CLASS_META[roadClass] || ROAD_CLASS_META[ROAD_CLASS.RAMP];
   const lanes = [];
@@ -179,7 +308,7 @@ export function buildRampGeometry(opts) {
   const portalDir =
     fromLevel === 0 && toLevel === 1 ? 1 : fromLevel === 1 && toLevel === 0 ? -1 : 2;
 
-  return {
+  const ramp = {
     id,
     width,
     fromLevel,
@@ -188,8 +317,23 @@ export function buildRampGeometry(opts) {
     roadClass,
     groundPolygon,
     elevatedPolygon,
-    groundVisualPolygon,
-    elevatedVisualPolygon,
+    groundVisualPolygon: groundPolygon,
+    elevatedVisualPolygon: elevatedPolygon,
+    groundVisualStrips: [],
+    elevatedVisualStrips: [],
+    groundEdgePolylines: [[], []],
+    elevatedEdgePolylines: [[], []],
+    groundEdgeSegments: [],
+    elevatedEdgeSegments: [],
+    startOuterTrim: 0,
+    startInnerTrim: 0,
+    endOuterTrim: 0,
+    endInnerTrim: 0,
+    startSide: 1,
+    endSide: 1,
+    arrowStartIdx: Math.min(pts.length - 2, 10),
+    arrowEndIdx: Math.max(2, pts.length - 11),
+    _pts: pts,
     lanes,
     elevationSegments,
     centerline: pts.map((p) => ({
@@ -199,6 +343,296 @@ export function buildRampGeometry(opts) {
       dy: p.dy,
       uElev: fromLevel === 0 ? p.u : 1 - p.u,
     })),
+  };
+  finalizeRampVisuals(ramp);
+  return ramp;
+}
+
+/**
+ * Build natural C1-continuous highway ramp-to-mainline transition geometry:
+ *  - Monotonic C1 cubic-Bezier flare outer parapet (open polyline) + seamless asphalt fill
+ *  - Smooth tangential concave U-fillet concrete gore bullnose parapet + paved gore deck
+ *  - Collinear white dashed merge/diverge line aligned to mainline outer white edge line
+ *  - Crisp V-shaped chevron gore zone sitting 100% inside the paved gore deck
+ *  - Trims attached ramp's visual edges/ribbons cleanly to kJoin (outer) & kSplit (inner)
+ */
+export function buildRampTransition(opts) {
+  const {
+    kind = 'diverge', // 'diverge' (off-ramp) | 'merge' (on-ramp)
+    level = 1,
+    mainlineCenter,
+    dir,
+    mainlineHalfWidth,
+    rampSide = 1, // +1 right of travel direction, -1 left
+    rampWidth = 6.2,
+    taperLen = 24,
+    parallelLen = 10,
+    ramp = null,
+    rampCenterline: optCenterline = null,
+    edgeInset = 0.35,
+    goreCost = 9.0,
+  } = opts;
+
+  const rampCenterline = optCenterline || (ramp ? ramp.centerline : []);
+  const mx = mainlineCenter[0];
+  const my = mainlineCenter[1];
+  const dLen = Math.hypot(dir[0], dir[1]) || 1;
+  const dx = dir[0] / dLen;
+  const dy = dir[1] / dLen;
+  const rx = -dy;
+  const ry = dx;
+  const ox = rx * rampSide;
+  const oy = ry * rampSide;
+
+  const pt = (s, off) => [mx + dx * s + ox * off, my + dy * s + oy * off];
+  const hw = mainlineHalfWidth;
+  const rhw = rampWidth * 0.5;
+  const innerLap = Math.max(0.4, hw - 1.8);
+  const flareSpan = Math.max(14, taperLen + parallelLen * 0.45);
+  const dirSign = kind === 'diverge' ? 1 : -1;
+
+  const empty = {
+    level,
+    kind,
+    auxiliaryPolygon: null,
+    flareOuterEdge: null,
+    goreDeckPolygon: null,
+    goreBullnoseEdge: null,
+    mergeLine: null,
+    goreZone: null,
+  };
+  if (!rampCenterline || rampCenterline.length < 6) return empty;
+
+  const n = rampCenterline.length;
+  const samples = [];
+  for (let step = 0; step < n; step++) {
+    const idx = kind === 'diverge' ? step : n - 1 - step;
+    const p = rampCenterline[idx];
+    const outX = -p.dy * rampSide;
+    const outY = p.dx * rampSide;
+    const exOut = p.x + outX * rhw;
+    const eyOut = p.y + outY * rhw;
+    const exIn = p.x - outX * rhw;
+    const eyIn = p.y - outY * rhw;
+    const inWhiteX = p.x - outX * (rhw - 0.35);
+    const inWhiteY = p.y - outY * (rhw - 0.35);
+    const sOut = (exOut - mx) * dx + (eyOut - my) * dy;
+    const latOut = (exOut - mx) * ox + (eyOut - my) * oy;
+    const sIn = (exIn - mx) * dx + (eyIn - my) * dy;
+    const gapIn = (exIn - mx) * ox + (eyIn - my) * oy - hw;
+    const sWhite = (inWhiteX - mx) * dx + (inWhiteY - my) * dy;
+    const gapWhite = (inWhiteX - mx) * ox + (inWhiteY - my) * oy - (hw - edgeInset);
+    samples.push({
+      p,
+      exOut,
+      eyOut,
+      exIn,
+      eyIn,
+      inWhiteX,
+      inWhiteY,
+      sOut,
+      latOut,
+      sIn,
+      gapIn,
+      sWhite,
+      gapWhite,
+    });
+  }
+
+  // 1. Exact physical nose kNose (first sample where ramp inner curb clears mainline curb)
+  let kNose = -1;
+  for (let k = 1; k < samples.length - 2; k++) {
+    if (samples[k].gapIn >= 0.0) {
+      kNose = k;
+      break;
+    }
+  }
+  if (kNose < 1) kNose = Math.min(samples.length - 3, 4);
+
+  // Interpolated exact crossing point where ramp inner curb meets lat = hw
+  const prevN = samples[kNose - 1];
+  const curN = samples[kNose];
+  const fracN =
+    curN.gapIn > prevN.gapIn + 1e-6
+      ? Math.max(0, Math.min(1, (0 - prevN.gapIn) / (curN.gapIn - prevN.gapIn)))
+      : 0;
+  const sNose = prevN.sIn + (curN.sIn - prevN.sIn) * fracN;
+
+  // Interpolated painted gore tip where ramp inner white edge line crosses mainline white edge line
+  let kTip = kNose;
+  for (let k = 1; k < samples.length - 2; k++) {
+    if (samples[k].gapWhite >= 0.0) {
+      kTip = k;
+      break;
+    }
+  }
+  const prevT = samples[kTip - 1];
+  const curT = samples[kTip];
+  const fracT =
+    curT.gapWhite > prevT.gapWhite + 1e-6
+      ? Math.max(0, Math.min(1, (0 - prevT.gapWhite) / (curT.gapWhite - prevT.gapWhite)))
+      : 0;
+  const sPaintedTip = prevT.sWhite + (curT.sWhite - prevT.sWhite) * fracT;
+
+  // 2. Outer flare join station kJoin (where ramp outer guardrail picks up C1-tangentially from Bezier flare)
+  const kJoin = Math.min(samples.length - 3, kNose + 1);
+  const join = samples[kJoin];
+  const tJoinX = join.p.dx * dirSign;
+  const tJoinY = join.p.dy * dirSign;
+  const tJoinLat = tJoinX * ox + tJoinY * oy;
+  const extraLat = Math.max(0.5, join.latOut - hw);
+
+  // Monotonic C1 cubic Bezier from mainline outer curb (sTaper, hw) smoothly into (join.exOut, join.eyOut)
+  const sTaper = join.sOut - dirSign * flareSpan;
+  const d2 = Math.min(flareSpan * 0.45, Math.max(2.6, (extraLat / Math.max(0.28, tJoinLat)) * 0.72));
+  let flareOuterEdge;
+  if (kind === 'diverge') {
+    const p0 = pt(sTaper, hw);
+    const p1 = pt(sTaper + flareSpan * 0.48, hw);
+    const p2 = [join.exOut - tJoinX * d2, join.eyOut - tJoinY * d2];
+    const p3 = [join.exOut, join.eyOut];
+    flareOuterEdge = sampleCubicBezier(p0, p1, p2, p3, 20);
+  } else {
+    const p0 = [join.exOut, join.eyOut];
+    const p1 = [join.exOut - tJoinX * d2, join.eyOut - tJoinY * d2];
+    const p2 = pt(sTaper - flareSpan * 0.48, hw);
+    const p3 = pt(sTaper, hw);
+    flareOuterEdge = sampleCubicBezier(p0, p1, p2, p3, 20);
+  }
+
+  // Tuck Pass B asphalt fill 1 step into ramp body past kJoin to prevent sub-pixel cracks
+  const joinNext = samples[Math.min(samples.length - 1, kJoin + 1)];
+  let auxiliaryPolygon;
+  if (kind === 'diverge') {
+    auxiliaryPolygon = [
+      ...flareOuterEdge,
+      [joinNext.exOut, joinNext.eyOut],
+      [joinNext.p.x, joinNext.p.y],
+      [join.p.x, join.p.y],
+      pt(sNose, innerLap),
+      pt(sTaper, innerLap),
+    ];
+  } else {
+    auxiliaryPolygon = [
+      [join.p.x, join.p.y],
+      [joinNext.p.x, joinNext.p.y],
+      [joinNext.exOut, joinNext.eyOut],
+      ...flareOuterEdge,
+      pt(sTaper, innerLap),
+      pt(sNose, innerLap),
+    ];
+  }
+
+  // 3. Physical gore split station kSplit + smooth tangential concave U-fillet concrete parapet
+  const targetSplitGap = taperLen >= 16 ? 3.5 : 2.9;
+  let kSplit = Math.min(samples.length - 3, kNose + 3);
+  for (let k = kNose + 2; k < samples.length - 2; k++) {
+    kSplit = k;
+    if (samples[k].gapIn >= targetSplitGap || Math.abs(samples[k].sIn - sNose) >= 16.0) break;
+  }
+  const split = samples[kSplit];
+  const tSplitX = split.p.dx * dirSign;
+  const tSplitY = split.p.dy * dirSign;
+  const sSplit = split.sIn;
+  const ptMainSplit = pt(sSplit, hw);
+  const ptRampSplit = [split.exIn, split.eyIn];
+  const splitGap = Math.hypot(ptRampSplit[0] - ptMainSplit[0], ptRampSplit[1] - ptMainSplit[1]);
+  const rFillet = Math.max(1.0, Math.min(splitGap * 0.62, Math.abs(sSplit - sNose) * 0.44));
+
+  // Tangential concave U-fillet: enters mainline at ptMainSplit tangent to -dir*dirSign, leaves ramp at ptRampSplit tangent to +tSplit
+  const c1 = [ptMainSplit[0] - dx * dirSign * rFillet, ptMainSplit[1] - dy * dirSign * rFillet];
+  const c2 = [ptRampSplit[0] - tSplitX * rFillet, ptRampSplit[1] - tSplitY * rFillet];
+  const goreBullnoseEdge = sampleCubicBezier(ptMainSplit, c1, c2, ptRampSplit, 14);
+
+  // Paved gore crotch deck polygon bounded strictly on exterior by goreBullnoseEdge (zero overhang!)
+  const rampCenterArc = [];
+  for (let k = kNose; k <= kSplit; k++) {
+    rampCenterArc.push([samples[k].p.x, samples[k].p.y]);
+  }
+  const goreDeckPolygon = [
+    pt(sNose, innerLap),
+    ...rampCenterArc,
+    ...goreBullnoseEdge.slice().reverse(),
+    pt(sSplit, innerLap),
+  ];
+
+  // 4. Collinear white dashed merge/diverge line aligned to mainline white outer edge (hw - edgeInset)
+  const sMergeOuter = sTaper + dirSign * 1.2;
+  const mA = pt(sMergeOuter, hw - edgeInset);
+  const mB = pt(sPaintedTip, hw - edgeInset);
+  const mergeLine =
+    kind === 'diverge'
+      ? { x1: mA[0], y1: mA[1], x2: mB[0], y2: mB[1], level, kind }
+      : { x1: mB[0], y1: mB[1], x2: mA[0], y2: mA[1], level, kind };
+
+  // 5. Painted white chevron gore V-wedge sitting 100% INSIDE the paved gore deck (clear of concrete U-fillet!)
+  // Compute apex projection of goreBullnoseEdge along mainline so painted markings stop ~0.85m safely before parapet
+  const apexPt = goreBullnoseEdge[Math.floor(goreBullnoseEdge.length * 0.5)];
+  const sApex = (apexPt[0] - mx) * dx + (apexPt[1] - my) * dy;
+  const sGoreMaxDist = Math.max(2.2, Math.abs(sApex - sPaintedTip) - 0.85);
+
+  const goreRampPts = [];
+  let sGoreLast = sPaintedTip;
+  for (let k = kTip; k <= kSplit; k++) {
+    const smp = samples[k];
+    const distFromTip = (smp.sWhite - sPaintedTip) * dirSign;
+    if (distFromTip < 0.25) continue;
+    if (distFromTip > sGoreMaxDist) {
+      // Interpolate exact cutoff at sGoreMaxDist along [k-1 -> k]
+      const prev = samples[k - 1];
+      const dPrev = (prev.sWhite - sPaintedTip) * dirSign;
+      const frac = distFromTip > dPrev + 1e-6 ? Math.max(0, Math.min(1, (sGoreMaxDist - dPrev) / (distFromTip - dPrev))) : 0;
+      goreRampPts.push([
+        prev.inWhiteX + (smp.inWhiteX - prev.inWhiteX) * frac,
+        prev.inWhiteY + (smp.inWhiteY - prev.inWhiteY) * frac,
+      ]);
+      sGoreLast = sPaintedTip + dirSign * sGoreMaxDist;
+      break;
+    }
+    goreRampPts.push([smp.inWhiteX, smp.inWhiteY]);
+    sGoreLast = smp.sWhite;
+  }
+
+  let goreZone = null;
+  if (goreRampPts.length >= 1 && Math.abs(sGoreLast - sPaintedTip) >= 1.8) {
+    const gorePoly = [pt(sPaintedTip, hw - edgeInset), ...goreRampPts, pt(sGoreLast, hw - edgeInset)];
+    goreZone = {
+      polygon: gorePoly,
+      level,
+      cost: goreCost,
+      dirX: dx,
+      dirY: dy,
+      ox,
+      oy,
+      kind,
+    };
+  }
+
+  // 6. Automatically trim attached ramp visual edges & arrow range cleanly to kJoin / kSplit
+  if (ramp && ramp._pts) {
+    if (kind === 'diverge') {
+      ramp.startOuterTrim = Math.max(ramp.startOuterTrim || 0, kJoin);
+      ramp.startInnerTrim = Math.max(ramp.startInnerTrim || 0, kSplit);
+      ramp.startSide = rampSide;
+      ramp.arrowStartIdx = Math.max(ramp.arrowStartIdx || 2, kSplit + 2);
+    } else {
+      ramp.endOuterTrim = Math.max(ramp.endOuterTrim || 0, kJoin);
+      ramp.endInnerTrim = Math.max(ramp.endInnerTrim || 0, kSplit);
+      ramp.endSide = rampSide;
+      ramp.arrowEndIdx = Math.min(ramp.arrowEndIdx ?? (n - 3), n - 1 - kSplit - 2);
+    }
+    finalizeRampVisuals(ramp);
+  }
+
+  return {
+    level,
+    kind,
+    auxiliaryPolygon,
+    flareOuterEdge,
+    goreDeckPolygon,
+    goreBullnoseEdge,
+    mergeLine,
+    goreZone,
   };
 }
 
@@ -579,6 +1013,34 @@ export function buildHierarchicalCityScenario() {
     buildRampGeometry({ id: 'eb-off', points: ebOffPts, width: W_RAMP, fromLevel: 1, toLevel: 0 }),
     buildRampGeometry({ id: 'eb-on', points: ebOnPts, width: W_RAMP, fromLevel: 0, toLevel: 1 }),
   ];
+
+  // Natural flared acceleration/deceleration transitions & gore markings on L1 expressway
+  const goreZones = [];
+  const mergeLines = [];
+  const rampTransitions = [];
+  const addExpTransition = (ramp, kind, mx, my, dir) => {
+    const tr = buildRampTransition({
+      kind,
+      level: 1,
+      mainlineCenter: [mx, my],
+      dir,
+      mainlineHalfWidth: W_EXP * 0.5,
+      rampSide: 1,
+      rampWidth: W_RAMP,
+      taperLen: 20,
+      parallelLen: 10,
+      ramp,
+      edgeInset: 0.35,
+      goreCost: 8.0,
+    });
+    rampTransitions.push(tr);
+    if (tr.mergeLine) mergeLines.push(tr.mergeLine);
+    if (tr.goreZone) goreZones.push(tr.goreZone);
+  };
+  addExpTransition(ramps[0], 'diverge', 322, EXP_WB_Y, [-1, 0]);
+  addExpTransition(ramps[1], 'merge', 138, EXP_WB_Y, [-1, 0]);
+  addExpTransition(ramps[2], 'diverge', 138, EXP_EB_Y, [1, 0]);
+  addExpTransition(ramps[3], 'merge', 322, EXP_EB_Y, [1, 0]);
 
   // Ground intersections open zones
   const openZones = [
@@ -990,6 +1452,9 @@ export function buildHierarchicalCityScenario() {
     roadPolygons,
     elevatedRoadPolygons,
     ramps,
+    rampTransitions,
+    goreZones,
+    mergeLines,
     bridgePiers,
     openZones,
     islands: [],
@@ -1092,6 +1557,48 @@ export function buildCloverleafScenario() {
     buildRampGeometry({ id: 'sw-outer', points: swOuterWide, width: W_RAMP, fromLevel: 1, toLevel: 0 }),
   ];
 
+  // Natural flared transitions, dashed merge/diverge lines & gore chevron islands
+  const goreZones = [];
+  const mergeLines = [];
+  const rampTransitions = [];
+  const addCloverTr = (ramp, kind, level, mx, my, dir, tLen = 16, pLen = 8) => {
+    const tr = buildRampTransition({
+      kind,
+      level,
+      mainlineCenter: [mx, my],
+      dir,
+      mainlineHalfWidth: W_MAIN * 0.5,
+      rampSide: 1,
+      rampWidth: W_RAMP,
+      taperLen: tLen,
+      parallelLen: pLen,
+      ramp,
+      edgeInset: level === 1 ? 0.35 : 0.28,
+      goreCost: 8.0,
+    });
+    rampTransitions.push(tr);
+    if (tr.mergeLine) mergeLines.push(tr.mergeLine);
+    if (tr.goreZone) goreZones.push(tr.goreZone);
+  };
+  // Outer right-turn ramp tapers & gore zones (both ends)
+  addCloverTr(ramps[4], 'diverge', 0, NB_X, 232, [0, -1], 18, 8);
+  addCloverTr(ramps[4], 'merge', 1, 294, EB_Y, [1, 0], 18, 8);
+  addCloverTr(ramps[5], 'diverge', 1, 294, WB_Y, [-1, 0], 18, 8);
+  addCloverTr(ramps[5], 'merge', 0, NB_X, 28, [0, -1], 18, 8);
+  addCloverTr(ramps[6], 'diverge', 0, SB_X, 28, [0, 1], 18, 8);
+  addCloverTr(ramps[6], 'merge', 1, 86, WB_Y, [-1, 0], 18, 8);
+  addCloverTr(ramps[7], 'diverge', 1, 86, EB_Y, [1, 0], 18, 8);
+  addCloverTr(ramps[7], 'merge', 0, SB_X, 232, [0, 1], 18, 8);
+  // Inner 270° loop gore markings (compact tapers so weaving stays spacious)
+  addCloverTr(ramps[0], 'diverge', 1, 217.9, EB_Y, [1, 0], 12, 4);
+  addCloverTr(ramps[0], 'merge', 0, NB_X, 157.9, [0, -1], 12, 4);
+  addCloverTr(ramps[1], 'diverge', 0, NB_X, 102.1, [0, -1], 12, 4);
+  addCloverTr(ramps[1], 'merge', 1, 217.9, WB_Y, [-1, 0], 12, 4);
+  addCloverTr(ramps[2], 'diverge', 1, 162.1, WB_Y, [-1, 0], 12, 4);
+  addCloverTr(ramps[2], 'merge', 0, SB_X, 102.1, [0, 1], 12, 4);
+  addCloverTr(ramps[3], 'diverge', 0, SB_X, 157.9, [0, 1], 12, 4);
+  addCloverTr(ramps[3], 'merge', 1, 162.1, EB_Y, [1, 0], 12, 4);
+
   const bridgePiers = [
     { x: SB_X - W_MAIN * 0.5 - 3.6, y: cy, r: 1.4 },
     { x: NB_X + W_MAIN * 0.5 + 3.6, y: cy, r: 1.4 },
@@ -1162,6 +1669,9 @@ export function buildCloverleafScenario() {
     roadPolygons,
     elevatedRoadPolygons,
     ramps,
+    rampTransitions,
+    goreZones,
+    mergeLines,
     bridgePiers,
     openZones: [],
     islands: [],
