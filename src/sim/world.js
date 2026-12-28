@@ -10,6 +10,10 @@ import { Vehicle } from './vehicle.js';
 import { TrafficManager } from './traffic.js';
 import { TrafficLightManager } from './trafficLights.js';
 import { AgentController } from '../ai/agentController.js';
+import { buildRoadGraph } from '../nav/roadGraph.js';
+import { TrafficStateEstimator } from '../nav/trafficState.js';
+import { CorridorFlowFieldCache } from '../nav/corridorFlowField.js';
+import { planTbtRoute } from '../nav/tbtRouter.js';
 
 export class SimulationWorld {
   constructor(options = {}) {
@@ -20,6 +24,7 @@ export class SimulationWorld {
     this.scenarioId = options.scenarioId || 'five_way';
     this.requestedAgentCount = options.agentCount !== undefined ? options.agentCount : null;
     this.requestedPedestrianCount = options.pedestrianCount !== undefined ? options.pedestrianCount : null;
+    this.congestionAware = options.congestionAware !== undefined ? Boolean(options.congestionAware) : true;
 
     this.fixedDt = 1 / 60;
     this.planInterval = 4;
@@ -46,6 +51,12 @@ export class SimulationWorld {
     this.seed = seed;
     this.scenario = createScenario(scenarioId);
     this.costmap = new CostMap(this.scenario);
+    this.roadGraph = buildRoadGraph(this.scenario, this.costmap);
+    this.corridorCache = this.roadGraph.enabled ? new CorridorFlowFieldCache(384) : null;
+    this.trafficState = this.roadGraph.enabled ? new TrafficStateEstimator(this.roadGraph, { useSharedBuffer: false }) : null;
+    if (this.trafficState) {
+      this.trafficState.setCongestionAware(this.congestionAware);
+    }
 
     const desiredTotal = agentCountOverride !== null
       ? Math.max(1, Math.min(this.scenario.maxAgentCount || 16, agentCountOverride))
@@ -93,12 +104,20 @@ export class SimulationWorld {
       planSlot: 0,
       costmap: this.costmap,
       goal: { x: this.scenario.goal.x, y: this.scenario.goal.y, radius: goalRadius, level: goalLevel },
-      flowField: getCachedFlowField(this.costmap, this.scenario.goal.x, this.scenario.goal.y, goalRadius, goalLevel),
+      flowField: this.roadGraph.enabled ? null : getCachedFlowField(this.costmap, this.scenario.goal.x, this.scenario.goal.y, goalRadius, goalLevel),
+      roadGraph: this.roadGraph,
+      corridorCache: this.corridorCache,
+      edgeTravelTime: this.trafficState?.edgeTravelTime || null,
+      simTime: 0,
       initialVehicles: [],
       stalledCars: this.stalledCars,
     });
 
-    this.trafficManager = new TrafficManager(this.scenario, this.costmap, this.seed);
+    this.trafficManager = new TrafficManager(this.scenario, this.costmap, this.seed, {
+      roadGraph: this.roadGraph,
+      corridorCache: this.corridorCache,
+      trafficState: this.trafficState,
+    });
     this.trafficLights = new TrafficLightManager(this.scenario);
     this.spatialGrid = new SpatialGrid(this.costmap.worldWidth, this.costmap.worldHeight, 16, Math.max(64, desiredTotal + 32));
     this.pedSpatialGrid = new SpatialGrid(this.costmap.worldWidth, this.costmap.worldHeight, 16, MAX_PEDESTRIANS);
@@ -189,6 +208,16 @@ export class SimulationWorld {
   get pedestrians() {
     return this.pedestrianManager ? this.pedestrianManager.pedestrians : [];
   }
+  get edgeSpeedRatio() {
+    return this.trafficState ? this.trafficState.edgeSpeedRatio : null;
+  }
+
+  setCongestionAware(enabled) {
+    this.congestionAware = Boolean(enabled);
+    if (this.trafficState) {
+      this.trafficState.setCongestionAware(this.congestionAware);
+    }
+  }
 
   setPedestrianCount(count) {
     if (!this.pedestrianManager) return 0;
@@ -273,6 +302,9 @@ export class SimulationWorld {
 
   setTrafficLightsEnabled(enabled) {
     this.trafficLights.setEnabled(enabled);
+    if (this.trafficState) {
+      this.trafficState.setTrafficLightsEnabled(enabled);
+    }
     if (!enabled) {
       this._prevRedStopIds.clear();
       for (const a of this.getAllAgents()) {
@@ -294,7 +326,17 @@ export class SimulationWorld {
   }
 
   setGoal(x, y, radius = 4.5, level = 0) {
-    const ok = this.egoController.setGoal(this.costmap, x, y, radius, this.simTime, -1, true, level);
+    const ok = this.egoController.setGoal(
+      this.costmap,
+      x,
+      y,
+      radius,
+      this.simTime,
+      -1,
+      true,
+      level,
+      this.trafficState?.edgeTravelTime || null
+    );
     if (!ok) return false;
     this.scenario.goal = { x: this.egoController.goal.x, y: this.egoController.goal.y, radius, level };
     this.stats.goalReached = false;
@@ -455,6 +497,12 @@ export class SimulationWorld {
 
     const allAgents = this.getAllAgents();
     const allVehicles = allAgents.map((a) => a.vehicle);
+    if (this.trafficState && this.frameCount % 30 === 0) {
+      this.trafficState.update(allVehicles, this.stalledCars, 0.5, this.simTime, {
+        trafficLights: this.trafficLights,
+        agents: allAgents,
+      });
+    }
     this.spatialGrid.rebuild(allVehicles);
     this.pedestrianManager.step(dt, this.simTime, allVehicles, this.stalledCars, this.trafficLights, this.spatialGrid);
     const allPeds = this.pedestrianManager.pedestrians;
@@ -503,6 +551,8 @@ export class SimulationWorld {
         spatialGrid: this.spatialGrid,
         pedestrians: allPeds,
         pedSpatialGrid: this.pedSpatialGrid,
+        edgeTravelTime: this.trafficState?.edgeTravelTime || null,
+        edgeSpeedRatio: this.trafficState?.edgeSpeedRatio || null,
       });
 
       // Read-only telemetry tracking of per-agent red-light stops
@@ -589,18 +639,42 @@ export class SimulationWorld {
     let chosen = null;
 
     const egoLv = this.ego.level || 0;
+    const edgeTT = this.trafficState?.edgeTravelTime || null;
     for (let attempt = 0; attempt < exits.length; attempt++) {
       const idx = (this.goalExitCursor + 1 + attempt) % exits.length;
       const cand = exits[idx];
       if (Math.hypot(cand.x - this.ego.x, cand.y - this.ego.y) <= minDist) continue;
-      const ff = getCachedFlowField(this.costmap, cand.x, cand.y, goalRadius, cand.level || 0);
-      const d = ff.sampleDist(this.ego.x, this.ego.y, egoLv);
-      if (!Number.isFinite(d) || d >= ff.maxFiniteDist + 50) continue;
-      const g = ff.sampleGradient(this.ego.x, this.ego.y, false, egoLv);
-      if (g.x * fx + g.y * fy > 0.35) {
-        this.goalExitCursor = idx;
-        chosen = cand;
-        break;
+      if (this.roadGraph && this.roadGraph.enabled) {
+        const route = planTbtRoute(
+          this.roadGraph,
+          { x: this.ego.x, y: this.ego.y, theta: this.ego.theta, level: egoLv },
+          { x: cand.x, y: cand.y, radius: goalRadius, level: cand.level || 0 },
+          edgeTT,
+          { diversityStrength: 0 }
+        );
+        if (!route) continue;
+        let dot = ((cand.x - this.ego.x) * fx + (cand.y - this.ego.y) * fy) / Math.max(1e-3, Math.hypot(cand.x - this.ego.x, cand.y - this.ego.y));
+        if (route.polyline && route.polyline.length >= 2) {
+          const gx = route.polyline[1][0] - route.polyline[0][0];
+          const gy = route.polyline[1][1] - route.polyline[0][1];
+          const gl = Math.hypot(gx, gy);
+          if (gl > 1e-4) dot = (gx * fx + gy * fy) / gl;
+        }
+        if (dot > 0.35) {
+          this.goalExitCursor = idx;
+          chosen = cand;
+          break;
+        }
+      } else {
+        const ff = getCachedFlowField(this.costmap, cand.x, cand.y, goalRadius, cand.level || 0);
+        const d = ff.sampleDist(this.ego.x, this.ego.y, egoLv);
+        if (!Number.isFinite(d) || d >= ff.maxFiniteDist + 50) continue;
+        const g = ff.sampleGradient(this.ego.x, this.ego.y, false, egoLv);
+        if (g.x * fx + g.y * fy > 0.35) {
+          this.goalExitCursor = idx;
+          chosen = cand;
+          break;
+        }
       }
     }
     if (!chosen) {

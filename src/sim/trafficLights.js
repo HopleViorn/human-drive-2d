@@ -2,6 +2,74 @@ import { RULE_GEOMETRY } from '../core/presets.js';
 
 export const SIGNAL_CYCLE_SEC = 18.0;
 
+export const SIGNAL_TYPE = Object.freeze({
+  SINGLE: 'single',
+  DUAL: 'dual',
+  TRIPLE: 'triple',
+});
+
+export function getSignalColorForTurn(state, axis, turnType = 'straight') {
+  if (!state) return 'red';
+  const dir = axis === 'ew' ? state.ewDir : state.nsDir;
+  if (dir) {
+    return dir[turnType] || dir.straight || 'red';
+  }
+  return axis === 'ew' ? state.ew : state.ns;
+}
+
+function resolveTurnType(vehicle, turnType = null) {
+  if (turnType) return turnType;
+  if (vehicle && vehicle.turnSignal === -1) return 'left';
+  if (vehicle && vehicle.turnSignal === 1) return 'right';
+  return 'straight';
+}
+
+function fillProtectedPhase(phaseSec, protDir, otherDir, start = 0) {
+  if (phaseSec < start + 5.5) {
+    protDir.left = 'red';
+    protDir.straight = 'green';
+    protDir.right = 'green';
+    otherDir.left = 'red';
+    otherDir.straight = 'red';
+    otherDir.right = 'red';
+  } else if (phaseSec < start + 6.7) {
+    protDir.left = 'red';
+    protDir.straight = 'yellow';
+    protDir.right = 'yellow';
+    otherDir.left = 'red';
+    otherDir.straight = 'red';
+    otherDir.right = 'red';
+  } else if (phaseSec < start + 7.6) {
+    protDir.left = 'red';
+    protDir.straight = 'red';
+    protDir.right = 'red';
+    otherDir.left = 'red';
+    otherDir.straight = 'red';
+    otherDir.right = 'red';
+  } else if (phaseSec < start + 11.0) {
+    protDir.left = 'green';
+    protDir.straight = 'red';
+    protDir.right = 'red';
+    otherDir.left = 'red';
+    otherDir.straight = 'red';
+    otherDir.right = 'green';
+  } else if (phaseSec < start + 12.1) {
+    protDir.left = 'yellow';
+    protDir.straight = 'red';
+    protDir.right = 'red';
+    otherDir.left = 'red';
+    otherDir.straight = 'red';
+    otherDir.right = 'yellow';
+  } else {
+    protDir.left = 'red';
+    protDir.straight = 'red';
+    protDir.right = 'red';
+    otherDir.left = 'red';
+    otherDir.straight = 'red';
+    otherDir.right = 'red';
+  }
+}
+
 export class TrafficLightManager {
   constructor(scenario) {
     this.lights = (scenario.trafficLights || []).map((l) => ({ ...l }));
@@ -12,50 +80,189 @@ export class TrafficLightManager {
     this.enabled = Boolean(enabled);
   }
 
+  getLightSignalTypes(light) {
+    const resolveAxisType = (explicitAxis, explicitGlobal, explicitProt, lpd) => {
+      const raw = explicitAxis !== undefined ? explicitAxis : explicitGlobal;
+      if (raw === SIGNAL_TYPE.SINGLE || raw === SIGNAL_TYPE.DUAL || raw === SIGNAL_TYPE.TRIPLE) {
+        return raw;
+      }
+      if (explicitProt !== undefined) {
+        if (!explicitProt) return SIGNAL_TYPE.SINGLE;
+        return lpd >= 4 ? SIGNAL_TYPE.TRIPLE : SIGNAL_TYPE.DUAL;
+      }
+      if (lpd >= 4) return SIGNAL_TYPE.TRIPLE;
+      if (lpd === 3) return SIGNAL_TYPE.DUAL;
+      return SIGNAL_TYPE.SINGLE;
+    };
+    const ewType = resolveAxisType(
+      light.ewSignalType,
+      light.signalType,
+      light.ewProtectedLeft,
+      light.ewLanesPerDir || 1
+    );
+    const nsType = resolveAxisType(
+      light.nsSignalType,
+      light.signalType,
+      light.nsProtectedLeft,
+      light.nsLanesPerDir || 1
+    );
+    return { ewType, nsType };
+  }
+
+  getLightProtectedFlags(light) {
+    const { ewType, nsType } = this.getLightSignalTypes(light);
+    return {
+      ewProtected: ewType !== SIGNAL_TYPE.SINGLE,
+      nsProtected: nsType !== SIGNAL_TYPE.SINGLE,
+      ewType,
+      nsType,
+    };
+  }
+
   getLightState(light, simTime) {
-    const raw = (simTime + (light.phaseOffset || 0)) % SIGNAL_CYCLE_SEC;
-    const phaseSec = raw < 0 ? raw + SIGNAL_CYCLE_SEC : raw;
-    let ew = 'red';
-    let ns = 'red';
-    if (phaseSec < 6.0) {
-      ew = 'green';
-      ns = 'red';
-    } else if (phaseSec < 7.3) {
-      ew = 'yellow';
-      ns = 'red';
-    } else if (phaseSec < 9.0) {
-      ew = 'red';
-      ns = 'red';
-    } else if (phaseSec < 15.0) {
-      ew = 'red';
-      ns = 'green';
-    } else if (phaseSec < 16.3) {
-      ew = 'red';
-      ns = 'yellow';
-    } else {
-      ew = 'red';
-      ns = 'red';
+    const { ewProtected, nsProtected, ewType, nsType } = this.getLightProtectedFlags(light);
+    const ewDir = { left: 'red', straight: 'red', right: 'red' };
+    const nsDir = { left: 'red', straight: 'red', right: 'red' };
+
+    const finalize = (cycleSec, phaseSec) => {
+      if (ewType === SIGNAL_TYPE.SINGLE || ewType === SIGNAL_TYPE.DUAL) {
+        ewDir.right = ewDir.straight === 'green' ? 'green' : 'uncontrolled';
+      }
+      if (nsType === SIGNAL_TYPE.SINGLE || nsType === SIGNAL_TYPE.DUAL) {
+        nsDir.right = nsDir.straight === 'green' ? 'green' : 'uncontrolled';
+      }
+      return {
+        ew: ewDir.straight,
+        ns: nsDir.straight,
+        ewDir,
+        nsDir,
+        ewType,
+        nsType,
+        ewProtected,
+        nsProtected,
+        cycleSec,
+        phaseSec,
+      };
+    };
+
+    if (!ewProtected && !nsProtected) {
+      const cycleSec = SIGNAL_CYCLE_SEC;
+      const raw = (simTime + (light.phaseOffset || 0)) % cycleSec;
+      const phaseSec = raw < 0 ? raw + cycleSec : raw;
+      let ew = 'red';
+      let ns = 'red';
+      if (phaseSec < 6.0) {
+        ew = 'green';
+        ns = 'red';
+      } else if (phaseSec < 7.3) {
+        ew = 'yellow';
+        ns = 'red';
+      } else if (phaseSec < 9.0) {
+        ew = 'red';
+        ns = 'red';
+      } else if (phaseSec < 15.0) {
+        ew = 'red';
+        ns = 'green';
+      } else if (phaseSec < 16.3) {
+        ew = 'red';
+        ns = 'yellow';
+      } else {
+        ew = 'red';
+        ns = 'red';
+      }
+      ewDir.left = ew;
+      ewDir.straight = ew;
+      ewDir.right = ew;
+      nsDir.left = ns;
+      nsDir.straight = ns;
+      nsDir.right = ns;
+      return finalize(cycleSec, phaseSec);
     }
-    return { ew, ns, phaseSec };
+
+    if (ewProtected && nsProtected) {
+      const cycleSec = 26.0;
+      const raw = (simTime + (light.phaseOffset || 0)) % cycleSec;
+      const phaseSec = raw < 0 ? raw + cycleSec : raw;
+      if (phaseSec < 13.0) {
+        fillProtectedPhase(phaseSec, ewDir, nsDir, 0);
+      } else {
+        fillProtectedPhase(phaseSec, nsDir, ewDir, 13.0);
+      }
+      return finalize(cycleSec, phaseSec);
+    }
+
+    const cycleSec = 22.0;
+    const raw = (simTime + (light.phaseOffset || 0)) % cycleSec;
+    const phaseSec = raw < 0 ? raw + cycleSec : raw;
+    const protDir = ewProtected ? ewDir : nsDir;
+    const otherDir = ewProtected ? nsDir : ewDir;
+    if (phaseSec < 13.0) {
+      fillProtectedPhase(phaseSec, protDir, otherDir);
+    } else if (phaseSec < 19.0) {
+      otherDir.left = 'green';
+      otherDir.straight = 'green';
+      otherDir.right = 'green';
+    } else if (phaseSec < 20.3) {
+      otherDir.left = 'yellow';
+      otherDir.straight = 'yellow';
+      otherDir.right = 'yellow';
+    }
+    return finalize(cycleSec, phaseSec);
   }
 
   getPedLightState(light, walkAxis, roadLength, simTime) {
     if (!this.enabled || !light) return 'unsignalized';
-    const raw = (simTime + (light.phaseOffset || 0)) % SIGNAL_CYCLE_SEC;
-    const phaseSec = raw < 0 ? raw + SIGNAL_CYCLE_SEC : raw;
-    let localT = -1;
-    if (walkAxis === 'ew') {
-      localT = phaseSec < 9.0 ? phaseSec : -1;
-    } else if (walkAxis === 'ns') {
-      localT = phaseSec >= 9.0 ? phaseSec - 9.0 : -1;
-    } else {
+    if (walkAxis !== 'ew' && walkAxis !== 'ns') return 'dont_walk';
+
+    const { ewProtected, nsProtected } = this.getLightProtectedFlags(light);
+    if (!ewProtected && !nsProtected) {
+      const raw = (simTime + (light.phaseOffset || 0)) % SIGNAL_CYCLE_SEC;
+      const phaseSec = raw < 0 ? raw + SIGNAL_CYCLE_SEC : raw;
+      const localT = walkAxis === 'ew' ? (phaseSec < 9.0 ? phaseSec : -1) : phaseSec >= 9.0 ? phaseSec - 9.0 : -1;
+      if (localT < 0) return 'dont_walk';
+      const clearSec = (roadLength || 11.4) / 2.1 + 0.45;
+      const walkEnd = Math.max(1.8, Math.min(4.2, 9.0 - clearSec));
+      if (localT < walkEnd) return 'walk';
+      if (localT < 7.3) return 'clear';
       return 'dont_walk';
     }
-    if (localT < 0) return 'dont_walk';
+
+    const cycleSec = ewProtected && nsProtected ? 26.0 : 22.0;
+    const raw = (simTime + (light.phaseOffset || 0)) % cycleSec;
+    const phaseSec = raw < 0 ? raw + cycleSec : raw;
+
+    let winStart = 0.0;
+    let winEnd = 7.6;
+    let winGreen = 5.5;
+    let clearEnd = 6.7;
+    if (ewProtected && nsProtected) {
+      winStart = walkAxis === 'ew' ? 0.0 : 13.0;
+      winEnd = winStart + 7.6;
+      winGreen = 5.5;
+      clearEnd = 6.7;
+    } else {
+      const axisProtected = (walkAxis === 'ew' && ewProtected) || (walkAxis === 'ns' && nsProtected);
+      if (axisProtected) {
+        winStart = 0.0;
+        winEnd = 7.6;
+        winGreen = 5.5;
+        clearEnd = 6.7;
+      } else {
+        winStart = 13.0;
+        winEnd = 22.0;
+        winGreen = 6.0;
+        clearEnd = 7.3;
+      }
+    }
+
+    if (phaseSec < winStart || phaseSec >= winEnd) return 'dont_walk';
     const clearSec = (roadLength || 11.4) / 2.1 + 0.45;
-    const walkEnd = Math.max(1.8, Math.min(4.2, 9.0 - clearSec));
-    if (localT < walkEnd) return 'walk';
-    if (localT < 7.3) return 'clear';
+    const walkEnd =
+      winGreen <= 5.5
+        ? Math.max(1.5, Math.min(3.5, winGreen - 1.2))
+        : Math.max(1.8, Math.min(4.2, winEnd - winStart - clearSec));
+    if (phaseSec < winStart + walkEnd) return 'walk';
+    if (phaseSec < winStart + clearEnd) return 'clear';
     return 'dont_walk';
   }
 
@@ -81,7 +288,7 @@ export class TrafficLightManager {
     return this.getPedLightState(light, crosswalk.walkAxis, crosswalk.roadLength || crosswalk.length, simTime);
   }
 
-  getActiveStopLinesForAgent(vehicle, simTime) {
+  getActiveStopLinesForAgent(vehicle, simTime, turnType = null) {
     if (!this.enabled || this.lights.length === 0) return [];
     const active = [];
     const vx = vehicle.x;
@@ -89,6 +296,7 @@ export class TrafficLightManager {
     const vz = vehicle.z !== undefined ? vehicle.z : (vehicle.level || 0);
     const fx = Math.cos(vehicle.theta);
     const fy = Math.sin(vehicle.theta);
+    const resolvedTurn = resolveTurnType(vehicle, turnType);
 
     for (let i = 0; i < this.lights.length; i++) {
       const light = this.lights[i];
@@ -104,8 +312,8 @@ export class TrafficLightManager {
       const apps = light.approaches;
       for (let j = 0; j < apps.length; j++) {
         const app = apps[j];
-        const color = app.axis === 'ew' ? state.ew : state.ns;
-        if (color === 'green') continue;
+        const color = getSignalColorForTurn(state, app.axis, resolvedTurn);
+        if (color === 'green' || color === 'uncontrolled') continue;
 
         const headingDot = fx * app.nx + fy * app.ny;
         if (headingDot < 0.45) continue;
@@ -130,6 +338,8 @@ export class TrafficLightManager {
           halfWidth: app.halfWidth,
           axis: app.axis,
           color,
+          turnType: resolvedTurn,
+          dirColors: app.axis === 'ew' ? state.ewDir : state.nsDir,
           s0,
         });
       }
@@ -185,11 +395,12 @@ export class TrafficLightManager {
     return null;
   }
 
-  isPointAtGreenIntersection(x, y, ego, simTime) {
+  isPointAtGreenIntersection(x, y, ego, simTime, turnType = null) {
     if (!this.enabled || this.lights.length === 0) return false;
     const egoZ = ego.z !== undefined ? ego.z : (ego.level || 0);
     const fx = Math.cos(ego.theta);
     const fy = Math.sin(ego.theta);
+    const resolvedTurn = resolveTurnType(ego, turnType);
     for (let i = 0; i < this.lights.length; i++) {
       const light = this.lights[i];
       if (Math.abs(egoZ - (light.level || 0)) >= RULE_GEOMETRY.elevationSep) continue;
@@ -215,12 +426,12 @@ export class TrafficLightManager {
           }
         }
         if (bestApp) {
-          return (bestApp.axis === 'ew' ? state.ew : state.ns) === 'green';
+          return getSignalColorForTurn(state, bestApp.axis, resolvedTurn) === 'green';
         }
         continue;
       }
-      if (Math.abs(fx) > 0.65 && state.ew === 'green') return true;
-      if (Math.abs(fy) > 0.65 && state.ns === 'green') return true;
+      if (Math.abs(fx) > 0.65 && getSignalColorForTurn(state, 'ew', resolvedTurn) === 'green') return true;
+      if (Math.abs(fy) > 0.65 && getSignalColorForTurn(state, 'ns', resolvedTurn) === 'green') return true;
     }
     return false;
   }

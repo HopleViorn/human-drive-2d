@@ -31,6 +31,8 @@ export class SimulationRenderer {
       pedestrians: true,
       roadHierarchy: true,
       transparentOverpass: false,
+      trafficHeatmap: true,
+      tbtRoute: true,
     };
     this.bgCanvas = null;
     this.bgElevatedCanvas = null;
@@ -1387,6 +1389,9 @@ export class SimulationRenderer {
     ctx.translate(this.offsetX, this.offsetY);
     ctx.scale(this.scale, this.scale);
 
+    this.drawTrafficHeatmap(ctx, world, 0, vb);
+    this.drawTbtRouteAndCorridor(ctx, world, inspected, 0);
+
     if (!inspectedElevated) {
       if (this.layers.flowField) this.drawFlowField(ctx, inspected.flowField, world.costmap, 0);
       if (this.layers.dsf) this.drawDsfHeatmap(ctx, world, inspected, 0);
@@ -1463,6 +1468,9 @@ export class SimulationRenderer {
       ctx.translate(this.offsetX, this.offsetY);
       ctx.scale(this.scale, this.scale);
 
+      this.drawTrafficHeatmap(ctx, world, 1, vb);
+      this.drawTbtRouteAndCorridor(ctx, world, inspected, 1);
+
       if (inspectedElevated) {
         if (this.layers.flowField) this.drawFlowField(ctx, inspected.flowField, world.costmap, 1);
         if (this.layers.dsf) this.drawDsfHeatmap(ctx, world, inspected, 1);
@@ -1519,16 +1527,247 @@ export class SimulationRenderer {
     }
   }
 
+  getNavSummary(world, inspected) {
+    if (!inspected) return null;
+    if (inspected.navSummary) return inspected.navSummary;
+    if (inspected.getNavSummary) {
+      return inspected.getNavSummary(
+        world.trafficState?.edgeTravelTime,
+        world.edgeSpeedRatio,
+        world.simTime
+      );
+    }
+    return null;
+  }
+
+  edgePointMatchesLevel(edge, pt, level) {
+    if (edge.kind === 'ramp') {
+      const u = pt.uElev !== undefined ? pt.uElev : (edge.level || 0);
+      return level === 0 ? u <= 0.65 : u >= 0.35;
+    }
+    return (edge.level || 0) === level;
+  }
+
+  strokeEdgeLevelRuns(ctx, edge, level, lateralOffset = 0) {
+    const pts = edge.points;
+    if (!pts || pts.length < 2) return;
+    let inRun = false;
+    let runLen = 0;
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i];
+      if (!this.edgePointMatchesLevel(edge, p, level)) {
+        if (inRun && runLen >= 2) ctx.stroke();
+        inRun = false;
+        runLen = 0;
+        continue;
+      }
+      const ox = lateralOffset !== 0 ? (-p.dy || 0) * lateralOffset : 0;
+      const oy = lateralOffset !== 0 ? (p.dx || 0) * lateralOffset : 0;
+      const px = p.x + ox;
+      const py = p.y + oy;
+      if (!inRun) {
+        ctx.beginPath();
+        ctx.moveTo(px, py);
+        inRun = true;
+        runLen = 1;
+      } else {
+        ctx.lineTo(px, py);
+        runLen++;
+      }
+    }
+    if (inRun && runLen >= 2) ctx.stroke();
+  }
+
+  drawTrafficHeatmap(ctx, world, level, vb) {
+    if (!this.layers.trafficHeatmap || !world.roadGraph?.enabled || !world.edgeSpeedRatio) return;
+    const edges = world.roadGraph.edges;
+    const ratios = world.edgeSpeedRatio;
+    if (!edges || edges.length === 0) return;
+
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    for (let i = 0; i < edges.length; i++) {
+      const e = edges[i];
+      if (!e || !e.points || e.points.length < 2) continue;
+      if (e.kind !== 'ramp' && (e.level || 0) !== level) continue;
+      if (e.bbox) {
+        if (e.bbox.maxX < vb.minX || e.bbox.minX > vb.maxX || e.bbox.maxY < vb.minY || e.bbox.minY > vb.maxY) {
+          continue;
+        }
+      }
+      const ratio = ratios[e.id];
+      if (ratio === undefined || Number.isNaN(ratio)) continue;
+
+      let color;
+      if (ratio >= 0.70) {
+        color = 'rgba(34, 197, 94, 0.20)';
+      } else if (ratio >= 0.45) {
+        color = 'rgba(245, 158, 11, 0.44)';
+      } else if (ratio >= 0.25) {
+        color = 'rgba(239, 68, 68, 0.58)';
+      } else {
+        color = 'rgba(185, 28, 28, 0.72)';
+      }
+
+      const hw = e.halfWidth || (e.width ? e.width * 0.5 : 3.5);
+      const latOff = e.isTwoWay && !e.isOneWay ? hw * 0.52 : 0;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = Math.max(1.0, Math.min(3.4, hw * 0.45));
+      this.strokeEdgeLevelRuns(ctx, e, level, latOff);
+    }
+    ctx.restore();
+  }
+
+  drawTbtRouteAndCorridor(ctx, world, inspected, level) {
+    if (!this.layers.tbtRoute) return;
+    const summary = this.getNavSummary(world, inspected);
+    if (!summary || !summary.active) return;
+
+    // 1. Active corridor edges covering full road width
+    const graph = world.roadGraph;
+    if (graph?.enabled && graph.edges && summary.corridorEdgeIds && summary.corridorEdgeIds.length > 0) {
+      const edges = graph.edges;
+      let edgeMap = null;
+      ctx.save();
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.11)';
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      for (let i = 0; i < summary.corridorEdgeIds.length; i++) {
+        const id = summary.corridorEdgeIds[i];
+        let e = edges[id];
+        if (!e || e.id !== id) {
+          if (!edgeMap) {
+            edgeMap = new Map();
+            for (let k = 0; k < edges.length; k++) edgeMap.set(edges[k].id, edges[k]);
+          }
+          e = edgeMap.get(id);
+        }
+        if (!e || !e.points || e.points.length < 2) continue;
+        if (e.kind !== 'ramp' && (e.level || 0) !== level) continue;
+        const hw = e.halfWidth || (e.width ? e.width * 0.5 : 3.5);
+        if (e.isTwoWay && !e.isOneWay) {
+          ctx.lineWidth = hw + 0.8;
+          this.strokeEdgeLevelRuns(ctx, e, level, hw * 0.5);
+        } else {
+          const w = e.width || hw * 2;
+          ctx.lineWidth = w + 1.0;
+          this.strokeEdgeLevelRuns(ctx, e, level, 0);
+        }
+      }
+      ctx.restore();
+    }
+
+    // 2. Subtle dashed cyan bounding box for local corridor FlowField window
+    const inspectedZ = inspected.vehicle.z !== undefined ? inspected.vehicle.z : (inspected.vehicle.level || 0);
+    const inspectedLv = inspectedZ >= 0.35 ? 1 : 0;
+    if (summary.corridorBBox && level === inspectedLv) {
+      const b = summary.corridorBBox;
+      ctx.save();
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.42)';
+      ctx.lineWidth = Math.max(0.32, 0.48 / Math.max(1, this.zoom * 0.6));
+      ctx.setLineDash([2.4, 1.8]);
+      ctx.strokeRect(b.minX, b.minY, b.maxX - b.minX, b.maxY - b.minY);
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+
+    // 3. Remaining TBT navigation ribbon filtered to current level
+    const poly = summary.polyline;
+    if (poly && poly.length >= 2) {
+      const strokePolyRuns = () => {
+        let inRun = false;
+        let runLen = 0;
+        for (let i = 0; i < poly.length; i++) {
+          const pt = poly[i];
+          const lv = pt[2] ?? 0;
+          const onLevel = level === 0 ? lv <= 0.65 : lv >= 0.35;
+          if (!onLevel) {
+            if (inRun && runLen >= 2) ctx.stroke();
+            inRun = false;
+            runLen = 0;
+            continue;
+          }
+          if (!inRun) {
+            ctx.beginPath();
+            ctx.moveTo(pt[0], pt[1]);
+            inRun = true;
+            runLen = 1;
+          } else {
+            ctx.lineTo(pt[0], pt[1]);
+            runLen++;
+          }
+        }
+        if (inRun && runLen >= 2) ctx.stroke();
+      };
+
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+
+      // Outer dark halo
+      ctx.strokeStyle = 'rgba(15, 23, 42, 0.78)';
+      ctx.lineWidth = 2.6;
+      strokePolyRuns();
+
+      // Glowing navigation blue core
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 1.45;
+      strokePolyRuns();
+
+      // Subtle dashed white direction ticks
+      ctx.strokeStyle = 'rgba(240, 249, 255, 0.75)';
+      ctx.lineWidth = 0.52;
+      ctx.setLineDash([1.6, 3.4]);
+      strokePolyRuns();
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+
+    // 4. Pulsing ring at next maneuver when on this level
+    const nm = summary.nextManeuver;
+    if (nm && nm.turnType !== 'arrive' && (nm.level ?? 0) === level) {
+      const pulse = 1 + 0.18 * Math.sin(world.simTime * 5.2);
+      ctx.save();
+      ctx.strokeStyle = summary.rerouteHighlight ? 'rgba(251, 191, 36, 0.92)' : 'rgba(56, 189, 248, 0.92)';
+      ctx.fillStyle = summary.rerouteHighlight ? 'rgba(245, 158, 11, 0.18)' : 'rgba(56, 189, 248, 0.18)';
+      ctx.lineWidth = 0.45;
+      ctx.beginPath();
+      ctx.arc(nm.x, nm.y, 2.8 * pulse, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#f8fafc';
+      ctx.beginPath();
+      ctx.arc(nm.x, nm.y, 0.72, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
   drawFlowField(ctx, ff, costmap, level = 0) {
     const step = costmap.worldWidth > 260 ? (this.zoom > 2.0 ? 6 : 10) : costmap.worldWidth > 140 ? 6 : 4;
     const vb = this.getVisibleWorldBounds(step);
-    const startX = Math.max(3, Math.floor(vb.minX / step) * step);
-    const startY = Math.max(3, Math.floor(vb.minY / step) * step);
+    let minX = vb.minX;
+    let maxX = vb.maxX;
+    let minY = vb.minY;
+    let maxY = vb.maxY;
+    const isCorridor = Boolean(ff.isCorridorField && ff.bboxWorld);
+    if (isCorridor) {
+      minX = Math.max(minX, ff.bboxWorld.minX);
+      maxX = Math.min(maxX, ff.bboxWorld.maxX);
+      minY = Math.max(minY, ff.bboxWorld.minY);
+      maxY = Math.min(maxY, ff.bboxWorld.maxY);
+      if (minX > maxX || minY > maxY) return;
+    }
+    const startX = Math.max(3, Math.floor(minX / step) * step);
+    const startY = Math.max(3, Math.floor(minY / step) * step);
     ctx.strokeStyle = 'rgba(56, 189, 248, 0.36)';
     ctx.fillStyle = 'rgba(56, 189, 248, 0.42)';
     ctx.lineWidth = Math.max(0.18, 0.24 / Math.max(1, this.zoom * 0.65));
-    for (let y = startY; y <= vb.maxY; y += step) {
-      for (let x = startX; x <= vb.maxX; x += step) {
+    for (let y = startY; y <= maxY; y += step) {
+      for (let x = startX; x <= maxX; x += step) {
+        if (isCorridor && ff.isInsideCorridor && !ff.isInsideCorridor(x, y, level)) continue;
         if (!costmap.isWalkableWorld(x, y, level)) continue;
         const g = ff.sampleGradient(x, y, false, level);
         const len = step >= 10 ? 3.2 : costmap.worldWidth > 140 ? 2.1 : 1.65;
@@ -1634,51 +1873,186 @@ export class SimulationRenderer {
   }
 
   drawTrafficLights(ctx, trafficLights, simTime) {
+    const colorHex = (c) => (c === 'green' ? '#22c55e' : c === 'yellow' ? '#facc15' : '#ef4444');
+    const drawMiniArrow = (x, y, kind, hex) => {
+      ctx.save();
+      ctx.translate(x, y);
+      if (kind === 'left') ctx.rotate(-Math.PI * 0.5);
+      else if (kind === 'right') ctx.rotate(Math.PI * 0.5);
+      ctx.strokeStyle = hex;
+      ctx.fillStyle = hex;
+      ctx.shadowColor = hex;
+      ctx.shadowBlur = 5;
+      ctx.lineWidth = 0.28;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      // Shaft pointing toward -y (forward into junction)
+      ctx.beginPath();
+      ctx.moveTo(0, 0.42);
+      ctx.lineTo(0, -0.18);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(0, -0.52);
+      ctx.lineTo(-0.34, -0.05);
+      ctx.lineTo(0.34, -0.05);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    };
+
     const lights = trafficLights.lights;
     for (let i = 0; i < lights.length; i++) {
       const light = lights[i];
       const state = trafficLights.getLightState(light, simTime);
       for (let j = 0; j < light.approaches.length; j++) {
         const app = light.approaches[j];
-        const colorName = app.axis === 'ew' ? state.ew : state.ns;
-        const hex =
-          colorName === 'green' ? '#22c55e' : colorName === 'yellow' ? '#facc15' : '#ef4444';
+        const fallbackColor = app.axis === 'ew' ? state.ew : state.ns;
+        const dir =
+          (app.axis === 'ew' ? state.ewDir : state.nsDir) || {
+            left: fallbackColor,
+            straight: fallbackColor,
+            right: fallbackColor,
+          };
+        const axisProtected = Boolean(app.axis === 'ew' ? state.ewProtected : state.nsProtected);
+        const sigType =
+          (app.axis === 'ew' ? state.ewType : state.nsType) ||
+          (axisProtected ? 'triple' : 'single');
+        const lpd = Math.max(
+          1,
+          app.axis === 'ew' ? (light.ewLanesPerDir || 1) : (light.nsLanesPerDir || 1)
+        );
+        const isDual = sigType === 'dual';
+        const isTriple = sigType === 'triple';
+        const isSegmented = isDual || isTriple;
+
         const rx = -app.ny;
         const ry = app.nx;
         const hw = app.halfWidth;
 
-        // Tinted stop-line glow strip so signal state is readable at a glance
-        ctx.save();
-        ctx.strokeStyle = hex;
-        ctx.globalAlpha = colorName === 'green' ? 0.55 : 0.88;
-        ctx.lineWidth = colorName === 'green' ? 0.3 : 0.52;
-        ctx.shadowColor = hex;
-        ctx.shadowBlur = colorName === 'green' ? 3 : 7;
-        ctx.beginPath();
-        ctx.moveTo(app.x - rx * (hw - 0.15), app.y - ry * (hw - 0.15));
-        ctx.lineTo(app.x + rx * (hw - 0.15), app.y + ry * (hw - 0.15));
-        ctx.stroke();
-        ctx.restore();
+        // Tinted stop-line glow strip (single / dual [← ↑] / triple [← ↑ →])
+        if (isSegmented) {
+          let segs;
+          if (isTriple) {
+            if (lpd >= 4) {
+              segs = [
+                [0, 1 / lpd, dir.left],
+                [1 / lpd, (lpd - 1) / lpd, dir.straight],
+                [(lpd - 1) / lpd, 1, dir.right],
+              ];
+            } else if (lpd === 3) {
+              segs = [
+                [0, 1 / 3, dir.left],
+                [1 / 3, 5 / 6, dir.straight],
+                [5 / 6, 1, dir.right],
+              ];
+            } else {
+              segs = [
+                [0, 1 / 3, dir.left],
+                [1 / 3, 2 / 3, dir.straight],
+                [2 / 3, 1, dir.right],
+              ];
+            }
+          } else {
+            // Dual (left + straight arrows; right turn is uncontrolled so outer lane shares straight color)
+            const split = lpd >= 2 ? 1 / lpd : 0.5;
+            segs = [
+              [0, split, dir.left],
+              [split, 1, dir.straight],
+            ];
+          }
+          const inset = 0.15;
+          const span = Math.max(0.5, 2 * hw - inset * 2);
+          const gap = segs.length > 1 ? 0.1 : 0;
+          for (let k = 0; k < segs.length; k++) {
+            const [t0, t1, segColor] = segs[k];
+            const hex = colorHex(segColor);
+            const off0 = -hw + inset + t0 * span + (k > 0 ? gap : 0);
+            const off1 = -hw + inset + t1 * span - (k < segs.length - 1 ? gap : 0);
+            if (off1 <= off0 + 0.05) continue;
+            ctx.save();
+            ctx.strokeStyle = hex;
+            ctx.globalAlpha = segColor === 'green' ? 0.62 : 0.9;
+            ctx.lineWidth = segColor === 'green' ? 0.34 : 0.54;
+            ctx.shadowColor = hex;
+            ctx.shadowBlur = segColor === 'green' ? 4 : 7;
+            ctx.beginPath();
+            ctx.moveTo(app.x + rx * off0, app.y + ry * off0);
+            ctx.lineTo(app.x + rx * off1, app.y + ry * off1);
+            ctx.stroke();
+            ctx.restore();
+          }
+        } else {
+          const colorName = dir.straight;
+          const hex = colorHex(colorName);
+          ctx.save();
+          ctx.strokeStyle = hex;
+          ctx.globalAlpha = colorName === 'green' ? 0.55 : 0.88;
+          ctx.lineWidth = colorName === 'green' ? 0.3 : 0.52;
+          ctx.shadowColor = hex;
+          ctx.shadowBlur = colorName === 'green' ? 3 : 7;
+          ctx.beginPath();
+          ctx.moveTo(app.x - rx * (hw - 0.15), app.y - ry * (hw - 0.15));
+          ctx.lineTo(app.x + rx * (hw - 0.15), app.y + ry * (hw - 0.15));
+          ctx.stroke();
+          ctx.restore();
+        }
 
-        // Compact signal lamp pole at the right edge of each stop line
-        const lx = app.x + rx * (hw + 1.05);
-        const ly = app.y + ry * (hw + 1.05);
-        ctx.save();
-        ctx.fillStyle = '#0f172a';
-        ctx.strokeStyle = '#475569';
-        ctx.lineWidth = 0.2;
-        ctx.beginPath();
-        ctx.arc(lx, ly, 1.05, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
+        // Lamp pole: single round lamp / dual (← ↑) box / triple (← ↑ →) box
+        if (isTriple) {
+          const lx = app.x + rx * (hw + 2.45);
+          const ly = app.y + ry * (hw + 2.45);
+          ctx.save();
+          ctx.translate(lx, ly);
+          ctx.rotate(Math.atan2(ry, rx));
+          ctx.fillStyle = '#0f172a';
+          ctx.strokeStyle = '#475569';
+          ctx.lineWidth = 0.2;
+          this.roundRect(ctx, -2.15, -0.92, 4.3, 1.84, 0.55);
+          ctx.fill();
+          ctx.stroke();
 
-        ctx.fillStyle = hex;
-        ctx.shadowColor = hex;
-        ctx.shadowBlur = 8;
-        ctx.beginPath();
-        ctx.arc(lx, ly, 0.62, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.restore();
+          drawMiniArrow(-1.3, 0, 'left', colorHex(dir.left));
+          drawMiniArrow(0, 0, 'straight', colorHex(dir.straight));
+          drawMiniArrow(1.3, 0, 'right', colorHex(dir.right));
+          ctx.restore();
+        } else if (isDual) {
+          const lx = app.x + rx * (hw + 1.85);
+          const ly = app.y + ry * (hw + 1.85);
+          ctx.save();
+          ctx.translate(lx, ly);
+          ctx.rotate(Math.atan2(ry, rx));
+          ctx.fillStyle = '#0f172a';
+          ctx.strokeStyle = '#475569';
+          ctx.lineWidth = 0.2;
+          this.roundRect(ctx, -1.5, -0.92, 3.0, 1.84, 0.55);
+          ctx.fill();
+          ctx.stroke();
+
+          drawMiniArrow(-0.68, 0, 'left', colorHex(dir.left));
+          drawMiniArrow(0.68, 0, 'straight', colorHex(dir.straight));
+          ctx.restore();
+        } else {
+          const colorName = dir.straight;
+          const hex = colorHex(colorName);
+          const lx = app.x + rx * (hw + 1.05);
+          const ly = app.y + ry * (hw + 1.05);
+          ctx.save();
+          ctx.fillStyle = '#0f172a';
+          ctx.strokeStyle = '#475569';
+          ctx.lineWidth = 0.2;
+          ctx.beginPath();
+          ctx.arc(lx, ly, 1.05, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.fillStyle = hex;
+          ctx.shadowColor = hex;
+          ctx.shadowBlur = 8;
+          ctx.beginPath();
+          ctx.arc(lx, ly, 0.62, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
       }
     }
   }

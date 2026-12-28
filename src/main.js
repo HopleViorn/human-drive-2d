@@ -25,6 +25,12 @@ const telWrongWay = document.getElementById('telWrongWay');
 const telRedStops = document.getElementById('telRedStops');
 const telGoals = document.getElementById('telGoals');
 const chkTrafficLights = document.getElementById('chkTrafficLights');
+const chkCongestionAware = document.getElementById('chkCongestionAware');
+const tbtHud = document.getElementById('tbtHud');
+const tbtIcon = document.getElementById('tbtIcon');
+const tbtText = document.getElementById('tbtText');
+const tbtMeta = document.getElementById('tbtMeta');
+const tbtRerouteBadge = document.getElementById('tbtRerouteBadge');
 
 const btnFullscreen = document.getElementById('btnFullscreen');
 const btnCanvasFullscreen = document.getElementById('btnCanvasFullscreen');
@@ -303,6 +309,13 @@ if (chkTrafficLights) {
   });
 }
 
+if (chkCongestionAware) {
+  chkCongestionAware.addEventListener('change', () => {
+    world?.setCongestionAware?.(chkCongestionAware.checked);
+    showToast(chkCongestionAware.checked ? '已开启实时拥堵避让重规划' : '已关闭拥堵避让（静态最短时间）');
+  });
+}
+
 function syncFollowUi() {
   if (btnFollow) btnFollow.classList.toggle('active', renderer.followInspected);
 }
@@ -443,7 +456,7 @@ async function handleTapAction(clientX, clientY) {
   if (activeTool === 'goal') {
     const lv = resolveClickLevel(p.x, p.y);
     const ok = await world.setGoal(p.x, p.y, world.scenario.networkNodes?.length ? 5.5 : 4.5, lv);
-    showToast(ok ? `已更新目标 (L${lv}) 并重算流场` : `此处为障碍/非道路 (L${lv})`);
+    showToast(ok ? `已更新目标 (L${lv}) 并规划导航路径` : `此处为障碍/非道路 (L${lv})`);
     return;
   }
 
@@ -664,6 +677,56 @@ function updateTelemetry() {
   if (telWrongWay) telWrongWay.textContent = `${s.fleetWrongWayPct.toFixed(1)}%`;
   if (telRedStops) telRedStops.textContent = String(s.redLightStops);
   telGoals.textContent = `${s.goalsReached + s.npcTripsCompleted}`;
+
+  if (tbtHud && tbtIcon && tbtText && tbtMeta && tbtRerouteBadge) {
+    const summary = inspected.navSummary
+      || (inspected.getNavSummary
+        ? inspected.getNavSummary(world.trafficState?.edgeTravelTime, world.edgeSpeedRatio, world.simTime)
+        : null);
+    const isActive = Boolean(summary && summary.active && renderer.layers.tbtRoute);
+    tbtHud.classList.toggle('is-hidden', !isActive);
+    if (isActive) {
+      const TURN_ICONS = {
+        left: '↰',
+        right: '↱',
+        uturn: '↶',
+        ramp_enter: '↗',
+        ramp_exit: '↘',
+        roundabout_enter: '↻',
+        roundabout_exit: '↷',
+        arrive: '◎',
+      };
+      const nm = summary.nextManeuver;
+      const turnType = nm ? nm.turnType : 'straight';
+      tbtIcon.textContent = TURN_ICONS[turnType] || '↑';
+      if (nm) {
+        if (turnType === 'arrive') {
+          tbtText.textContent = nm.label || '到达目标';
+        } else {
+          const distM = Math.max(0, Math.round(nm.distM ?? 0));
+          tbtText.textContent = `前方 ${distM}m ${nm.label || '直行'}`;
+        }
+      } else {
+        tbtText.textContent = '沿当前道路行驶';
+      }
+      const eta = Math.max(0, Math.round(summary.etaSec ?? 0));
+      const rem = Math.max(0, Math.round(summary.remainingDist ?? 0));
+      tbtMeta.textContent = `ETA ${eta}s · ${rem}m`;
+
+      if (summary.rerouteHighlight) {
+        const saved = Math.round(summary.lastSavedSec ?? 0);
+        tbtRerouteBadge.textContent = saved > 0 ? `已避堵 -${saved}s` : '已避堵';
+        tbtRerouteBadge.classList.remove('is-hidden', 'is-warn');
+      } else if (summary.offCorridor) {
+        tbtRerouteBadge.textContent = '偏离走廊';
+        tbtRerouteBadge.classList.remove('is-hidden');
+        tbtRerouteBadge.classList.add('is-warn');
+      } else {
+        tbtRerouteBadge.classList.add('is-hidden');
+        tbtRerouteBadge.classList.remove('is-warn');
+      }
+    }
+  }
 }
 
 let simAccum = 0;

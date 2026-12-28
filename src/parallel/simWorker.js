@@ -10,6 +10,9 @@ import { TrafficLightManager } from '../sim/trafficLights.js';
 import { Vehicle } from '../sim/vehicle.js';
 import { AgentController } from '../ai/agentController.js';
 import { SpatialGrid } from '../core/spatialGrid.js';
+import { RoadGraph } from '../nav/roadGraph.js';
+import { CorridorFlowFieldCache } from '../nav/corridorFlowField.js';
+import { NavSession } from '../nav/tbtRouter.js';
 import { attachWorkerSelf } from './workerBridge.js';
 import {
   VEH_STRIDE,
@@ -47,6 +50,8 @@ let workerId = 0;
 let useShared = false;
 let maxAgents = 256;
 let costmap = null;
+let roadGraph = null;
+let corridorCache = null;
 let trafficLights = null;
 let flowFields = new Map();
 let buffers = null;
@@ -127,12 +132,16 @@ function handleInit(msg, reply) {
   useShared = Boolean(msg.useShared && typeof SharedArrayBuffer !== 'undefined');
   maxAgents = msg.maxAgents;
   costmap = CostMap.fromSerialized(msg.costmapData);
+  roadGraph = msg.roadGraphData ? RoadGraph.fromSerialized(msg.roadGraphData) : null;
+  corridorCache = roadGraph && roadGraph.enabled ? new CorridorFlowFieldCache(384) : null;
   trafficLights = new TrafficLightManager({ trafficLights: msg.trafficLightsConfig || [] });
   trafficLights.setEnabled(msg.trafficLightsEnabled !== false);
   flowFields = new Map();
   ownedAgents.clear();
   sortedOwned = [];
-  buffers = useShared ? msg.buffers : createDynamicBuffers(maxAgents, false);
+  buffers = useShared
+    ? msg.buffers
+    : createDynamicBuffers(maxAgents, false, roadGraph && roadGraph.enabled ? roadGraph.edgeCount : 0);
   spatialGrid = new SpatialGrid(costmap.worldWidth, costmap.worldHeight, 16, maxAgents);
   pedSpatialGrid = new SpatialGrid(costmap.worldWidth, costmap.worldHeight, 16, MAX_PEDESTRIANS);
   allocProxies(maxAgents);
@@ -170,6 +179,7 @@ function exportAgents(slots) {
     const { id, idNum, controller } = ownedAgents.get(slotIdx);
     const {
       flowField,
+      navSession,
       mppi,
       perception,
       ruleRng,
@@ -217,7 +227,10 @@ function exportAgents(slots) {
       arbiterState: { ...arbiterState },
       laneChangerState: laneChanger.getState(),
       lastPlanTime: controller.lastPlanTime,
-      flowFieldKey: flowFieldCacheKey(flowField.goalX, flowField.goalY, flowField.goalRadius, flowField.goalLevel || 0),
+      navSessionState: navSession ? navSession.exportState() : null,
+      flowFieldKey: !navSession && flowField
+        ? flowFieldCacheKey(flowField.goalX, flowField.goalY, flowField.goalRadius, flowField.goalLevel || 0)
+        : flowFieldCacheKey(controller.goal.x, controller.goal.y, controller.goal.radius || 4.5, controller.goal.level || 0),
       planner: {
         rngState: mppi.rng.getState(),
         uAccel: mppi.uAccel,
@@ -250,12 +263,36 @@ function importAgents(agents) {
       laneChangerState,
       lastPlanTime,
       flowFieldKey,
+      navSessionState,
       planner,
       perception,
     } = snapshot;
     const vehicle = Object.assign(new Vehicle(), state.vehicle);
-    const flowField = lookupFlowField(flowFieldKey, state.goal.x, state.goal.y, state.goal.radius, state.goal.level || 0);
-    const controller = new AgentController({ ...state, vehicle, flowField, costmap });
+    let navSession = null;
+    let flowField = null;
+    if (navSessionState && roadGraph && roadGraph.enabled && corridorCache) {
+      navSession = new NavSession({
+        roadGraph,
+        costmap,
+        corridorCache,
+        seed: state.seed,
+        presetId: state.presetId,
+      });
+      navSession.importState(navSessionState, buffers.edgeTravelTime || null);
+      flowField = navSession.activeFlowField || lookupFlowField(flowFieldKey, state.goal.x, state.goal.y, state.goal.radius, state.goal.level || 0);
+    } else {
+      flowField = lookupFlowField(flowFieldKey, state.goal.x, state.goal.y, state.goal.radius, state.goal.level || 0);
+    }
+    const controller = new AgentController({
+      ...state,
+      vehicle,
+      flowField,
+      costmap,
+      roadGraph: navSession ? roadGraph : null,
+      corridorCache: navSession ? corridorCache : null,
+      edgeTravelTime: buffers.edgeTravelTime || null,
+      navSession,
+    });
     const restoredRuleCtx = state.lastRuleCtx
       ? {
           ...state.lastRuleCtx,
@@ -271,6 +308,10 @@ function importAgents(agents) {
       arbiterState: { ...arbiterState },
       ruleRng: createRng(ruleRngState),
     });
+    if (navSession) {
+      controller.navSession = navSession;
+      if (navSession.activeFlowField) controller.flowField = navSession.activeFlowField;
+    }
     controller.laneChanger.setState(laneChangerState);
     const { rngState, uAccel, uSteer, ...lastPlan } = planner;
     controller.mppi.rng = createRng(rngState);
@@ -294,7 +335,10 @@ function applySyncOps(ops) {
     switch (op.kind) {
       case 'add': {
         const veh = new Vehicle(op.vehicle);
-        const ff = lookupFlowField(op.flowFieldKey, op.goal.x, op.goal.y, op.goal.radius || 4.5, op.goal.level || 0);
+        const useTbt = Boolean(roadGraph && roadGraph.enabled && corridorCache);
+        const ff = useTbt
+          ? null
+          : lookupFlowField(op.flowFieldKey, op.goal.x, op.goal.y, op.goal.radius || 4.5, op.goal.level || 0);
         const ctrl = new AgentController({
           vehicle: veh,
           isEgo: Boolean(op.isEgo),
@@ -307,6 +351,10 @@ function applySyncOps(ops) {
           goal: op.goal,
           goalNodeIndex: op.goalNodeIndex !== undefined ? op.goalNodeIndex : -1,
           flowField: ff,
+          roadGraph: useTbt ? roadGraph : null,
+          corridorCache: useTbt ? corridorCache : null,
+          edgeTravelTime: buffers.edgeTravelTime || null,
+          simTime: op.simTime || 0,
           initialVehicles: [],
           stalledCars: [],
         });
@@ -329,8 +377,22 @@ function applySyncOps(ops) {
         const entry = ownedAgents.get(op.slotIdx);
         if (!entry) break;
         const gLv = op.goalLevel || 0;
-        const ff = lookupFlowField(op.flowFieldKey, op.x, op.y, op.radius || 4.5, gLv);
         const ctrl = entry.controller;
+        if (ctrl.navSession) {
+          ctrl.setGoal(
+            costmap,
+            op.x,
+            op.y,
+            op.radius || 4.5,
+            op.simTime || 0,
+            op.goalNodeIndex !== undefined ? op.goalNodeIndex : -1,
+            true,
+            gLv,
+            buffers.edgeTravelTime || null
+          );
+          break;
+        }
+        const ff = lookupFlowField(op.flowFieldKey, op.x, op.y, op.radius || 4.5, gLv);
         ctrl.goal = { x: ff.goalX, y: ff.goalY, radius: op.radius || 4.5, level: gLv };
         ctrl.goalNodeIndex = op.goalNodeIndex !== undefined ? op.goalNodeIndex : -1;
         ctrl.flowField = ff;
@@ -375,10 +437,24 @@ function applySyncOps(ops) {
         ctrl.mppi.reset(op.mppiSeed !== undefined ? op.mppiSeed : ctrl.seed + 101);
         ctrl.perception.reset(ctrl.seed + 17);
         const gLv = op.goal.level || 0;
-        const ff = lookupFlowField(op.flowFieldKey, op.goal.x, op.goal.y, op.goal.radius || 4.5, gLv);
-        ctrl.goal = { x: ff.goalX, y: ff.goalY, radius: op.goal.radius || 4.5, level: gLv };
+        if (
+          ctrl.navSession &&
+          ctrl.navSession.planGoal(
+            v,
+            { x: op.goal.x, y: op.goal.y, radius: op.goal.radius || 4.5, level: gLv },
+            buffers.edgeTravelTime || null,
+            op.simTime || 0
+          ) &&
+          ctrl.navSession.activeFlowField
+        ) {
+          ctrl.flowField = ctrl.navSession.activeFlowField;
+          ctrl.goal = { x: ctrl.flowField.goalX, y: ctrl.flowField.goalY, radius: op.goal.radius || 4.5, level: gLv };
+        } else {
+          const ff = lookupFlowField(op.flowFieldKey, op.goal.x, op.goal.y, op.goal.radius || 4.5, gLv);
+          ctrl.goal = { x: ff.goalX, y: ff.goalY, radius: op.goal.radius || 4.5, level: gLv };
+          ctrl.flowField = ff;
+        }
         ctrl.goalNodeIndex = op.goalNodeIndex !== undefined ? op.goalNodeIndex : -1;
-        ctrl.flowField = ff;
         ctrl.hybridPath = [];
         ctrl.hybridCursor = 0;
         ctrl.hybridTimer = 0;
@@ -454,6 +530,12 @@ function handleStep(msg, reply) {
     }
     if (pedCount > 0 && msg.inPed) {
       buffers.inPed.set(msg.inPed);
+    }
+    if (buffers.edgeTravelTime && msg.edgeTravelTime) {
+      buffers.edgeTravelTime.set(msg.edgeTravelTime);
+    }
+    if (buffers.edgeSpeedRatio && msg.edgeSpeedRatio) {
+      buffers.edgeSpeedRatio.set(msg.edgeSpeedRatio);
     }
   }
 
@@ -535,6 +617,8 @@ function handleStep(msg, reply) {
         spatialGrid,
         pedestrians: activePedList,
         pedSpatialGrid,
+        edgeTravelTime: buffers.edgeTravelTime || null,
+        edgeSpeedRatio: buffers.edgeSpeedRatio || null,
       });
       plannedThisStep = true;
       borrowedLane = Boolean(pRes.borrowedLane);
@@ -582,6 +666,7 @@ function handleStep(msg, reply) {
         lastBestTraj: ctrl.mppi.lastBestTraj,
         hybridPath: ctrl.hybridPath,
         trail: ctrl.vehicle.trail,
+        navSummary: ctrl.getNavSummary(buffers.edgeTravelTime || null, buffers.edgeSpeedRatio || null, simTime),
         lastPerception: {
           eye: lp.eye,
           polygon: lp.polygon,

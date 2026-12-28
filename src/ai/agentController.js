@@ -7,6 +7,7 @@ import { MPPIPlanner } from './mppi.js';
 import { planHybridAStar } from './hybridAStar.js';
 import { LaneChangeManager } from './laneChange.js';
 import { evaluateTrafficRules, createRuleScratch } from './trafficRules.js';
+import { NavSession } from '../nav/tbtRouter.js';
 
 export class AgentController {
   constructor(opts) {
@@ -24,7 +25,29 @@ export class AgentController {
 
     this.goal = opts.goal ? { ...opts.goal, level: opts.goal.level || 0 } : { x: 0, y: 0, radius: 4.5, level: 0 };
     this.goalNodeIndex = opts.goalNodeIndex !== undefined ? opts.goalNodeIndex : -1;
-    this.flowField = opts.flowField || getCachedFlowField(opts.costmap, this.goal.x, this.goal.y, this.goal.radius || 4.5, this.goal.level || 0);
+    if (opts.navSession) {
+      this.navSession = opts.navSession;
+      this.flowField = this.navSession.activeFlowField
+        || opts.flowField
+        || getCachedFlowField(opts.costmap, this.goal.x, this.goal.y, this.goal.radius || 4.5, this.goal.level || 0);
+    } else if (opts.roadGraph && opts.roadGraph.enabled && opts.corridorCache) {
+      this.navSession = new NavSession({
+        roadGraph: opts.roadGraph,
+        costmap: opts.costmap,
+        corridorCache: opts.corridorCache,
+        seed: this.seed,
+        presetId: this.presetId,
+      });
+      const ok = this.navSession.planGoal(this.vehicle, this.goal, opts.edgeTravelTime || null, opts.simTime || 0);
+      if (ok && this.navSession.activeFlowField) {
+        this.flowField = this.navSession.activeFlowField;
+      } else {
+        this.flowField = opts.flowField || getCachedFlowField(opts.costmap, this.goal.x, this.goal.y, this.goal.radius || 4.5, this.goal.level || 0);
+      }
+    } else {
+      this.navSession = null;
+      this.flowField = opts.flowField || getCachedFlowField(opts.costmap, this.goal.x, this.goal.y, this.goal.radius || 4.5, this.goal.level || 0);
+    }
 
     this.currentCmd = { accel: 0.4, steerRate: 0 };
     this.allowReverse = false;
@@ -75,12 +98,21 @@ export class AgentController {
     );
   }
 
-  setGoal(costmap, x, y, radius = 4.5, simTime = 0, goalNodeIndex = -1, useCache = true, goalLevel = 0) {
+  setGoal(costmap, x, y, radius = 4.5, simTime = 0, goalNodeIndex = -1, useCache = true, goalLevel = 0, edgeTravelTime = null) {
     const snapped = costmap.getNearestWalkable(x, y, 12, goalLevel);
     if (!snapped) return false;
     this.goal = { x: snapped.x, y: snapped.y, radius, level: goalLevel };
     this.goalNodeIndex = goalNodeIndex;
-    this.flowField = getCachedFlowField(costmap, snapped.x, snapped.y, radius, goalLevel);
+    if (this.navSession) {
+      const ok = this.navSession.planGoal(this.vehicle, this.goal, edgeTravelTime, simTime);
+      if (ok && this.navSession.activeFlowField) {
+        this.flowField = this.navSession.activeFlowField;
+      } else {
+        this.flowField = getCachedFlowField(costmap, snapped.x, snapped.y, radius, goalLevel);
+      }
+    } else {
+      this.flowField = getCachedFlowField(costmap, snapped.x, snapped.y, radius, goalLevel);
+    }
     this.hybridPath = [];
     this.hybridCursor = 0;
     this.hybridTimer = 0;
@@ -414,11 +446,91 @@ export class AgentController {
       opts.pedSpatialGrid || null
     );
 
-    this.activeStopLines = trafficLights
-      ? trafficLights.getActiveStopLinesForAgent(this.vehicle, simTime)
-      : [];
-
     const perceived = this.lastPerception.vehicles;
+
+    const distGoal = Math.hypot(this.vehicle.x - this.flowField.goalX, this.vehicle.y - this.flowField.goalY);
+    if (holdAtGoal) {
+      this.activeStopLines = [];
+      this.allowReverse = false;
+      this.waitingAtRedLight = false;
+      this.lastRuleCtx = null;
+      this.ruleWaitSec = 0;
+      this.currentCmd = {
+        accel: clamp(-this.vehicle.v * 2.2, VEHICLE_PARAMS.maxBrake, 0.2),
+        steerRate: clamp(-this.vehicle.delta * 2.0, -VEHICLE_PARAMS.maxSteerRate, VEHICLE_PARAMS.maxSteerRate),
+      };
+      this.mode = '到达目标';
+      this.lastPlanMs = 0;
+      return { computeMs: 0, mode: this.mode, phantomActive: false, borrowedLane: false, waitingRed: false };
+    }
+
+    if (this.navSession && this.navSession.route) {
+      const inJunctionBox = Boolean(
+        this.activeJunctionState &&
+          this.activeJunctionState.guide &&
+          this.activeJunctionState.guide.junction &&
+          isPointInJunctionBox(this.activeJunctionState.guide.junction, this.vehicle.x, this.vehicle.y, 0.4)
+      );
+      const navRes = this.navSession.update(
+        this.vehicle,
+        opts.edgeTravelTime || null,
+        opts.edgeSpeedRatio || null,
+        simTime,
+        { inJunctionBox }
+      );
+      if (navRes && navRes.flowField) {
+        this.flowField = navRes.flowField;
+      }
+      if (navRes && navRes.rerouted && !inJunctionBox) {
+        this.activeJunctionState = null;
+      }
+    }
+
+    const localTarget = this.getActiveLocalTarget();
+    const allowReverse = Boolean(localTarget && localTarget.dir < 0);
+    this.allowReverse = allowReverse;
+    const patienceRelief = clamp((this.patienceAccum - this.driverParams.patienceSec) / 1.5, 0, 1);
+
+    let turnGuide = null;
+    if (!localTarget && !allowReverse && costmap.junctions && costmap.junctions.length > 0) {
+      if (!this._junctionResolver || this._junctionResolver.junctions !== costmap.junctions) {
+        this._junctionResolver = new JunctionGuideResolver(costmap.junctions);
+      }
+      this.activeJunctionState = this._junctionResolver.resolveForAgent(
+        this.vehicle,
+        this.flowField,
+        this.activeJunctionState,
+        {
+          committedLaneIdx: this.laneChanger.state === 'COMMITTED' ? this.laneChanger.targetLaneIdx : null,
+          qOut: this._guideQ,
+        }
+      );
+      turnGuide = this.activeJunctionState ? this.activeJunctionState.guide : null;
+    } else {
+      this.activeJunctionState = null;
+    }
+
+    const egoTurnTypeBase = turnGuide ? turnGuide.turnType : null;
+    let approachingUTurn = false;
+    if (!turnGuide && this.navSession && this.navSession.route && this.navSession.route.maneuvers) {
+      const route = this.navSession.route;
+      const curIdx = this.navSession.edgeCursor || 0;
+      const mans = route.maneuvers;
+      for (let i = 0; i < mans.length; i++) {
+        const m = mans[i];
+        if (m.index < curIdx) continue;
+        if (m.turnType === 'uturn') {
+          const d = Math.hypot(m.x - this.vehicle.x, m.y - this.vehicle.y);
+          if (d < 35.0) approachingUTurn = true;
+        }
+        break;
+      }
+    }
+    this._approachingUTurn = approachingUTurn;
+    const egoTurnType = egoTurnTypeBase || (approachingUTurn ? 'left' : null);
+    this.activeStopLines = trafficLights
+      ? trafficLights.getActiveStopLinesForAgent(this.vehicle, simTime, egoTurnType)
+      : [];
 
     // Pure local red-light queue detection: own stop line OR visible stopped chain up to 3 cars ahead
     let waitingRed = false;
@@ -468,45 +580,6 @@ export class AgentController {
     }
     this.waitingAtRedLight = waitingRed;
 
-    const distGoal = Math.hypot(this.vehicle.x - this.flowField.goalX, this.vehicle.y - this.flowField.goalY);
-    if (holdAtGoal) {
-      this.allowReverse = false;
-      this.waitingAtRedLight = false;
-      this.lastRuleCtx = null;
-      this.ruleWaitSec = 0;
-      this.currentCmd = {
-        accel: clamp(-this.vehicle.v * 2.2, VEHICLE_PARAMS.maxBrake, 0.2),
-        steerRate: clamp(-this.vehicle.delta * 2.0, -VEHICLE_PARAMS.maxSteerRate, VEHICLE_PARAMS.maxSteerRate),
-      };
-      this.mode = '到达目标';
-      this.lastPlanMs = 0;
-      return { computeMs: 0, mode: this.mode, phantomActive: false, borrowedLane: false, waitingRed: false };
-    }
-
-    const localTarget = this.getActiveLocalTarget();
-    const allowReverse = Boolean(localTarget && localTarget.dir < 0);
-    this.allowReverse = allowReverse;
-    const patienceRelief = clamp((this.patienceAccum - this.driverParams.patienceSec) / 1.5, 0, 1);
-
-    let turnGuide = null;
-    if (!localTarget && !allowReverse && costmap.junctions && costmap.junctions.length > 0) {
-      if (!this._junctionResolver || this._junctionResolver.junctions !== costmap.junctions) {
-        this._junctionResolver = new JunctionGuideResolver(costmap.junctions);
-      }
-      this.activeJunctionState = this._junctionResolver.resolveForAgent(
-        this.vehicle,
-        this.flowField,
-        this.activeJunctionState,
-        {
-          committedLaneIdx: this.laneChanger.state === 'COMMITTED' ? this.laneChanger.targetLaneIdx : null,
-          qOut: this._guideQ,
-        }
-      );
-      turnGuide = this.activeJunctionState ? this.activeJunctionState.guide : null;
-    } else {
-      this.activeJunctionState = null;
-    }
-
     const egoInConflictBox = Boolean(
       turnGuide && turnGuide.junction && isPointInJunctionBox(turnGuide.junction, this.vehicle.x, this.vehicle.y, 0.3)
     );
@@ -540,7 +613,9 @@ export class AgentController {
     let targetLanePreference =
       turnGuide && egoApproachingJunction && turnGuide.preferredLaneIdx !== null
         ? turnGuide.preferredLaneIdx
-        : null;
+        : approachingUTurn
+          ? 0
+          : null;
 
     // Look ahead on multi-lane one-way carriageways (e.g. elevated expressway) to merge right early for off-ramps
     if (targetLanePreference === null && !turnGuide && costmap.numLevels > 1 && costmap.sampleLaneInfo) {
@@ -584,7 +659,7 @@ export class AgentController {
     const egoAtGreenLight = Boolean(
       trafficLights &&
         trafficLights.enabled &&
-        trafficLights.isPointAtGreenIntersection(this.vehicle.x, this.vehicle.y, this.vehicle, simTime)
+        trafficLights.isPointAtGreenIntersection(this.vehicle.x, this.vehicle.y, this.vehicle, simTime, egoTurnType)
     );
     const ruleCtx = evaluateTrafficRules(this.vehicle, costmap, perceived, this.driverParams, {
       turnGuide,
@@ -999,9 +1074,15 @@ export class AgentController {
     }
 
     // Live 60Hz red-light stop-line halt guard (releases immediately when light turns green!)
+    const shieldTurnType =
+      this.activeJunctionState && this.activeJunctionState.guide
+        ? this.activeJunctionState.guide.turnType
+        : this._approachingUTurn
+          ? 'left'
+          : null;
     const liveStopLines =
       trafficLights && opts && opts.simTime !== undefined
-        ? trafficLights.getActiveStopLinesForAgent(ego, simTime)
+        ? trafficLights.getActiveStopLinesForAgent(ego, simTime, shieldTurnType)
         : this.activeStopLines;
     if (this.driverParams.ruleWeight >= 0.65 && liveStopLines && liveStopLines.length > 0 && !this.allowReverse && v > 0.15) {
       const stopBuf = RULE_GEOMETRY.stopLineBuffer;
@@ -1061,7 +1142,7 @@ export class AgentController {
         : null;
     if (this.lastLaneDirective && this.lastLaneDirective.desiredTurnSignal !== 0) {
       this.vehicle.turnSignal = this.lastLaneDirective.desiredTurnSignal;
-    } else if (guideTurn === 'left') {
+    } else if (guideTurn === 'left' || (!guideTurn && this._approachingUTurn)) {
       this.vehicle.turnSignal = -1;
     } else if (guideTurn === 'right') {
       this.vehicle.turnSignal = 1;
@@ -1077,5 +1158,10 @@ export class AgentController {
     this.vehicle.x = clamp(this.vehicle.x, 1.5, costmap.worldWidth - 1.5);
     this.vehicle.y = clamp(this.vehicle.y, 1.5, costmap.worldHeight - 1.5);
     return wrongWayNow;
+  }
+
+  getNavSummary(edgeTravelTime = null, edgeSpeedRatio = null, simTime = 0) {
+    if (!this.navSession) return null;
+    return this.navSession.getSummary(this.vehicle, edgeTravelTime, edgeSpeedRatio, simTime);
   }
 }

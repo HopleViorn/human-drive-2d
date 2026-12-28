@@ -780,7 +780,9 @@ function runConvergent4WayTest(lightsOn, durationSec = 50) {
       planSlot: i % 4,
       costmap: world.costmap,
       goal: { x: s.gx, y: s.gy, radius: 5.2 },
-      flowField: getCachedFlowField(world.costmap, s.gx, s.gy, 5.2),
+      roadGraph: world.roadGraph,
+      corridorCache: world.corridorCache,
+      flowField: world.roadGraph?.enabled ? null : getCachedFlowField(world.costmap, s.gx, s.gy, 5.2),
       initialVehicles: [world.ego],
       stalledCars: [],
     });
@@ -876,7 +878,9 @@ test('Tight 2-lane unsignalized junction clears 8 simultaneous arrivals includin
       planSlot: i % 4,
       costmap: world.costmap,
       goal: { x: s.gx, y: s.gy, radius: 5.2 },
-      flowField: getCachedFlowField(world.costmap, s.gx, s.gy, 5.2),
+      roadGraph: world.roadGraph,
+      corridorCache: world.corridorCache,
+      flowField: world.roadGraph?.enabled ? null : getCachedFlowField(world.costmap, s.gx, s.gy, 5.2),
       initialVehicles: [world.ego],
       stalledCars: [],
     });
@@ -975,7 +979,9 @@ function runSignalizedQueueTest(scenarioId, jx, jy, setups, opts = {}) {
       planSlot: i % 4,
       costmap: world.costmap,
       goal: { x: s.gx, y: s.gy, radius: 5.2 },
-      flowField: getCachedFlowField(world.costmap, s.gx, s.gy, 5.2),
+      roadGraph: world.roadGraph,
+      corridorCache: world.corridorCache,
+      flowField: world.roadGraph?.enabled ? null : getCachedFlowField(world.costmap, s.gx, s.gy, 5.2),
       initialVehicles: [world.ego],
       stalledCars: [],
     });

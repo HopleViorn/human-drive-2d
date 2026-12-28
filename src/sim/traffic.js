@@ -3,6 +3,118 @@ import { DRIVER_PRESETS, RULE_GEOMETRY } from '../core/presets.js';
 import { getCachedFlowField } from '../map/flowfield.js';
 import { Vehicle } from './vehicle.js';
 import { AgentController } from '../ai/agentController.js';
+import { planTbtRoute } from '../nav/tbtRouter.js';
+
+function computeForwardGraphDistances(roadGraph, startX, startY, startTheta, startLevel) {
+  const edgeCount = roadGraph.edgeCount || roadGraph.edges.length;
+  if (edgeCount === 0) return null;
+  const edges = roadGraph.edges;
+  const outgoing = roadGraph.outgoing;
+
+  let startEdgeId = -1;
+  let startS = 0;
+  const match = roadGraph.matchPose(startX, startY, startTheta, startLevel);
+  if (match && match.edgeId >= 0 && match.edgeId < edgeCount) {
+    startEdgeId = match.edgeId;
+    startS = Math.max(0, Math.min(edges[startEdgeId].length || 0, match.s));
+  } else {
+    const cands = roadGraph.findCandidateEdgesForPoint(startX, startY, startLevel, 28);
+    if (!cands || cands.length === 0) return null;
+    const fx = Math.cos(startTheta);
+    const fy = Math.sin(startTheta);
+    let bestScore = Infinity;
+    for (let i = 0; i < cands.length; i++) {
+      const c = cands[i];
+      if (c.edgeId < 0 || c.edgeId >= edgeCount) continue;
+      const pt = roadGraph.getEdgePointAtS(c.edgeId, c.s);
+      const dirDot = pt ? pt.dx * fx + pt.dy * fy : 0;
+      const score = c.dist - dirDot * 6.0;
+      if (score < bestScore) {
+        bestScore = score;
+        startEdgeId = c.edgeId;
+        startS = Math.max(0, Math.min(edges[c.edgeId].length || 0, c.s));
+      }
+    }
+  }
+  if (startEdgeId < 0) return null;
+
+  const distToStart = new Float64Array(edgeCount);
+  const distToEnd = new Float64Array(edgeCount);
+  const firstStep = new Int32Array(edgeCount);
+  const visited = new Uint8Array(edgeCount);
+  distToStart.fill(Infinity);
+  distToEnd.fill(Infinity);
+  firstStep.fill(-1);
+
+  const startRem = Math.max(0, (edges[startEdgeId].length || 0) - startS);
+  distToEnd[startEdgeId] = startRem;
+
+  // Compact binary min-heap keyed by distToEnd
+  const heapId = [startEdgeId];
+  const heapD = [startRem];
+  const heapPush = (id, d) => {
+    let i = heapId.length;
+    heapId.push(id);
+    heapD.push(d);
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (heapD[p] <= d) break;
+      heapId[i] = heapId[p];
+      heapD[i] = heapD[p];
+      i = p;
+    }
+    heapId[i] = id;
+    heapD[i] = d;
+  };
+  const heapPop = () => {
+    const top = heapId[0];
+    const lastId = heapId.pop();
+    const lastD = heapD.pop();
+    const sz = heapId.length;
+    if (sz > 0) {
+      let i = 0;
+      while (true) {
+        const l = (i << 1) + 1;
+        if (l >= sz) break;
+        const r = l + 1;
+        const s = r < sz && heapD[r] < heapD[l] ? r : l;
+        if (heapD[s] >= lastD) break;
+        heapId[i] = heapId[s];
+        heapD[i] = heapD[s];
+        i = s;
+      }
+      heapId[i] = lastId;
+      heapD[i] = lastD;
+    }
+    return top;
+  };
+
+  while (heapId.length > 0) {
+    const u = heapPop();
+    if (visited[u]) continue;
+    visited[u] = 1;
+    const uEnd = distToEnd[u];
+    const outs = outgoing ? outgoing[u] : null;
+    if (!outs) continue;
+    for (let i = 0; i < outs.length; i++) {
+      if (outs[i].turnType === 'uturn') continue;
+      const v = outs[i].toEdge;
+      if (v < 0 || v >= edgeCount) continue;
+      if (uEnd < distToStart[v]) {
+        distToStart[v] = uEnd;
+        firstStep[v] = u === startEdgeId ? v : firstStep[u];
+      }
+      if (visited[v]) continue;
+      const candEnd = uEnd + (edges[v].length || 0);
+      if (candEnd < distToEnd[v]) {
+        distToEnd[v] = candEnd;
+        heapPush(v, candEnd);
+      }
+    }
+  }
+
+  return { startEdgeId, startS, startRem, distToStart, firstStep };
+}
 
 const PERSONALITY_CYCLE = ['balanced', 'cautious', 'balanced', 'aggressive'];
 const PERSONALITY_COLORS = {
@@ -26,9 +138,12 @@ export class TrafficManager {
     );
     this.isNetworkMode = Boolean(scenario.networkNodes && scenario.networkNodes.length >= 2);
     this.respawnTimer = 0;
+    this.roadGraph = options && options.roadGraph ? options.roadGraph : null;
+    this.corridorCache = options && options.corridorCache ? options.corridorCache : null;
+    this.trafficState = options && options.trafficState ? options.trafficState : null;
 
-    // Prewarm shared FlowField cache for exit portals, network nodes, or routes
-    if (!options || !options.skipFlowFieldPrewarm) {
+    // Prewarm shared FlowField cache only when road-graph TBT routing is not active
+    if (!(options && options.skipFlowFieldPrewarm) && !(this.roadGraph && this.roadGraph.enabled)) {
       if (this.isPortalMode) {
         for (const p of scenario.exitPortals) {
           getCachedFlowField(costmap, p.x, p.y, 5.2, p.level || 0);
@@ -120,6 +235,142 @@ export class TrafficManager {
     const mild = [];
     let farthestIdx = 0;
     let farthestD = -1;
+
+    if (this.roadGraph && this.roadGraph.enabled) {
+      const rg = this.roadGraph;
+      const fwd = computeForwardGraphDistances(rg, fromX, fromY, fromTheta, fromLevel);
+      const startPt = fwd ? rg.getEdgePointAtS(fwd.startEdgeId, fwd.startS) : null;
+      let bestReachableIdx = -1;
+      let bestReachableD = -1;
+
+      if (fwd) {
+        for (let i = 0; i < exits.length; i++) {
+          const p = exits[i];
+          const pLv = p.level || 0;
+          const dx = p.x - fromX;
+          const dy = p.y - fromY;
+          const d = Math.hypot(dx, dy);
+          if (d > farthestD) {
+            farthestD = d;
+            farthestIdx = i;
+          }
+          const gCands = rg.findCandidateEdgesForPoint(p.x, p.y, pLv, 28);
+          if (!gCands || gCands.length === 0) continue;
+          const onSideCands = gCands.filter((c) => c.onSide);
+          const useCands = onSideCands.length > 0 ? onSideCands : gCands;
+          let minGoalDist = Infinity;
+          for (let j = 0; j < useCands.length; j++) {
+            if (useCands[j].dist < minGoalDist) minGoalDist = useCands[j].dist;
+          }
+          let routeDist = Infinity;
+          let stepEdge = -1;
+          for (let j = 0; j < useCands.length; j++) {
+            const c = useCands[j];
+            if (c.dist > minGoalDist + 6.0) continue;
+            let candDist = Infinity;
+            let candStep = -1;
+            if (c.edgeId === fwd.startEdgeId && c.s >= fwd.startS - 2.0) {
+              candDist = Math.max(0, c.s - fwd.startS);
+              candStep = fwd.startEdgeId;
+            } else if (Number.isFinite(fwd.distToStart[c.edgeId])) {
+              candDist = fwd.distToStart[c.edgeId] + c.s;
+              candStep = fwd.firstStep[c.edgeId];
+            }
+            if (candDist < routeDist) {
+              routeDist = candDist;
+              stepEdge = candStep;
+            }
+          }
+          if (!Number.isFinite(routeDist)) continue;
+          if (d > bestReachableD) {
+            bestReachableD = d;
+            bestReachableIdx = i;
+          }
+          if (d < effMinDist) continue;
+          let dirPt = startPt;
+          if (fwd.startRem <= 4.0 && stepEdge >= 0 && stepEdge !== fwd.startEdgeId) {
+            dirPt = rg.getEdgePointAtS(stepEdge, 0) || startPt;
+          }
+          const dirDot = dirPt ? dirPt.dx * fx + dirPt.dy * fy : (dx * fx + dy * fy) / Math.max(1e-3, d);
+          if (dirDot <= 0.15) continue;
+          const goalDot = (dx * fx + dy * fy) / Math.max(1e-3, d);
+          const sameRingLoop = Boolean(fromLevel > 0 && pLv === fromLevel && p.continueLoop);
+          if (!sameRingLoop && goalDot <= -0.15) continue;
+          const isStrong = sameRingLoop ? dirDot > 0.45 : dirDot > 0.45 && goalDot > 0.25;
+          if (balanced) {
+            (isStrong ? strong : mild).push({ index: i, weight: 1 / Math.max(1, routeDist) });
+          } else {
+            const detour = routeDist - d;
+            const offAxis = Math.max(0, d - (dx * fx + dy * fy));
+            const cost = Math.max(1, routeDist + 2 * detour + 2 * offAxis);
+            (isStrong ? strong : mild).push({ index: i, weight: 1 / Math.pow(cost, 3) });
+          }
+        }
+      } else {
+        // Fallback when start pose is slightly off-graph
+        const edgeTT = this.trafficState?.edgeTravelTime || null;
+        for (let i = 0; i < exits.length; i++) {
+          const p = exits[i];
+          const pLv = p.level || 0;
+          const dx = p.x - fromX;
+          const dy = p.y - fromY;
+          const d = Math.hypot(dx, dy);
+          if (d > farthestD) {
+            farthestD = d;
+            farthestIdx = i;
+          }
+          const route = planTbtRoute(
+            rg,
+            { x: fromX, y: fromY, theta: fromTheta, level: fromLevel },
+            { x: p.x, y: p.y, radius: 5.2, level: pLv },
+            edgeTT,
+            { diversityStrength: 0 }
+          );
+          if (!route) continue;
+          if (route.maneuvers?.[0]?.index === 0 && route.maneuvers[0].turnType === 'uturn') continue;
+          if (d > bestReachableD) {
+            bestReachableD = d;
+            bestReachableIdx = i;
+          }
+          if (d < effMinDist) continue;
+          const routeDist = route.totalLength;
+          let dot = (dx * fx + dy * fy) / Math.max(1e-3, d);
+          if (route.polyline && route.polyline.length >= 2) {
+            const gx = route.polyline[1][0] - route.polyline[0][0];
+            const gy = route.polyline[1][1] - route.polyline[0][1];
+            const gl = Math.hypot(gx, gy);
+            if (gl > 1e-4) dot = (gx * fx + gy * fy) / gl;
+          }
+          if (dot <= 0.15) continue;
+          const goalDot = (dx * fx + dy * fy) / Math.max(1e-3, d);
+          const sameRingLoop = Boolean(fromLevel > 0 && pLv === fromLevel && p.continueLoop);
+          if (!sameRingLoop && goalDot <= -0.15) continue;
+          const isStrong = sameRingLoop ? dot > 0.45 : dot > 0.45 && goalDot > 0.25;
+          if (balanced) {
+            (isStrong ? strong : mild).push({ index: i, weight: 1 / Math.max(1, routeDist) });
+          } else {
+            const detour = routeDist - d;
+            const offAxis = Math.max(0, d - (dx * fx + dy * fy));
+            const cost = Math.max(1, routeDist + 2 * detour + 2 * offAxis);
+            (isStrong ? strong : mild).push({ index: i, weight: 1 / Math.pow(cost, 3) });
+          }
+        }
+      }
+
+      const pool = strong.length > 0 ? strong : mild;
+      if (pool.length === 0) {
+        const fallbackIdx = bestReachableIdx >= 0 ? bestReachableIdx : farthestIdx;
+        return { index: fallbackIdx, node: exits[fallbackIdx] };
+      }
+      let ticket = this.rng() * pool.reduce((sum, candidate) => sum + candidate.weight, 0);
+      let pick = bestReachableIdx >= 0 ? bestReachableIdx : farthestIdx;
+      for (const candidate of pool) {
+        pick = candidate.index;
+        ticket -= candidate.weight;
+        if (ticket <= 0) break;
+      }
+      return { index: pick, node: exits[pick] };
+    }
 
     for (let i = 0; i < exits.length; i++) {
       const p = exits[i];
@@ -229,6 +480,7 @@ export class TrafficManager {
 
     const otherVehicles = [egoVehicle, ...this.agents.map((a) => a.vehicle)];
     const goalRadius = this.isPortalMode || this.isNetworkMode ? 5.2 : 4.8;
+    const useRoadGraph = Boolean(this.roadGraph && this.roadGraph.enabled);
     const ctrl = new AgentController({
       vehicle: veh,
       isEgo: false,
@@ -240,7 +492,11 @@ export class TrafficManager {
       costmap: this.costmap,
       goal: { x: goal.x, y: goal.y, radius: goalRadius, level: goalLevel },
       goalNodeIndex,
-      flowField: getCachedFlowField(this.costmap, goal.x, goal.y, goalRadius, goalLevel),
+      flowField: useRoadGraph ? null : getCachedFlowField(this.costmap, goal.x, goal.y, goalRadius, goalLevel),
+      roadGraph: useRoadGraph ? this.roadGraph : null,
+      corridorCache: useRoadGraph ? this.corridorCache : null,
+      edgeTravelTime: useRoadGraph ? (this.trafficState?.edgeTravelTime || null) : null,
+      simTime,
       initialVehicles: otherVehicles,
       stalledCars,
     });
@@ -392,7 +648,7 @@ export class TrafficManager {
           const goalPortal = this.scenario.exitPortals[a.goalNodeIndex];
           if (goalPortal && goalPortal.continueLoop) {
             const pick = this.pickForwardExit(v.x, v.y, v.theta, null, vLv);
-            a.setGoal(this.costmap, pick.node.x, pick.node.y, 5.2, simTime, pick.index, true, pick.node.level || 0);
+            a.setGoal(this.costmap, pick.node.x, pick.node.y, 5.2, simTime, pick.index, true, pick.node.level || 0, this.trafficState?.edgeTravelTime || null);
             survivors.push(a);
             continue;
           }
@@ -422,7 +678,7 @@ export class TrafficManager {
               a.stuckTotalSec = 0;
               a.mppi.reset(a.seed + 101 + Math.floor(simTime * 10));
               const pick = this.pickForwardExit(node.x, node.y, node.theta, null, nLv);
-              a.setGoal(this.costmap, pick.node.x, pick.node.y, 5.2, simTime, pick.index, true, pick.node.level || 0);
+              a.setGoal(this.costmap, pick.node.x, pick.node.y, 5.2, simTime, pick.index, true, pick.node.level || 0, this.trafficState?.edgeTravelTime || null);
               relocated = true;
               break;
             }
@@ -434,7 +690,7 @@ export class TrafficManager {
         if (distGoal < 5.6) {
           this.tripsCompleted++;
           const pick = this.pickDistantNode(v.x, v.y, a.goalNodeIndex, 55);
-          a.setGoal(this.costmap, pick.node.x, pick.node.y, 5.2, simTime, pick.index, true);
+          a.setGoal(this.costmap, pick.node.x, pick.node.y, 5.2, simTime, pick.index, true, 0, this.trafficState?.edgeTravelTime || null);
         }
         if (offRoad || a.stuckTotalSec > 12.0) {
           // Recycle cleanly to a clear network node without masking collision metrics
@@ -453,7 +709,7 @@ export class TrafficManager {
               a.stuckTotalSec = 0;
               a.mppi.reset(a.seed + 101 + Math.floor(simTime * 10));
               const pick = this.pickDistantNode(node.x, node.y, ni, 55);
-              a.setGoal(this.costmap, pick.node.x, pick.node.y, 5.2, simTime, pick.index, true);
+              a.setGoal(this.costmap, pick.node.x, pick.node.y, 5.2, simTime, pick.index, true, 0, this.trafficState?.edgeTravelTime || null);
               relocated = true;
               break;
             }

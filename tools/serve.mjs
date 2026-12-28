@@ -7,6 +7,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT = path.resolve(__dirname, '..');
 const PORT = Number(process.argv[2] || process.env.PORT || 8080);
+const HOST = process.env.HOST || undefined;
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -25,7 +26,11 @@ const MIME_TYPES = {
 const server = http.createServer((req, res) => {
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
   res.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
   res.setHeader('Cache-Control', 'no-store');
+  res.on('finish', () => {
+    console.log(`${res.statusCode} ${req.method} ${req.url}`);
+  });
 
   const rawUrl = (req.url || '/').split('?')[0];
   let decoded;
@@ -52,11 +57,47 @@ const server = http.createServer((req, res) => {
       return;
     }
     const ext = path.extname(resolved).toLowerCase();
-    res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
-    fs.createReadStream(resolved).pipe(res);
+    res.writeHead(200, {
+      'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+      'Content-Length': stat.size,
+    });
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
+    const stream = fs.createReadStream(resolved);
+    stream.on('error', (err) => {
+      if (!res.headersSent) {
+        res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Internal Server Error');
+      } else {
+        res.destroy(err);
+      }
+    });
+    stream.pipe(res);
   });
 });
 
-server.listen(PORT, '127.0.0.1', () => {
-  console.log(`HumanDrive 2D dev server (COOP/COEP enabled) running at http://127.0.0.1:${PORT}/`);
+server.on('error', (err) => {
+  if (err.code === 'EADDRINUSE') {
+    console.error(`Port ${PORT} is already in use. Try a different port, e.g.: npm run dev -- 5173`);
+  } else {
+    console.error(`Server error: ${err.message}`);
+  }
+  process.exit(1);
 });
+
+const onListening = () => {
+  const addr = server.address();
+  const actualPort = typeof addr === 'object' && addr ? addr.port : PORT;
+  const hostNote = HOST ? `host ${HOST}` : 'dual-stack';
+  console.log(`HumanDrive 2D dev server (COOP/COEP/CORP enabled, ${hostNote}) running on port ${actualPort}:`);
+  console.log(`  http://127.0.0.1:${actualPort}/`);
+  console.log(`  http://localhost:${actualPort}/`);
+};
+
+if (HOST) {
+  server.listen(PORT, HOST, onListening);
+} else {
+  server.listen(PORT, onListening);
+}

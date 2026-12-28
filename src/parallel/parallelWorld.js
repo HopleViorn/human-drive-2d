@@ -12,6 +12,10 @@ import { PedestrianManager } from '../ped/pedestrianManager.js';
 import { Vehicle } from '../sim/vehicle.js';
 import { TrafficManager } from '../sim/traffic.js';
 import { TrafficLightManager } from '../sim/trafficLights.js';
+import { buildRoadGraph } from '../nav/roadGraph.js';
+import { TrafficStateEstimator } from '../nav/trafficState.js';
+import { CorridorFlowFieldCache } from '../nav/corridorFlowField.js';
+import { planTbtRoute } from '../nav/tbtRouter.js';
 import {
   canUseSharedArrayBuffer,
   getDefaultWorkerCount,
@@ -46,6 +50,25 @@ const PERSONALITY_COLORS = {
   cautious: '#34d399',
   aggressive: '#fb923c',
 };
+
+function makeGoalProxy(x, y, radius = 4.5, level = 0) {
+  return {
+    goalX: x,
+    goalY: y,
+    goalRadius: radius,
+    goalLevel: level,
+    maxFiniteDist: 1000,
+    maxFiniteUndirDist: 1000,
+    sampleDist: (px, py) => Math.hypot(px - x, py - y),
+    sampleUndirectedDist: (px, py) => Math.hypot(px - x, py - y),
+    sampleGradient: (px, py) => {
+      const dx = x - px;
+      const dy = y - py;
+      const d = Math.hypot(dx, dy) || 1;
+      return { x: dx / d, y: dy / d };
+    },
+  };
+}
 
 function createEmptyPerception() {
   return {
@@ -179,6 +202,20 @@ export class ParallelSimulationWorld {
     this._destroyed = false;
     this._opQueue = Promise.resolve();
     this._pendingFlowFieldTasks = [];
+    this.congestionAware = true;
+    this.roadGraph = null;
+    this.corridorCache = null;
+    this.trafficState = null;
+    this._lastSentTrafficVersion = -1;
+  }
+
+  get edgeSpeedRatio() {
+    return this.trafficState ? this.trafficState.edgeSpeedRatio : null;
+  }
+
+  setCongestionAware(enabled) {
+    this.congestionAware = Boolean(enabled);
+    if (this.trafficState) this.trafficState.setCongestionAware(this.congestionAware);
   }
 
   static async create(options = {}) {
@@ -207,12 +244,14 @@ export class ParallelSimulationWorld {
 
   _initWorkers(workers) {
     const costmapData = this.costmap.serialize();
+    const roadGraphData = this.roadGraph && this.roadGraph.enabled ? this.roadGraph.serialize() : null;
     return Promise.all(workers.map((w) => w.call({
       type: 'init',
       workerId: w.workerId,
       useShared: this.useSharedBuffer,
       maxAgents: this._maxCapacity,
       costmapData,
+      roadGraphData,
       trafficLightsConfig: this.trafficLights.lights,
       trafficLightsEnabled: this.trafficLights.enabled,
       buffers: this.useSharedBuffer ? this.buffers : null,
@@ -252,6 +291,7 @@ export class ParallelSimulationWorld {
       if (added.length > 0) {
         await this._initWorkers(added);
         await this._registerFlowFieldsOnWorkers(added);
+        if (!this.useSharedBuffer) this._lastSentTrafficVersion = -1;
       }
       for (const agent of this.getAllAgents()) {
         // Keep the staggered schedule unchanged and balance each planning slot across the new pool.
@@ -323,6 +363,7 @@ export class ParallelSimulationWorld {
   }
 
   async _registerFlowFieldsOnWorkers(workers) {
+    if (!this.costmap.flowFieldCache || this.costmap.flowFieldCache.size === 0) return;
     const items = Array.from(this.costmap.flowFieldCache, ([key, ff]) => ff.serialize(key));
     await Promise.all(workers.map(async (w) => {
       for (let i = 0; i < items.length; i += 4) {
@@ -545,6 +586,9 @@ export class ParallelSimulationWorld {
       goal: { ...opts.goal },
       goalNodeIndex: opts.goalNodeIndex !== undefined ? opts.goalNodeIndex : -1,
       flowField: opts.flowField,
+      navSession: null,
+      navSummary: null,
+      _corridorViewKey: '',
       mode: opts.isEgo ? 'MPPI 巡航' : 'MPPI 巡航',
       lastPlanMs: 0,
       stuckTotalSec: 0,
@@ -609,8 +653,9 @@ export class ParallelSimulationWorld {
         maxTrail: 36,
       };
       const goalRadius = tm.isPortalMode || tm.isNetworkMode ? 5.2 : 4.8;
-      const ffKey = flowFieldCacheKey(goal.x, goal.y, goalRadius, goalLv);
-      const ff = this.costmap.flowFieldCache.get(ffKey);
+      const useTbt = Boolean(this.roadGraph && this.roadGraph.enabled);
+      const ffKey = useTbt ? null : flowFieldCacheKey(goal.x, goal.y, goalRadius, goalLv);
+      const ff = useTbt ? makeGoalProxy(goal.x, goal.y, goalRadius, goalLv) : this.costmap.flowFieldCache.get(ffKey);
       const slotIdx = this._allocateSlot(false);
       const { workerId, planSlot } = this._pickWorkerAndPlanSlot(false);
       const seed = this.seed + idx * 73;
@@ -764,7 +809,25 @@ export class ParallelSimulationWorld {
     this.planInterval = this.computePlanInterval(desiredTotal);
     this._maxCapacity = Math.max(64, this.scenario.maxAgentCount || 256, desiredTotal + 32);
 
-    this.buffers = createDynamicBuffers(this._maxCapacity, this.useSharedBuffer);
+    this.roadGraph = buildRoadGraph(this.scenario, this.costmap);
+    this.corridorCache = this.roadGraph.enabled ? new CorridorFlowFieldCache(384) : null;
+    this.buffers = createDynamicBuffers(
+      this._maxCapacity,
+      this.useSharedBuffer,
+      this.roadGraph.enabled ? this.roadGraph.edgeCount : 0
+    );
+    if (this.roadGraph.enabled) {
+      this.trafficState = new TrafficStateEstimator(this.roadGraph, {
+        useSharedBuffer: this.useSharedBuffer,
+        edgeTravelTime: this.buffers.edgeTravelTime,
+        edgeSpeedRatio: this.buffers.edgeSpeedRatio,
+      });
+      this.trafficState.setCongestionAware(this.congestionAware);
+      this._lastSentTrafficVersion = -1;
+    } else {
+      this.trafficState = null;
+      this._lastSentTrafficVersion = -1;
+    }
     this.spatialGrid = new SpatialGrid(this.costmap.worldWidth, this.costmap.worldHeight, 16, this._maxCapacity);
     this.pedSpatialGrid = new SpatialGrid(this.costmap.worldWidth, this.costmap.worldHeight, 16, MAX_PEDESTRIANS);
     this.pedestrianManager = new PedestrianManager(this.scenario, this.seed, pedCountOverride);
@@ -802,11 +865,16 @@ export class ParallelSimulationWorld {
 
     await this._initWorkers(this.workers);
 
-    const ffTasks = this._collectInitialFlowFieldTasks();
-    await this._prewarmFlowFieldsParallel(ffTasks);
+    if (!this.roadGraph.enabled) {
+      const ffTasks = this._collectInitialFlowFieldTasks();
+      await this._prewarmFlowFieldsParallel(ffTasks);
+    }
 
     this.trafficManager = new TrafficManager(this.scenario, this.costmap, this.seed, {
       skipFlowFieldPrewarm: true,
+      roadGraph: this.roadGraph,
+      corridorCache: this.corridorCache,
+      trafficState: this.trafficState,
     });
     this.trafficManager.targetCount = Math.max(0, desiredTotal - 1);
 
@@ -815,8 +883,11 @@ export class ParallelSimulationWorld {
     const goalLevel = this.scenario.goal.level || 0;
     const egoStartLv = this.scenario.egoStart.level || 0;
     const egoStartZ = this.costmap.sampleElevation(this.scenario.egoStart.x, this.scenario.egoStart.y, egoStartLv);
-    const egoFfKey = flowFieldCacheKey(this.scenario.goal.x, this.scenario.goal.y, goalRadius, goalLevel);
-    const egoFf = this.costmap.flowFieldCache.get(egoFfKey);
+    const useTbt = Boolean(this.roadGraph.enabled);
+    const egoFfKey = useTbt ? null : flowFieldCacheKey(this.scenario.goal.x, this.scenario.goal.y, goalRadius, goalLevel);
+    const egoFf = useTbt
+      ? makeGoalProxy(this.scenario.goal.x, this.scenario.goal.y, goalRadius, goalLevel)
+      : this.costmap.flowFieldCache.get(egoFfKey);
     const egoVehOpts = {
       id: 'ego',
       x: this.scenario.egoStart.x,
@@ -1100,6 +1171,9 @@ export class ParallelSimulationWorld {
 
   setTrafficLightsEnabled(enabled) {
     this.trafficLights.setEnabled(enabled);
+    if (this.trafficState) {
+      this.trafficState.setTrafficLightsEnabled(enabled);
+    }
     if (!enabled) {
       this._prevRedStopIds.clear();
       for (const m of this._mirrorBySlot.values()) {
@@ -1115,6 +1189,28 @@ export class ParallelSimulationWorld {
     return this._enqueue(async () => {
       const snapped = this.costmap.getNearestWalkable(x, y, 12, level);
       if (!snapped) return false;
+      if (this.roadGraph && this.roadGraph.enabled) {
+        this.egoController.goal = { x: snapped.x, y: snapped.y, radius, level };
+        this.egoController.flowField = makeGoalProxy(snapped.x, snapped.y, radius, level);
+        this.egoController.navSession = null;
+        this.egoController.navSummary = null;
+        this.egoController._corridorViewKey = '';
+        this.scenario.goal = { x: snapped.x, y: snapped.y, radius, level };
+        this.stats.goalReached = false;
+        this.goalHoldTimer = 0;
+        this._pendingOps[0].push({
+          kind: 'setGoal',
+          slotIdx: 0,
+          x: snapped.x,
+          y: snapped.y,
+          radius,
+          goalLevel: level,
+          flowFieldKey: null,
+          simTime: this.simTime,
+        });
+        await this._flushSyncOps();
+        return true;
+      }
       const { key, ff } = await this._ensureFlowField(snapped.x, snapped.y, radius, level);
       this.egoController.goal = { x: ff.goalX, y: ff.goalY, radius, level };
       this.egoController.flowField = ff;
@@ -1230,6 +1326,7 @@ export class ParallelSimulationWorld {
 
   _maintainRoster(dt) {
     const tm = this.trafficManager;
+    const useTbt = Boolean(this.roadGraph && this.roadGraph.enabled);
     const toRemove = [];
     this._ensureRosterCaches();
     if (!this._spatialGridValid) {
@@ -1253,8 +1350,8 @@ export class ParallelSimulationWorld {
           if (goalPortal && goalPortal.continueLoop) {
             const pick = tm.pickForwardExit(v.x, v.y, v.theta, null, vLv);
             const gLv = pick.node.level || 0;
-            const ffKey = flowFieldCacheKey(pick.node.x, pick.node.y, 5.2, gLv);
-            const ff = this.costmap.flowFieldCache.get(ffKey);
+            const ffKey = useTbt ? null : flowFieldCacheKey(pick.node.x, pick.node.y, 5.2, gLv);
+            const ff = useTbt ? makeGoalProxy(pick.node.x, pick.node.y, 5.2, gLv) : this.costmap.flowFieldCache.get(ffKey);
             m.goal = { x: pick.node.x, y: pick.node.y, radius: 5.2, level: gLv };
             m.goalNodeIndex = pick.index;
             m.flowField = ff;
@@ -1287,8 +1384,8 @@ export class ParallelSimulationWorld {
             ) {
               const pick = tm.pickForwardExit(node.x, node.y, node.theta, null, nLv);
               const gLv = pick.node.level || 0;
-              const ffKey = flowFieldCacheKey(pick.node.x, pick.node.y, 5.2, gLv);
-              const ff = this.costmap.flowFieldCache.get(ffKey);
+              const ffKey = useTbt ? null : flowFieldCacheKey(pick.node.x, pick.node.y, 5.2, gLv);
+              const ff = useTbt ? makeGoalProxy(pick.node.x, pick.node.y, 5.2, gLv) : this.costmap.flowFieldCache.get(ffKey);
               v.x = node.x;
               v.y = node.y;
               v.theta = node.theta;
@@ -1330,8 +1427,8 @@ export class ParallelSimulationWorld {
         if (distGoal < 5.6) {
           tm.tripsCompleted++;
           const pick = tm.pickDistantNode(v.x, v.y, m.goalNodeIndex, 55);
-          const ffKey = flowFieldCacheKey(pick.node.x, pick.node.y, 5.2);
-          const ff = this.costmap.flowFieldCache.get(ffKey);
+          const ffKey = useTbt ? null : flowFieldCacheKey(pick.node.x, pick.node.y, 5.2);
+          const ff = useTbt ? makeGoalProxy(pick.node.x, pick.node.y, 5.2, 0) : this.costmap.flowFieldCache.get(ffKey);
           m.goal = { x: pick.node.x, y: pick.node.y, radius: 5.2 };
           m.goalNodeIndex = pick.index;
           m.flowField = ff;
@@ -1354,8 +1451,8 @@ export class ParallelSimulationWorld {
             const node = nodes[ni];
             if (this._canSpawnAt(node.x, node.y, 14.0)) {
               const pick = tm.pickDistantNode(node.x, node.y, ni, 55);
-              const ffKey = flowFieldCacheKey(pick.node.x, pick.node.y, 5.2);
-              const ff = this.costmap.flowFieldCache.get(ffKey);
+              const ffKey = useTbt ? null : flowFieldCacheKey(pick.node.x, pick.node.y, 5.2);
+              const ff = useTbt ? makeGoalProxy(pick.node.x, pick.node.y, 5.2, 0) : this.costmap.flowFieldCache.get(ffKey);
               v.x = node.x;
               v.y = node.y;
               v.theta = node.theta;
@@ -1499,10 +1596,32 @@ export class ParallelSimulationWorld {
     let chosen = null;
 
     const egoLv = this.ego.level || 0;
+    const useTbt = Boolean(this.roadGraph && this.roadGraph.enabled);
     for (let attempt = 0; attempt < exits.length; attempt++) {
       const idx = (this.goalExitCursor + 1 + attempt) % exits.length;
       const cand = exits[idx];
       if (Math.hypot(cand.x - this.ego.x, cand.y - this.ego.y) <= minDist) continue;
+      if (useTbt) {
+        const route = planTbtRoute(
+          this.roadGraph,
+          { x: this.ego.x, y: this.ego.y, theta: this.ego.theta, level: egoLv },
+          { x: cand.x, y: cand.y, level: cand.level || 0 },
+          this.buffers.edgeTravelTime,
+          { seed: this.egoController.seed, presetId: this.egoController.presetId, goalRadius }
+        );
+        if (!route || !route.polyline || route.polyline.length < 2) continue;
+        const p0 = route.polyline[0];
+        const p1 = route.polyline[1];
+        const pdx = p1[0] - p0[0];
+        const pdy = p1[1] - p0[1];
+        const plen = Math.hypot(pdx, pdy) || 1;
+        if ((pdx / plen) * fx + (pdy / plen) * fy > 0.35) {
+          this.goalExitCursor = idx;
+          chosen = cand;
+          break;
+        }
+        continue;
+      }
       const { ff } = await this._ensureFlowField(cand.x, cand.y, goalRadius, cand.level || 0);
       const d = ff.sampleDist(this.ego.x, this.ego.y, egoLv);
       if (!Number.isFinite(d) || d >= ff.maxFiniteDist + 50) continue;
@@ -1525,6 +1644,26 @@ export class ParallelSimulationWorld {
     }
     if (!chosen) chosen = exits[(this.goalExitCursor + 1) % exits.length];
     const cLv = chosen.level || 0;
+    if (useTbt) {
+      this.egoController.goal = { x: chosen.x, y: chosen.y, radius: goalRadius, level: cLv };
+      this.egoController.flowField = makeGoalProxy(chosen.x, chosen.y, goalRadius, cLv);
+      this.egoController.navSummary = null;
+      this.egoController._corridorViewKey = '';
+      this.scenario.goal = { x: chosen.x, y: chosen.y, radius: goalRadius, level: cLv };
+      this.stats.goalReached = false;
+      this.goalHoldTimer = 0;
+      this._pendingOps[0].push({
+        kind: 'setGoal',
+        slotIdx: 0,
+        x: chosen.x,
+        y: chosen.y,
+        radius: goalRadius,
+        goalLevel: cLv,
+        flowFieldKey: null,
+        simTime: this.simTime,
+      });
+      return;
+    }
     const { key, ff } = await this._ensureFlowField(chosen.x, chosen.y, goalRadius, cLv);
     this.egoController.goal = { x: ff.goalX, y: ff.goalY, radius: goalRadius, level: cLv };
     this.egoController.flowField = ff;
@@ -1567,6 +1706,12 @@ export class ParallelSimulationWorld {
     const allPeds = this.pedestrianManager.pedestrians;
     this.pedSpatialGrid.rebuild(allPeds, allPeds.length);
     const pedCount = this.pedestrianManager.packToBuffer(this.buffers.inPed, MAX_PEDESTRIANS);
+    if (this.trafficState && this.frameCount % 30 === 0) {
+      this.trafficState.update(allVehicles, this.stalledCars, 0.5, this.simTime, {
+        trafficLights: this.trafficLights,
+        agents: allAgents,
+      });
+    }
     this.stats.totalAgents = allAgents.length;
     this.stats.totalPedestrians = allPeds.length;
     this.stats.pedCrossingsCompleted = this.pedestrianManager.crossingsCompleted;
@@ -1609,6 +1754,13 @@ export class ParallelSimulationWorld {
     const inPedSlice = this.useSharedBuffer || pedCount === 0
       ? null
       : this.buffers.inPed.slice(0, pedCount * PED_STRIDE);
+    let edgeTravelTimeSlice = null;
+    let edgeSpeedRatioSlice = null;
+    if (!this.useSharedBuffer && this.trafficState && this.trafficState.version !== this._lastSentTrafficVersion) {
+      edgeTravelTimeSlice = this.buffers.edgeTravelTime.slice();
+      edgeSpeedRatioSlice = this.buffers.edgeSpeedRatio.slice();
+      this._lastSentTrafficVersion = this.trafficState.version;
+    }
 
     const stepReplies = await Promise.all(
       this.workers.map((w, wId) => {
@@ -1633,6 +1785,8 @@ export class ParallelSimulationWorld {
             idNums: idNumsSlice,
             stalled: stalledSlice,
             inPed: inPedSlice,
+            edgeTravelTime: edgeTravelTimeSlice,
+            edgeSpeedRatio: edgeSpeedRatioSlice,
           },
           'stepDone'
         );
@@ -1756,6 +1910,31 @@ export class ParallelSimulationWorld {
         m.mppi.lastBestTraj = inspectedOverlay.lastBestTraj;
         m.hybridPath = inspectedOverlay.hybridPath;
         m.vehicle.trail = inspectedOverlay.trail;
+        m.navSummary = inspectedOverlay.navSummary || null;
+        const nav = m.navSummary;
+        if (
+          this.exportInspectedOverlay &&
+          this.roadGraph &&
+          this.roadGraph.enabled &&
+          this.corridorCache &&
+          nav &&
+          nav.active &&
+          nav.edgeIds.length > 0 &&
+          nav.goal
+        ) {
+          const viewKey = `${nav.edgeCursor}:${nav.corridorEdgeIds.join(',')}:${Math.round(nav.goal.x)},${Math.round(nav.goal.y)}`;
+          if (m._corridorViewKey !== viewKey) {
+            m._corridorViewKey = viewKey;
+            const pseudoRoute = {
+              edgeIds: nav.edgeIds,
+              goalEdgeId: nav.edgeIds[nav.edgeIds.length - 1],
+              goalS: 0,
+              goal: nav.goal,
+              tailDistByIndex: new Float32Array(nav.edgeIds.length),
+            };
+            m.flowField = this.corridorCache.getForRouteWindow(this.costmap, this.roadGraph, pseudoRoute, nav.edgeCursor);
+          }
+        }
         const lp = inspectedOverlay.lastPerception;
         m.lastPerception = {
           eye: lp.eye,

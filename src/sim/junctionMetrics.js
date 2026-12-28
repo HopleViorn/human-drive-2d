@@ -187,6 +187,7 @@ export class JunctionFlowMonitor {
             }
 
             for (let i = 0; i < agents.length; i++) {
+              if (agents[i].waitingAtRedLight === true) continue;
               const v = agents[i].vehicle || agents[i];
               const speed = Math.abs(v.v);
               const fx = Math.cos(v.theta);

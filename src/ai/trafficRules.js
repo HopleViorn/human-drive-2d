@@ -2,6 +2,7 @@ import { clamp } from '../core/math.js';
 import { RULE_GEOMETRY, ROAD_CLASS, ROAD_CLASS_META } from '../core/presets.js';
 import { getLaneCenterOffset } from '../map/costmap.js';
 import { PED_STATE_WAIT, PED_STATE_CROSSING } from '../parallel/protocol.js';
+import { getSignalColorForTurn } from '../sim/trafficLights.js';
 import {
   isPointInJunctionBox,
   classifyVehicleAtJunction,
@@ -228,10 +229,11 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
     : Math.abs(fx) >= Math.abs(fy)
       ? 'ew'
       : 'ns';
+  const egoTurnType =
+    (turnGuide && turnGuide.turnType) ||
+    (ego.turnSignal === -1 ? 'left' : ego.turnSignal === 1 ? 'right' : 'straight');
   const egoLightColor = signalInfo
-    ? egoAxis === 'ew'
-      ? signalInfo.state.ew
-      : signalInfo.state.ns
+    ? getSignalColorForTurn(signalInfo.state, egoAxis, egoTurnType)
     : null;
   const egoAtGreenLight = egoAtGreenLightBase || egoLightColor === 'green';
   const isSignalizedJunction = Boolean(signalInfo);
@@ -1013,6 +1015,47 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
         if (o.v > 1.2) rivalActiveOrCloser = true;
         setObsPriority(o.id, 1.48, 0.8, 'right_hand_yield');
         registerHardStop(distToEntryStop, clamp(etaObs + 1.4, 1.0, 2.6), 460.0, 'crossing', entryDirX, entryDirY, entryWorldPt);
+      }
+    }
+  }
+
+  // 3C-bis. Uncontrolled right-turn on red (single/dual signal lights) yields to cross traffic entering outLeg
+  if (
+    hasGuideJ &&
+    isSignalizedJunction &&
+    turnGuide &&
+    turnGuide.turnType === 'right' &&
+    outLeg &&
+    egoLightColor === 'uncontrolled' &&
+    egoApproachingJunction &&
+    egoApproachProj < inLeg.mouthDist + 18.0 &&
+    ruleWeight >= 0.45
+  ) {
+    for (let i = 0; i < list.length; i++) {
+      const o = list[i];
+      if (o.isPhantom || isObsObservedStationary(o)) continue;
+      if (Math.hypot(o.x - guideJ.x, o.y - guideJ.y) > guideJ.boxRadius + 26.0) continue;
+      const oCos = Math.cos(o.theta);
+      const oSin = Math.sin(o.theta);
+      if (oCos * outLeg.dirX + oSin * outLeg.dirY <= 0.65) continue;
+      const projAlongOut = (o.x - guideJ.x) * outLeg.dirX + (o.y - guideJ.y) * outLeg.dirY;
+      if (projAlongOut < -guideJ.boxRadius - 24.0 || projAlongOut > outLeg.mouthDist + 6.0) continue;
+      const obsInBoxNow = isPointInJunctionBox(guideJ, o.x, o.y, 0.3);
+      if (!(o.v > 1.0 || (obsInBoxNow && o.v > 0.4))) continue;
+      const tReach = Math.max(0, outLeg.mouthDist + 6.0 - projAlongOut) / Math.max(2.0, o.v);
+      if (tReach < 2.8) {
+        ctx.hasCrossingConflict = true;
+        rivalActiveOrCloser = true;
+        setObsPriority(o.id, 1.75, 1.8, 'right_turn_yield');
+        registerHardStop(
+          distToEntryStop,
+          clamp(tReach, 0.9, 2.5),
+          460.0,
+          'crossing',
+          entryDirX,
+          entryDirY,
+          entryWorldPt
+        );
       }
     }
   }

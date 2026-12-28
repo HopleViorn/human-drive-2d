@@ -60,8 +60,9 @@ function makeBuf(Ctor, len, useShared) {
   return new Ctor(len);
 }
 
-export function createDynamicBuffers(maxAgents, useShared) {
+export function createDynamicBuffers(maxAgents, useShared, edgeCount = 0) {
   const cap = Math.max(16, maxAgents);
+  const edges = Math.max(0, edgeCount | 0);
   return {
     maxAgents: cap,
     useShared: Boolean(useShared && typeof SharedArrayBuffer !== 'undefined'),
@@ -73,6 +74,8 @@ export function createDynamicBuffers(maxAgents, useShared) {
     trajLen: makeBuf(Uint8Array, cap, useShared),
     stalled: makeBuf(Float32Array, MAX_STALLED * STALL_STRIDE, useShared),
     inPed: makeBuf(Float32Array, MAX_PEDESTRIANS * PED_STRIDE, useShared),
+    edgeTravelTime: edges > 0 ? makeBuf(Float32Array, edges, useShared) : null,
+    edgeSpeedRatio: edges > 0 ? makeBuf(Float32Array, edges, useShared) : null,
   };
 }
 
