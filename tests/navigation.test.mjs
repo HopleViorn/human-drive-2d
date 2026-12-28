@@ -16,7 +16,6 @@ import { getDefaultWorkerCount } from '../src/parallel/workerBridge.js';
 
 const ENABLED_SCENARIOS = [
   'urban_grid',
-  'mega_city',
   'hierarchical_city',
   'cloverleaf_interchange',
   'metropolis_ring',
@@ -40,10 +39,10 @@ function assertFiniteRoute(route, label) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. RoadGraph across all 9 scenarios
+// 1. RoadGraph across all enabled network scenarios
 // ---------------------------------------------------------------------------
 
-test('RoadGraph builds cleanly for all 5 enabled scenarios and routes key portal->exit pairs', () => {
+test('RoadGraph builds cleanly for all enabled network scenarios and routes key portal->exit pairs', () => {
   for (const id of ENABLED_SCENARIOS) {
     const scenario = createScenario(id);
     const rg = buildRoadGraph(scenario);
@@ -271,13 +270,14 @@ test('planTbtRoute diversifies comparable O-D routes across seeds and is determi
       goal: createScenario('urban_grid').exitPortals[8],   // 南中出口
     },
     {
-      id: 'mega_city',
-      start: createScenario('mega_city').entryPortals[7],  // E2_0
-      goal: createScenario('mega_city').exitPortals[7],    // EX_W3
+      id: 'metropolis_ring',
+      start: createScenario('metropolis_ring').entryPortals.find((p) => p.label === '北西入0'),
+      goal: createScenario('metropolis_ring').exitPortals.find((p) => p.label === '南东出'),
     },
   ];
 
   for (const { id, start, goal } of cases) {
+    assert.ok(start && goal, `${id}: expected long cross-city portal pair`);
     const rg = buildRoadGraph(createScenario(id));
     const unique = new Set();
     const firstRoutes = new Map();

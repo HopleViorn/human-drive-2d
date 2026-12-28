@@ -31,16 +31,16 @@ function isInsideAnyCrosswalk(crosswalks, x, y, pad = 0.6) {
   return false;
 }
 
-test('Map & graph invariants for urban_grid and mega_city pedestrian networks', () => {
-  for (const id of ['urban_grid', 'mega_city']) {
+test('Map & graph invariants for urban_grid and metropolis_ring pedestrian networks', () => {
+  for (const id of ['urban_grid', 'metropolis_ring']) {
     const scenario = createScenario(id);
     const cm = new CostMap(scenario);
     const g = scenario.sidewalkGraph;
     assert.ok(g && g.nodes.length > 50, `${id} must have a populated sidewalkGraph`);
     assert.ok(scenario.crosswalks.length >= 40, `${id} must have crosswalks`);
 
-    if (id === 'mega_city') {
-      assert.equal(scenario.crosswalks.length, 80, 'mega_city (5x4 grid) must have 80 crosswalks');
+    if (id === 'metropolis_ring') {
+      assert.equal(scenario.crosswalks.length, 168, 'metropolis_ring must have 168 crosswalks');
     }
 
     // Single connected component
@@ -390,10 +390,10 @@ test('urban_grid (22 cars + 28 peds) runs 30s deadlock-free with 0 pedestrian co
 
 for (const useSharedBuffer of [true, false]) {
   const mode = useSharedBuffer ? 'SAB' : 'Msg';
-  test(`mega_city (120 cars + 80 peds, 4 workers ${mode}) stays finite and deadlock-free`, async () => {
+  test(`metropolis_ring (110 cars + 80 peds, 4 workers ${mode}) reaches requested scale and stays valid, finite, and deadlock-free`, async () => {
     const world = await ParallelSimulationWorld.create({
-      scenarioId: 'mega_city',
-      agentCount: 120,
+      scenarioId: 'metropolis_ring',
+      agentCount: 110,
       pedestrianCount: 80,
       workerCount: 4,
       useSharedBuffer,
@@ -403,6 +403,11 @@ for (const useSharedBuffer of [true, false]) {
     });
     try {
       world.setTrafficLightsEnabled(true);
+      assert.equal(world.getAllAgents().length, 110, `Expected 110 spawned agents (${mode}), got ${world.getAllAgents().length}`);
+      assert.equal(world.pedestrians.length, 80, `Expected 80 spawned pedestrians (${mode}), got ${world.pedestrians.length}`);
+      assert.equal(world.stats.totalAgents, 110, `Expected stats.totalAgents === 110 (${mode})`);
+      assert.equal(world.stats.totalPedestrians, 80, `Expected stats.totalPedestrians === 80 (${mode})`);
+
       const monitor = new JunctionFlowMonitor(world.scenario, { lightsEnabled: true });
       for (let step = 0; step < 15 * 60; step++) {
         await world.step();
@@ -410,11 +415,36 @@ for (const useSharedBuffer of [true, false]) {
           monitor.sample(world.getAllAgents(), 0.25, true, world.simTime, world.trafficLights);
         }
       }
-      for (const a of world.getAllAgents()) {
-        assert.ok(Number.isFinite(a.vehicle.x) && Number.isFinite(a.vehicle.y) && Number.isFinite(a.vehicle.v));
+      const { worldWidth, worldHeight, numLevels, crosswalks } = world.scenario;
+      const agents = world.getAllAgents();
+      assert.equal(agents.length, 110, `Expected 110 agents after simulation (${mode})`);
+      for (const a of agents) {
+        const v = a.vehicle;
+        assert.ok(
+          Number.isFinite(v.x) && Number.isFinite(v.y) && Number.isFinite(v.theta) &&
+            Number.isFinite(v.v) && Number.isFinite(v.delta) && Number.isFinite(v.level),
+          `Invalid vehicle state for ${v.id} (${mode})`
+        );
+        assert.ok(
+          v.level >= 0 && v.level < Math.max(1, numLevels) &&
+            v.x >= 0 && v.x <= worldWidth && v.y >= 0 && v.y <= worldHeight,
+          `Out-of-range vehicle state for ${v.id} (${mode}): level=${v.level}, x=${v.x}, y=${v.y}`
+        );
       }
-      for (const p of world.pedestrians) {
-        assert.ok(Number.isFinite(p.x) && Number.isFinite(p.y));
+      const pedestrians = world.pedestrians;
+      assert.equal(pedestrians.length, 80, `Expected 80 pedestrians after simulation (${mode})`);
+      const validPedStates = [PED_STATE_SIDEWALK, PED_STATE_WAIT, PED_STATE_CROSSING];
+      for (const p of pedestrians) {
+        assert.ok(
+          Number.isFinite(p.x) && Number.isFinite(p.y) && Number.isFinite(p.vx) && Number.isFinite(p.vy),
+          `Invalid pedestrian state for ${p.id} (${mode})`
+        );
+        assert.ok(
+          validPedStates.includes(p.state) &&
+            p.activeCrosswalkId >= -1 && p.activeCrosswalkId < crosswalks.length &&
+            p.x >= 0 && p.x <= worldWidth && p.y >= 0 && p.y <= worldHeight,
+          `Out-of-range pedestrian state for ${p.id} (${mode}): state=${p.state}, cw=${p.activeCrosswalkId}, x=${p.x}, y=${p.y}`
+        );
       }
       const summary = monitor.getSummary({ jamThresholdSec: 7.5 });
       assert.equal(world.stats.pedestrianCollisions, 0, `Expected 0 pedestrian collisions (${mode}), got ${world.stats.pedestrianCollisions}`);

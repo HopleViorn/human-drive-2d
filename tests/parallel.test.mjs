@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createRng, wrapAngle } from '../src/core/math.js';
+import { createRng, vehicleObbIntersect, wrapAngle } from '../src/core/math.js';
+import { RULE_GEOMETRY, VEHICLE_TYPES } from '../src/core/presets.js';
 import { SpatialGrid } from '../src/core/spatialGrid.js';
 import { CostMap } from '../src/map/costmap.js';
 import { FlowField } from '../src/map/flowfield.js';
-import { createScenario, buildParametricCityScenario } from '../src/map/scenarios.js';
+import { createScenario } from '../src/map/scenarios.js';
 import { Vehicle } from '../src/sim/vehicle.js';
 import { SimulationWorld } from '../src/sim/world.js';
 import { ParallelSimulationWorld } from '../src/parallel/parallelWorld.js';
@@ -18,6 +19,9 @@ import {
 import { getDefaultWorkerCount } from '../src/parallel/workerBridge.js';
 import { JunctionFlowMonitor } from '../src/sim/junctionMetrics.js';
 import { addSignalsToAllFourWayJunctions } from './junctionTestHelper.mjs';
+
+const RING_AGENT_COUNT = 110;
+const RING_PEDESTRIAN_COUNT = 80;
 
 test('SpatialGrid.queryRadius matches brute-force across 300 random points', () => {
   const W = 480;
@@ -76,35 +80,40 @@ test('CostMap and FlowField SharedArrayBuffer serialize/fromSerialized preserve 
   }
 });
 
-test('mega_city spawns 200 vehicles cleanly with walkable connected portals', () => {
-  const scenario = buildParametricCityScenario();
-  assert.equal(scenario.id, 'mega_city');
-  assert.ok(scenario.interiorSpawns.length >= 250, `Expected >=250 interiorSpawns, got ${scenario.interiorSpawns.length}`);
-
+test(`metropolis_ring spawns ${RING_AGENT_COUNT} vehicles with connected routes and no same-level overlap`, () => {
   const world = new SimulationWorld({
-    scenarioId: 'mega_city',
-    agentCount: 200,
+    scenarioId: 'metropolis_ring',
+    agentCount: RING_AGENT_COUNT,
+    pedestrianCount: RING_PEDESTRIAN_COUNT,
     presetId: 'balanced',
     seed: 2026,
   });
-  assert.equal(world.stats.totalAgents, 200, `Expected 200 agents spawned, got ${world.stats.totalAgents}`);
-
   const agents = world.getAllAgents();
-  for (const a of agents) {
-    assert.equal(world.costmap.isWalkableWorld(a.vehicle.x, a.vehicle.y), true, `${a.vehicle.id} must spawn walkable`);
-    const d = a.flowField.sampleDist(a.vehicle.x, a.vehicle.y);
-    assert.ok(Number.isFinite(d) && d < 2000, `${a.vehicle.id} must have finite FlowField path`);
+  assert.equal(agents.length, RING_AGENT_COUNT);
+  assert.equal(world.pedestrians.length, RING_PEDESTRIAN_COUNT);
+  assert.deepEqual(new Set(agents.map(({ vehicle }) => vehicle.level)), new Set([0, 1]));
+  assert.deepEqual(new Set(agents.map(({ vehicle }) => vehicle.vehicleType)), new Set(Object.keys(VEHICLE_TYPES)));
+
+  for (const { vehicle: v, flowField, navSession } of agents) {
+    assert.ok(world.costmap.isWalkableWorld(v.x, v.y, v.level), `${v.id} must spawn on a walkable surface`);
+    assert.ok(navSession?.route?.edgeIds.length, `${v.id} must have a road-graph route`);
+    const d = flowField.sampleDist(v.x, v.y, v.level);
+    assert.ok(Number.isFinite(d) && d < 2000, `${v.id} must have a finite FlowField path`);
   }
 
   for (let i = 0; i < agents.length; i++) {
+    const a = agents[i].vehicle;
     for (let j = i + 1; j < agents.length; j++) {
-      const dist = Math.hypot(agents[i].vehicle.x - agents[j].vehicle.x, agents[i].vehicle.y - agents[j].vehicle.y);
-      assert.ok(dist >= 9.0, `Initial spawn overlap between ${agents[i].vehicle.id} and ${agents[j].vehicle.id}: ${dist.toFixed(2)}m`);
+      const b = agents[j].vehicle;
+      if (Math.abs(a.z - b.z) >= RULE_GEOMETRY.elevationSep) continue;
+      const distance = Math.hypot(a.x - b.x, a.y - b.y);
+      assert.ok(distance >= 9, `Spawn centers of ${a.id} and ${b.id} are only ${distance.toFixed(2)} m apart`);
+      assert.ok(!vehicleObbIntersect(a, b), `Spawn footprints of ${a.id} and ${b.id} overlap`);
     }
   }
 });
 
-test('ParallelSimulationWorld (SAB, 4 workers) runs urban_grid 16 cars and mega_city 200 cars', async () => {
+test(`ParallelSimulationWorld (SAB, 4 workers) switches from urban_grid to metropolis_ring with ${RING_AGENT_COUNT} cars`, async () => {
   const world = await ParallelSimulationWorld.create({
     scenarioId: 'urban_grid',
     agentCount: 16,
@@ -131,20 +140,21 @@ test('ParallelSimulationWorld (SAB, 4 workers) runs urban_grid 16 cars and mega_
     const countAfter = await world.setAgentCount(20);
     assert.equal(countAfter, 20);
 
-    // Switch to mega_city with 200 agents
-    await world.loadScenario('mega_city', 2026, 200);
-    assert.equal(world.stats.totalAgents, 200);
-    const egoStartX = world.ego.x;
+    await world.loadScenario('metropolis_ring', 2026, RING_AGENT_COUNT);
+    assert.equal(world.stats.totalAgents, RING_AGENT_COUNT);
+    const { x: startX, y: startY } = world.ego;
     for (let i = 0; i < 120; i++) await world.step();
 
+    const agents = world.getAllAgents();
+    assert.deepEqual(new Set(agents.map(({ vehicle }) => vehicle.level)), new Set([0, 1]));
     let movedCount = 0;
-    for (const a of world.getAllAgents()) {
-      assert.ok(Number.isFinite(a.vehicle.x) && Number.isFinite(a.vehicle.y) && Number.isFinite(a.vehicle.v));
-      if (Math.abs(a.vehicle.v) > 0.5) movedCount++;
+    for (const { vehicle: v } of agents) {
+      assert.ok([v.x, v.y, v.v, v.trailerTheta].every(Number.isFinite), `${v.id} must have a finite pose and speed`);
+      if (Math.abs(v.v) > 0.5) movedCount++;
     }
-    assert.ok(world.ego.x > egoStartX + 2.0, `Expected Ego to advance, start=${egoStartX.toFixed(1)} end=${world.ego.x.toFixed(1)}`);
-    assert.ok(movedCount > 100, `Expected >100 moving vehicles, got ${movedCount}`);
-    assert.ok(world.stats.totalAgents >= 190, `Expected >=190 active vehicles, got ${world.stats.totalAgents}`);
+    assert.ok(Math.hypot(world.ego.x - startX, world.ego.y - startY) > 2, 'Expected ego to advance after switching maps');
+    assert.ok(movedCount >= Math.ceil(RING_AGENT_COUNT * 0.9), `Expected at least 90% moving vehicles, got ${movedCount}`);
+    assert.ok(agents.length >= Math.ceil(RING_AGENT_COUNT * 0.95), `Expected at least 95% active vehicles, got ${agents.length}`);
   } finally {
     await world.destroy();
   }
@@ -172,61 +182,11 @@ test('ParallelSimulationWorld non-SAB fallback (useSharedBuffer: false, 2 worker
   }
 });
 
-test('mega_city 200-car parallel simulation keeps all signalized and unsignalized junctions deadlock-free', async () => {
-  const world = await ParallelSimulationWorld.create({
-    scenarioId: 'mega_city',
-    agentCount: 200,
-    workerCount: 4,
-    useSharedBuffer: true,
-    seed: 2026,
-    exportAllPlans: false,
-    exportInspectedOverlay: false,
-  });
-  try {
-    world.setTrafficLightsEnabled(true);
-    const monitor = new JunctionFlowMonitor(world.scenario, { lightsEnabled: true });
-    for (let step = 0; step < 35 * 60; step++) {
-      await world.step();
-      if (step % 15 === 0) {
-        monitor.sample(world.getAllAgents(), 0.25, true);
-      }
-    }
-    const summary = monitor.getSummary({ jamThresholdSec: 7.5 });
-    assert.equal(
-      summary.deadlockedCount,
-      0,
-      `Expected 0 deadlocked junctions, got ${summary.deadlockedCount}: ${JSON.stringify(summary.junctions.filter((j) => j.deadlocked))}`
-    );
-    assert.equal(summary.signalizedDeadlocked, 0, `Expected 0 signalized deadlocks, got ${summary.signalizedDeadlocked}`);
-    assert.equal(summary.unsignalizedDeadlocked, 0, `Expected 0 unsignalized deadlocks, got ${summary.unsignalizedDeadlocked}`);
-    assert.ok(summary.totalThroughput >= 100, `Expected totalThroughput >= 100, got ${summary.totalThroughput}`);
-    assert.ok(world.stats.allAgentCollisions <= 2, `Expected <= 2 collisions, got ${world.stats.allAgentCollisions}`);
-    assert.equal(
-      world.stats.pedestrianCollisions,
-      0,
-      `Expected 0 pedestrian collisions, got ${world.stats.pedestrianCollisions}`
-    );
-    assert.ok(
-      world.stats.fleetWrongWayPct < 2.0,
-      `Expected fleetWrongWayPct < 2.0%, got ${world.stats.fleetWrongWayPct.toFixed(2)}%`
-    );
-  } finally {
-    await world.destroy();
-  }
-});
-
-test('mega_city 200-car all-signalized parallel simulation maintains high green-light throughput without red-light stalls', async () => {
-  const scenario = buildParametricCityScenario();
-  addSignalsToAllFourWayJunctions(scenario);
-  assert.equal(
-    scenario.trafficLights.length,
-    scenario.junctions.length,
-    `Expected all ${scenario.junctions.length} junctions signalized, got ${scenario.trafficLights.length}`
-  );
-
+async function runRingTraffic(scenario, durationSec) {
   const world = await ParallelSimulationWorld.create({
     scenario,
-    agentCount: 200,
+    agentCount: RING_AGENT_COUNT,
+    pedestrianCount: RING_PEDESTRIAN_COUNT,
     workerCount: 4,
     useSharedBuffer: true,
     seed: 2026,
@@ -234,62 +194,59 @@ test('mega_city 200-car all-signalized parallel simulation maintains high green-
     exportInspectedOverlay: false,
   });
   try {
+    assert.equal(world.getAllAgents().length, RING_AGENT_COUNT);
+    assert.equal(world.pedestrians.length, RING_PEDESTRIAN_COUNT);
     world.setTrafficLightsEnabled(true);
-    const monitor = new JunctionFlowMonitor(world.scenario, { lightsEnabled: true });
-    for (let step = 0; step < 45 * 60; step++) {
+    const monitor = new JunctionFlowMonitor(world.scenario);
+    for (let step = 0; step < durationSec * 60; step++) {
       await world.step();
       if (step % 15 === 0) {
         monitor.sample(world.getAllAgents(), 0.25, true, world.simTime, world.trafficLights);
       }
     }
-    const summary = monitor.getSummary({ jamThresholdSec: 7.5, excludeFiveWay: true });
-    assert.equal(
-      summary.deadlockedCount,
-      0,
-      `Expected 0 deadlocked junctions, got ${summary.deadlockedCount}: ${JSON.stringify(summary.junctions.filter((j) => j.deadlocked))}`
-    );
-    assert.ok(
-      summary.greenStoppedPct < 30.0,
-      `Expected greenStoppedPct < 30.0%, got ${summary.greenStoppedPct.toFixed(1)}% (stopped=${summary.greenStoppedSamples}/${summary.greenApproachSamples})`
-    );
-    // With stopBack = 3.2m for the 2.2m crosswalk setback, agent-137 at (140,36) peaks at 4.50s (all other metrics well inside bounds).
-    assert.ok(
-      summary.maxSingleGreenFrontStallSec <= 4.75,
-      `Expected maxSingleGreenFrontStallSec <= 4.75s, got ${summary.maxSingleGreenFrontStallSec.toFixed(2)}s`
-    );
-    assert.ok(
-      summary.maxCumulativeGreenFrontStallSec < 6.5,
-      `Expected maxCumulativeGreenFrontStallSec < 6.5s, got ${summary.maxCumulativeGreenFrontStallSec.toFixed(2)}s`
-    );
-    assert.ok(
-      summary.stalledGreenPct < 5.0,
-      `Expected stalledGreenPct < 5.0%, got ${summary.stalledGreenPct.toFixed(1)}% (${summary.stalledGreenPhases}/${summary.queuedGreenPhases})`
-    );
-    assert.ok(
-      summary.avgPerQueuedGreen >= 3.2,
-      `Expected avgPerQueuedGreen >= 3.2, got ${summary.avgPerQueuedGreen.toFixed(2)}`
-    );
-    assert.ok(
-      summary.totalThroughput >= 240,
-      `Expected totalThroughput >= 240, got ${summary.totalThroughput}`
-    );
-    assert.ok(
-      world.stats.npcTripsCompleted >= 12,
-      `Expected npcTripsCompleted >= 12, got ${world.stats.npcTripsCompleted}`
-    );
-    assert.ok(world.stats.allAgentCollisions <= 2, `Expected <= 2 collisions, got ${world.stats.allAgentCollisions}`);
-    assert.equal(
-      world.stats.pedestrianCollisions,
-      0,
-      `Expected 0 pedestrian collisions, got ${world.stats.pedestrianCollisions}`
-    );
-    assert.ok(
-      world.stats.fleetWrongWayPct < 2.0,
-      `Expected fleetWrongWayPct < 2.0%, got ${world.stats.fleetWrongWayPct.toFixed(2)}%`
-    );
+
+    const summary = monitor.getSummary({ jamThresholdSec: 7.5 });
+    const active = world.getAllAgents();
+    assert.ok(active.filter(({ vehicle }) => vehicle.level === 0).length >= 20, 'Ground-level traffic must remain active');
+    assert.ok(active.filter(({ vehicle }) => vehicle.level === 1).length >= 10, 'Elevated ring traffic must remain active');
+    assert.equal(world.stats.pedestrianCollisions, 0);
+    assert.ok(world.stats.allAgentCollisions <= 2, `Expected at most 2 vehicle collisions, got ${world.stats.allAgentCollisions}`);
+    assert.ok(world.stats.fleetWrongWayPct < 2, `Expected less than 2% wrong-way travel, got ${world.stats.fleetWrongWayPct.toFixed(2)}%`);
+    const deadlocks = summary.junctions.filter((junction) => junction.deadlocked);
+    assert.equal(deadlocks.length, 0, `Expected no deadlocked junctions, got ${JSON.stringify(deadlocks)}`);
+    return { summary, completedTrips: world.stats.npcTripsCompleted };
   } finally {
     await world.destroy();
   }
+}
+
+test(`metropolis_ring (${RING_AGENT_COUNT} cars + ${RING_PEDESTRIAN_COUNT} peds) clears signalized and unsignalized junctions`, async () => {
+  const { summary } = await runRingTraffic(createScenario('metropolis_ring'), 45);
+  assert.ok(summary.junctions.some((j) => j.hasLight && j.throughput > 0), 'Expected traffic through signalized junctions');
+  assert.ok(summary.junctions.some((j) => !j.hasLight && j.throughput > 0), 'Expected traffic through unsignalized junctions');
+  assert.ok(summary.totalThroughput >= 100, `Expected at least 100 junction exits, got ${summary.totalThroughput}`);
+});
+
+test(`metropolis_ring (${RING_AGENT_COUNT} cars + ${RING_PEDESTRIAN_COUNT} peds) drains green queues at signalized four-way junctions`, async () => {
+  const scenario = createScenario('metropolis_ring');
+  addSignalsToAllFourWayJunctions(scenario);
+  const fourWayJunctions = scenario.junctions.filter((junction) => (junction.level || 0) === 0 && junction.legs.length === 4);
+  assert.ok(fourWayJunctions.length > 0);
+  for (const j of fourWayJunctions) {
+    assert.ok(scenario.trafficLights.some((light) => (light.level || 0) === 0 && Math.hypot(light.x - j.x, light.y - j.y) <= 3),
+      `Expected a signal at (${j.x}, ${j.y})`);
+  }
+
+  // Observe two full 26 s protected-turn cycles. Ring traffic is spread over both levels and trips are longer.
+  const { summary, completedTrips } = await runRingTraffic(scenario, 52);
+  assert.ok(summary.queuedGreenPhases >= 20, `Expected at least 20 queued green phases, got ${summary.queuedGreenPhases}`);
+  assert.ok(summary.greenApproachSamples > 0 && summary.greenStoppedPct < 30, `Expected less than 30% stopped on green, got ${summary.greenStoppedPct.toFixed(1)}%`);
+  assert.ok(summary.maxSingleGreenFrontStallSec <= 4.75, `Expected front-row waits of at most 4.75 s, got ${summary.maxSingleGreenFrontStallSec} s`);
+  assert.ok(summary.maxCumulativeGreenFrontStallSec < 6.5, `Expected cumulative front-row waits below 6.5 s, got ${summary.maxCumulativeGreenFrontStallSec} s`);
+  assert.ok(summary.stalledGreenPct < 5, `Expected less than 5% stalled green phases, got ${summary.stalledGreenPct.toFixed(1)}%`);
+  assert.ok(summary.avgPerQueuedGreen >= 1.4, `Expected at least 1.4 exits per queued green, got ${summary.avgPerQueuedGreen.toFixed(2)}`);
+  assert.ok(summary.totalThroughput >= 200, `Expected at least 200 junction exits, got ${summary.totalThroughput}`);
+  assert.ok(completedTrips >= 4, `Expected at least 4 completed trips, got ${completedTrips}`);
 });
 
 for (const useSharedBuffer of [true, false]) {

@@ -30,6 +30,7 @@ import { getCachedFlowField } from '../src/map/flowfield.js';
 import { SimulationWorld } from '../src/sim/world.js';
 import { JunctionFlowMonitor } from '../src/sim/junctionMetrics.js';
 import { addSignalsToAllFourWayJunctions } from './junctionTestHelper.mjs';
+import { getLegLaneTurns } from '../src/map/junctionGuides.js';
 
 test('OBB SAT collision detects overlap and separation', () => {
   const a = { x: 10, y: 10, theta: 0, length: 4.4, width: 1.9 };
@@ -1008,6 +1009,7 @@ function runSignalizedQueueTest(scenarioId, jx, jy, setups, opts = {}) {
     customZones: [targetJ],
   });
   const cleared = new Set();
+  const clearRadius = opts.clearRadius !== undefined ? opts.clearRadius : 16.0;
   for (let step = 0; step < durationSec * 60; step++) {
     world.step();
     if (step % 15 === 0) {
@@ -1020,7 +1022,7 @@ function runSignalizedQueueTest(scenarioId, jx, jy, setups, opts = {}) {
         const dStart = Math.hypot(v.x - start.x, v.y - start.y);
         const dGoalNow = Math.hypot(v.x - a.goal.x, v.y - a.goal.y);
         const dGoalStart = Math.hypot(start.x - a.goal.x, start.y - a.goal.y);
-        if (dJ > 16.0 && dStart > 22.0 && dGoalNow < dGoalStart - 16.0) {
+        if (dJ > clearRadius && dStart > 22.0 && dGoalNow < dGoalStart - 16.0) {
           cleared.add(v.id);
         }
       }
@@ -1030,9 +1032,127 @@ function runSignalizedQueueTest(scenarioId, jx, jy, setups, opts = {}) {
   return { collisions: world.stats.allAgentCollisions, cleared: cleared.size, summary };
 }
 
-test('4-lane x 4-lane signalized junction: inner-lane right turn promptly enters on empty green light', () => {
+function pickDirectionalRingJunction(scenario) {
+  const light = scenario.trafficLights
+    .filter((l) => (l.level || 0) === 0 && l.ewLanesPerDir >= 4 && l.nsLanesPerDir >= 3)
+    .sort((a, b) => b.x - a.x)[0];
+  assert.ok(light, 'Expected 8x6 directional signal junction on metropolis_ring');
+  const junction = scenario.junctions.find((j) => Math.hypot(j.x - light.x, j.y - light.y) <= 3.0);
+  assert.ok(junction, `Expected junction matching signal at (${light.x}, ${light.y})`);
+  return { light, junction };
+}
+
+// Build a lane-center point on a junction approach leg, `behind` metres before the stop line.
+function ringApproachStopLane(light, junction, legIdx, laneIdx, behind) {
+  const leg = junction.legs[legIdx];
+  const lpd = Math.max(1, leg.lanesPerDir || 1);
+  const laneW = leg.halfRoad / lpd;
+  const inX = -leg.dirX;
+  const inY = -leg.dirY;
+  const rx = -inY;
+  const ry = inX;
+  const app = light.approaches.find((a) => Math.abs(a.nx - inX) < 0.1 && Math.abs(a.ny - inY) < 0.1);
+  assert.ok(app, `Expected approach for leg ${legIdx} on ${light.label}`);
+  const stopAlong = (app.x - junction.x) * leg.dirX + (app.y - junction.y) * leg.dirY;
+  const off = laneW * (laneIdx + 0.5);
+  return {
+    x: junction.x + leg.dirX * (stopAlong + behind) + rx * off,
+    y: junction.y + leg.dirY * (stopAlong + behind) + ry * off,
+    theta: Math.atan2(inY, inX),
+  };
+}
+
+function ringOutLegIndex(junction, legIdx, turnType) {
+  const inLeg = junction.legs[legIdx];
+  const inX = -inLeg.dirX;
+  const inY = -inLeg.dirY;
+  for (let k = 0; k < junction.legs.length; k++) {
+    if (k === legIdx) continue;
+    const out = junction.legs[k];
+    if (out.allowOut === false) continue;
+    const dot = inX * out.dirX + inY * out.dirY;
+    if (dot <= -0.35) continue;
+    const cross = inX * out.dirY - inY * out.dirX;
+    const t = dot > 0.82 ? 'straight' : cross < 0 ? 'left' : 'right';
+    if (t === turnType) return k;
+  }
+  throw new Error(`No ${turnType} exit for leg ${legIdx}`);
+}
+
+function ringOutboundGoal(scenario, junction, legIdx, turnType, laneIdx, dist = 60.0) {
+  const outIdx = ringOutLegIndex(junction, legIdx, turnType);
+  const leg = junction.legs[outIdx];
+  const lpd = Math.max(1, leg.lanesPerDir || 1);
+  let outLane = laneIdx;
+  if (turnType === 'left') outLane = 0;
+  else if (turnType === 'right') outLane = lpd - 1;
+  outLane = Math.max(0, Math.min(lpd - 1, outLane));
+  const laneW = leg.halfRoad / lpd;
+  const off = laneW * (outLane + 0.5);
+  const rx = -leg.dirY;
+  const ry = leg.dirX;
+  let maxDistance;
+  if (leg.dirX > 0.5) maxDistance = scenario.worldWidth - 12.0 - junction.x;
+  else if (leg.dirX < -0.5) maxDistance = junction.x - 12.0;
+  else if (leg.dirY > 0.5) maxDistance = scenario.worldHeight - 12.0 - junction.y;
+  else maxDistance = junction.y - 12.0;
+  const d = Math.max(leg.mouthDist + 8.0, Math.min(dist, maxDistance));
+  return {
+    x: junction.x + leg.dirX * d + rx * off,
+    y: junction.y + leg.dirY * d + ry * off,
+    outLegIdx: outIdx,
+    outLane,
+  };
+}
+
+function buildRingQueueSetups(scenario, light, junction, perApproach = 6) {
+  const setups = [];
+  for (let legIdx = 0; legIdx < junction.legs.length; legIdx++) {
+    const leg = junction.legs[legIdx];
+    const lpd = Math.max(1, leg.lanesPerDir || 1);
+    const laneTurns = getLegLaneTurns(junction, legIdx);
+    const perLane = new Array(lpd).fill(0);
+    for (let c = 0; c < perApproach; c++) perLane[c % lpd] += 1;
+    for (let laneIdx = 0; laneIdx < lpd; laneIdx++) {
+      const legalTurns = laneTurns[laneIdx]
+        .split('')
+        .map((ch) => (ch === 'L' ? 'left' : ch === 'S' ? 'straight' : 'right'));
+      for (let carIdx = 0; carIdx < perLane[laneIdx]; carIdx++) {
+        const turnType = legalTurns[(carIdx + laneIdx) % legalTurns.length];
+        const start = ringApproachStopLane(light, junction, legIdx, laneIdx, 5.2 + carIdx * 11.0);
+        const goal = ringOutboundGoal(scenario, junction, legIdx, turnType, laneIdx, 60.0);
+        setups.push({
+          x: start.x,
+          y: start.y,
+          th: start.theta,
+          gx: goal.x,
+          gy: goal.y,
+          turnType,
+          legIdx,
+          laneIdx,
+        });
+      }
+    }
+  }
+  return setups;
+}
+
+test('metropolis_ring 8x6 directional junction: inner-lane right turn promptly enters on empty green light', () => {
+  const scenario = createScenario('metropolis_ring');
+  const { light, junction } = pickDirectionalRingJunction(scenario);
+  const cycleSec = 26.0;
+  const phaseOffset = light.phaseOffset || 0;
+  const greenStart = (cycleSec - (phaseOffset % cycleSec)) % cycleSec;
+  const approachLegIdx = junction.legs.findIndex((leg) => leg.dirX < -0.5 && Math.abs(leg.dirY) < 0.5);
+  assert.ok(approachLegIdx >= 0, 'Expected west corridor approach leg');
+  const approachLeg = junction.legs[approachLegIdx];
+  assert.equal(approachLeg.lanesPerDir, 4, 'Expected 4 lanes per direction on H_MID approach');
+  const innerLaneIdx = 0;
+  const start = ringApproachStopLane(light, junction, approachLegIdx, innerLaneIdx, 1.1);
+  const goal = ringOutboundGoal(scenario, junction, approachLegIdx, 'right', innerLaneIdx, 60.0);
+
   const world = new SimulationWorld({
-    scenarioId: 'mega_city',
+    scenarioId: 'metropolis_ring',
     agentCount: 1,
     presetId: 'balanced',
     autoRotateGoal: false,
@@ -1040,12 +1160,15 @@ test('4-lane x 4-lane signalized junction: inner-lane right turn promptly enters
   });
   world.stalledCars = [];
   world.setTrafficLightsEnabled(true);
-  world.simTime = 7.0; // J2_1 phaseOffset=10.6 => EW turns green at t=7.4..13.4
-  world.ego.x = 151.9;
-  world.ego.y = 226.1;
-  world.ego.theta = Math.PI;
+  // Ring 8x6 uses a 26s protected-left cycle; start just before EW straight/right green.
+  world.simTime = (greenStart - 0.4 + cycleSec) % cycleSec;
+  world.ego.x = start.x;
+  world.ego.y = start.y;
+  world.ego.theta = start.theta;
   world.ego.v = 0;
-  world.setGoal(145.7, 10.0, 5.2);
+  world.ego.level = 0;
+  world.ego.z = 0;
+  world.setGoal(goal.x, goal.y, 5.2, 0);
 
   let maxSpeed = 0;
   for (let i = 0; i < 8 * 60; i++) {
@@ -1053,48 +1176,28 @@ test('4-lane x 4-lane signalized junction: inner-lane right turn promptly enters
     if (world.ego.v > maxSpeed) maxSpeed = world.ego.v;
   }
 
+  const outLeg = junction.legs[goal.outLegIdx];
+  const clearY = junction.y + outLeg.mouthDist + 10.0;
   assert.equal(world.stats.allAgentCollisions, 0, `Expected 0 collisions, got ${world.stats.allAgentCollisions}`);
   assert.ok(maxSpeed > 3.5, `Expected inner-lane right-turn car to accelerate on green (maxSpeed > 3.5), got ${maxSpeed.toFixed(2)}`);
   assert.ok(
-    world.ego.y < 214.0,
-    `Expected inner-lane right-turn car to clear North exit mouth (y < 214.0), stayed at (${world.ego.x.toFixed(1)}, ${world.ego.y.toFixed(1)}), mode=${world.egoController.mode}`
+    world.ego.y > clearY,
+    `Expected inner-lane right-turn car to clear South exit mouth (y > ${clearY.toFixed(1)}), stayed at (${world.ego.x.toFixed(1)}, ${world.ego.y.toFixed(1)}), mode=${world.egoController.mode}`
   );
 });
 
-test('Signalized 4-way 4x4 junction discharges saturated 24-car queues efficiently without front-row green stalls', () => {
-  const setups = [
-    // EB (theta = 0): inner y=229.9, outer y=233.7
-    { x: 124, y: 229.9, th: 0, gx: 143.8, gy: 10 },
-    { x: 113, y: 229.9, th: 0, gx: 468, gy: 231.8 },
-    { x: 102, y: 229.9, th: 0, gx: 143.8, gy: 10 },
-    { x: 124, y: 233.7, th: 0, gx: 468, gy: 231.8 },
-    { x: 113, y: 233.7, th: 0, gx: 136.2, gy: 350 },
-    { x: 102, y: 233.7, th: 0, gx: 468, gy: 231.8 },
-    // WB (theta = PI): inner y=226.1, outer y=222.3
-    { x: 156, y: 226.1, th: Math.PI, gx: 136.2, gy: 350 },
-    { x: 167, y: 226.1, th: Math.PI, gx: 12, gy: 224.2 },
-    { x: 178, y: 226.1, th: Math.PI, gx: 136.2, gy: 350 },
-    { x: 156, y: 222.3, th: Math.PI, gx: 12, gy: 224.2 },
-    { x: 167, y: 222.3, th: Math.PI, gx: 143.8, gy: 10 },
-    { x: 178, y: 222.3, th: Math.PI, gx: 12, gy: 224.2 },
-    // SB (theta = PI/2): inner x=138.1, outer x=134.3
-    { x: 138.1, y: 212, th: Math.PI * 0.5, gx: 468, gy: 231.8 },
-    { x: 138.1, y: 201, th: Math.PI * 0.5, gx: 136.2, gy: 350 },
-    { x: 138.1, y: 190, th: Math.PI * 0.5, gx: 468, gy: 231.8 },
-    { x: 134.3, y: 212, th: Math.PI * 0.5, gx: 136.2, gy: 350 },
-    { x: 134.3, y: 201, th: Math.PI * 0.5, gx: 12, gy: 224.2 },
-    { x: 134.3, y: 190, th: Math.PI * 0.5, gx: 136.2, gy: 350 },
-    // NB (theta = -PI/2): inner x=141.9, outer x=145.7
-    { x: 141.9, y: 244, th: -Math.PI * 0.5, gx: 12, gy: 224.2 },
-    { x: 141.9, y: 255, th: -Math.PI * 0.5, gx: 143.8, gy: 10 },
-    { x: 141.9, y: 266, th: -Math.PI * 0.5, gx: 12, gy: 224.2 },
-    { x: 145.7, y: 244, th: -Math.PI * 0.5, gx: 143.8, gy: 10 },
-    { x: 145.7, y: 255, th: -Math.PI * 0.5, gx: 468, gy: 231.8 },
-    { x: 145.7, y: 266, th: -Math.PI * 0.5, gx: 143.8, gy: 10 },
-  ];
-  const { collisions, cleared, summary } = runSignalizedQueueTest('mega_city', 140, 228, setups, {
-    durationSec: 36,
-    simTime: 7.4, // J2_1 phaseOffset=10.6 => EW green starts at t=7.4
+test('Signalized 8x6 directional junction discharges saturated 24-car queues efficiently without front-row green stalls', () => {
+  const scenario = createScenario('metropolis_ring');
+  const { light, junction } = pickDirectionalRingJunction(scenario);
+  const setups = buildRingQueueSetups(scenario, light, junction, 6);
+  assert.equal(setups.length, 24, `Expected 24 queued cars across 4 approaches, got ${setups.length}`);
+  const cycleSec = 26.0;
+  const greenStart = (cycleSec - ((light.phaseOffset || 0) % cycleSec)) % cycleSec;
+  const { collisions, cleared, summary } = runSignalizedQueueTest('metropolis_ring', junction.x, junction.y, setups, {
+    // 2 full cycles of the ring's 26s directional signal, not the old 18s grid cycle.
+    durationSec: cycleSec * 2,
+    simTime: greenStart,
+    clearRadius: Math.max(16.0, (junction.boxRadius || 10.0) + 4.0),
   });
   assert.equal(collisions, 0, `Expected 0 collisions, got ${collisions}`);
   assert.ok(cleared >= 18, `Expected >= 18/24 cleared in 2 cycles, got ${cleared} (summary=${JSON.stringify(summary)})`);

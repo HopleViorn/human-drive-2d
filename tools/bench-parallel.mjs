@@ -4,8 +4,8 @@ import { SimulationWorld } from '../src/sim/world.js';
 import { ParallelSimulationWorld } from '../src/parallel/parallelWorld.js';
 import { getDefaultWorkerCount } from '../src/parallel/workerBridge.js';
 
-const SCENARIO = process.env.SCENARIO || 'mega_city';
-const AGENT_COUNT = Number(process.env.AGENTS || 200);
+const SCENARIO = process.env.SCENARIO || 'metropolis_ring';
+const AGENT_COUNT = Number(process.env.AGENTS || 110);
 const WARMUP_STEPS = 25;
 const BENCH_STEPS = 60;
 

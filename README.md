@@ -35,4 +35,7 @@
 ```bash
 npm test
 npm run verify
+npm run bench
 ```
+
+大规模混行回归与默认性能基准使用环城都会（`metropolis_ring`）。混行回归使用 110 辆车和 80 名行人，覆盖地面、高架及不同信号配置；`npm run bench` 默认对比 110 辆车时的单线程和多 Worker 性能。
