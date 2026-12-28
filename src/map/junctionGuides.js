@@ -1,8 +1,20 @@
 import { clamp } from '../core/math.js';
+import { isHeavyVehicle } from '../core/presets.js';
 
 const GUIDE_SAMPLES = 13;
 const PARALLEL_LEFT_RADIUS = 15.0;
+const HEAVY_KEEP_RIGHT_WEIGHT = 0.85;
 const _junctionGuideCache = new WeakMap();
+
+export { isHeavyVehicle };
+
+function resolveGuideHeavy(opts) {
+  if (!opts) return false;
+  if (opts.heavy !== undefined) return Boolean(opts.heavy);
+  if (opts.vehicle) return isHeavyVehicle(opts.vehicle);
+  if (Number.isFinite(opts.keepRightWeight)) return opts.keepRightWeight >= HEAVY_KEEP_RIGHT_WEIGHT;
+  return false;
+}
 
 function pickLaneOff(leg, laneIdx) {
   const lpd = Math.max(1, leg.lanesPerDir || 1);
@@ -190,7 +202,8 @@ function buildPolylinePoints(rawPts) {
   return { points, totalLen };
 }
 
-export function buildJunctionTurnGuide(junction, inLeg, outLeg, laneSlot = 0) {
+export function buildJunctionTurnGuide(junction, inLeg, outLeg, laneSlot = 0, opts = {}) {
+  const isHeavy = resolveGuideHeavy(opts);
   const jx = junction.x;
   const jy = junction.y;
   const boxRadius = junction.boxRadius || 10.0;
@@ -263,7 +276,11 @@ export function buildJunctionTurnGuide(junction, inLeg, outLeg, laneSlot = 0) {
     inLegIdx >= 0 ? getAllowedLanesForTurn(junction, inLegIdx, turnType) : null;
   let preferredLaneIdx = null;
   if (inLpd >= 2 && allowedLaneIndices && allowedLaneIndices.length > 0) {
-    if (inLpd === 2 && turnType === 'straight' && allowedLaneIndices.length === 2) {
+    if (isHeavy && turnType === 'straight') {
+      // Heavy vehicles pick the rightmost legal straight lane in multi-lane junctions.
+      const rightmost = allowedLaneIndices[allowedLaneIndices.length - 1];
+      preferredLaneIdx = slot === rightmost ? null : rightmost;
+    } else if (inLpd === 2 && turnType === 'straight' && allowedLaneIndices.length === 2) {
       preferredLaneIdx = null;
     } else if (allowedLaneIndices.includes(slot)) {
       preferredLaneIdx = turnType === 'straight' ? null : slot;
@@ -280,7 +297,11 @@ export function buildJunctionTurnGuide(junction, inLeg, outLeg, laneSlot = 0) {
       preferredLaneIdx = best;
     }
   } else if (inLpd >= 2) {
-    preferredLaneIdx = turnType === 'left' ? 0 : turnType === 'right' ? inLpd - 1 : null;
+    if (isHeavy && turnType === 'straight') {
+      preferredLaneIdx = slot === inLpd - 1 ? null : inLpd - 1;
+    } else {
+      preferredLaneIdx = turnType === 'left' ? 0 : turnType === 'right' ? inLpd - 1 : null;
+    }
   }
   const preferredLaneOff = preferredLaneIdx !== null ? pickLaneOff(inLeg, preferredLaneIdx) : null;
 
@@ -313,6 +334,7 @@ export function buildJunctionTurnGuide(junction, inLeg, outLeg, laneSlot = 0) {
       preferredLaneIdx,
       preferredLaneOff,
       allowedLaneIndices,
+      heavy: isHeavy,
     };
   }
 
@@ -429,6 +451,7 @@ export function buildJunctionTurnGuide(junction, inLeg, outLeg, laneSlot = 0) {
     preferredLaneIdx,
     preferredLaneOff,
     allowedLaneIndices,
+    heavy: isHeavy,
   };
 }
 
@@ -506,14 +529,16 @@ export class JunctionGuideResolver {
     this.cache = cache;
   }
 
-  getGuide(jIdx, inLegIdx, outLegIdx, laneSlot) {
-    const key = `${jIdx}:${inLegIdx}:${outLegIdx}:${laneSlot}`;
+  getGuide(jIdx, inLegIdx, outLegIdx, laneSlot, opts = {}) {
+    const heavy = resolveGuideHeavy(opts);
+    const key = `${jIdx}:${inLegIdx}:${outLegIdx}:${laneSlot}:${heavy ? 'H' : 'N'}`;
     let g = this.cache.get(key);
     if (!g) {
       const j = this.junctions[jIdx];
-      g = buildJunctionTurnGuide(j, j.legs[inLegIdx], j.legs[outLegIdx], laneSlot);
+      g = buildJunctionTurnGuide(j, j.legs[inLegIdx], j.legs[outLegIdx], laneSlot, { heavy });
       g.inLegIdx = inLegIdx;
       g.outLegIdx = outLegIdx;
+      g.heavy = heavy;
       this.cache.set(key, g);
     }
     return g;
@@ -544,6 +569,8 @@ export class JunctionGuideResolver {
       opts.committedLaneIdx !== undefined && opts.committedLaneIdx !== null
         ? opts.committedLaneIdx
         : null;
+    const guideIsHeavy =
+      opts.heavy !== undefined ? Boolean(opts.heavy) : isHeavyVehicle(vehicle);
 
     const vehLevel = vehicle.level || 0;
     // Maintain locked guide while traversing intersection, unlock cleanly once past exit mouth
@@ -575,12 +602,15 @@ export class JunctionGuideResolver {
               committedLaneIdx !== null
                 ? clamp(committedLaneIdx, 0, lpd - 1)
                 : this.pickLaneIndex(j, inLeg, vehicle);
-            if (slot !== prevState.guide.laneSlot) {
+            const heavyChanged = Boolean(prevState.guide.heavy) !== guideIsHeavy;
+            if (slot !== prevState.guide.laneSlot || heavyChanged) {
               return {
                 junctionIdx: prevState.junctionIdx,
                 inLegIdx: prevState.inLegIdx,
                 outLegIdx: prevState.outLegIdx,
-                guide: this.getGuide(prevState.junctionIdx, prevState.inLegIdx, prevState.outLegIdx, slot),
+                guide: this.getGuide(prevState.junctionIdx, prevState.inLegIdx, prevState.outLegIdx, slot, {
+                  heavy: guideIsHeavy,
+                }),
               };
             }
           }
@@ -695,7 +725,7 @@ export class JunctionGuideResolver {
       committedLaneIdx !== null
         ? clamp(committedLaneIdx, 0, lpd - 1)
         : this.pickLaneIndex(j, inLeg, vehicle);
-    const guide = this.getGuide(bestJ, bestIn, bestOut, slot);
+    const guide = this.getGuide(bestJ, bestIn, bestOut, slot, { heavy: guideIsHeavy });
     if (bestUsedFallback && queryTurnGuide(guide, vehicle.x, vehicle.y, qOut).dist >= 3.6) {
       return null;
     }

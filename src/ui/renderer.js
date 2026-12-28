@@ -1,6 +1,7 @@
 import { computeDsfGridForRender } from '../ai/dsf.js';
-import { ROAD_CLASS, ROAD_CLASS_META } from '../core/presets.js';
+import { ROAD_CLASS, ROAD_CLASS_META, getVehicleType } from '../core/presets.js';
 import { getLegLaneTurns } from '../map/junctionGuides.js';
+import * as mathGeo from '../core/math.js';
 
 export class SimulationRenderer {
   constructor(canvas) {
@@ -2266,68 +2267,148 @@ export class SimulationRenderer {
     }
   }
 
-  drawVehicle(ctx, v, simTime, isStalled = false, alpha = 1.0, fastMode = false) {
-    const hl = v.length * 0.5;
+  resolveVehicleType(v) {
+    let key = v ? (v.vehicleType ?? (v.vehicleParams && v.vehicleParams.key)) : null;
+    if (key === undefined || key === null) {
+      key = v && v.vehicleTypeId !== undefined && v.vehicleTypeId !== null ? v.vehicleTypeId : 'car';
+    }
+    let spec = null;
+    try {
+      spec = getVehicleType(key);
+    } catch {
+      spec = null;
+    }
+    if (!spec) {
+      try {
+        spec = getVehicleType('car');
+      } catch {
+        spec = null;
+      }
+    }
+    return spec || {
+      key: 'car',
+      label: '小轿车',
+      typeId: 0,
+      length: v ? v.length : 4.4,
+      width: v ? v.width : 1.9,
+      wheelbase: 2.7,
+      trailer: null,
+    };
+  }
+
+  getTrailerRenderPose(v, spec) {
+    if (!spec || !spec.trailer) return null;
+    if (v.hasTrailer === false) return null;
+    const tSpec = spec.trailer;
+    const tLen = tSpec.length || 5.0;
+    const tWidth = tSpec.width || 2.3;
+    let pose = null;
+    if (typeof v.getTrailerPose === 'function') {
+      try {
+        pose = v.getTrailerPose();
+      } catch {
+        pose = null;
+      }
+    }
+    if ((!pose || pose.x === undefined || pose.y === undefined) && typeof mathGeo.getTrailerPose === 'function') {
+      try {
+        pose = mathGeo.getTrailerPose(v);
+      } catch {
+        pose = null;
+      }
+    }
+    let tx;
+    let ty;
+    let tTheta;
+    let hitch = null;
+    const vTheta = v.theta || 0;
+    if (typeof v.getHitchPoint === 'function') {
+      try {
+        hitch = v.getHitchPoint();
+      } catch {
+        hitch = null;
+      }
+    }
+    if (pose && pose.x !== undefined && pose.y !== undefined) {
+      tx = pose.x;
+      ty = pose.y;
+      tTheta = pose.theta !== undefined ? pose.theta : (v.trailerTheta !== undefined ? v.trailerTheta : vTheta);
+    } else {
+      const hitchOffset =
+        spec.hitchOffset !== undefined
+          ? spec.hitchOffset
+          : tSpec.hitchOffset !== undefined
+            ? tSpec.hitchOffset
+            : spec.key === 'semi_truck'
+              ? -(v.length * 0.5 - 0.95)
+              : -(v.length * 0.5 - 0.35);
+      const hx = hitch ? hitch.x : v.x + hitchOffset * Math.cos(vTheta);
+      const hy = hitch ? hitch.y : v.y + hitchOffset * Math.sin(vTheta);
+      if (!hitch) hitch = { x: hx, y: hy };
+      tTheta = v.trailerTheta !== undefined ? v.trailerTheta : vTheta;
+      const centerOff =
+        spec.trailerCenterOffset !== undefined
+          ? spec.trailerCenterOffset
+          : tSpec.trailerCenterOffset !== undefined
+            ? tSpec.trailerCenterOffset
+            : Math.max(0.6, tLen * 0.5 - (spec.key === 'semi_truck' ? 0.9 : 0.1));
+      tx = hx - centerOff * Math.cos(tTheta);
+      ty = hy - centerOff * Math.sin(tTheta);
+    }
+    return {
+      x: tx,
+      y: ty,
+      theta: tTheta,
+      length: (pose && pose.length) || tLen,
+      width: (pose && pose.width) || tWidth,
+      hitch,
+    };
+  }
+
+  drawVehicleWheels(ctx, v, layout = {}) {
     const hw = v.width * 0.5;
-    const vz = v.z !== undefined ? v.z : (v.level || 0);
-    const elevScale = vz > 0.05 ? 1 + 0.055 * vz : 1.0;
-
-    ctx.save();
-    ctx.globalAlpha = alpha;
-    ctx.translate(v.x, v.y);
-    ctx.rotate(v.theta);
-    if (elevScale > 1.001) ctx.scale(elevScale, elevScale);
-
-    ctx.fillStyle = vz > 0.25 ? 'rgba(2, 6, 23, 0.58)' : 'rgba(2, 6, 23, 0.5)';
-    this.roundRect(ctx, -hl + 0.25 + vz * 0.35, -hw + 0.3 + vz * 0.45, v.length, v.width, 0.55);
-    ctx.fill();
-
-    // Turning front wheels
-    const wheelLen = 0.78;
-    const wheelW = 0.28;
-    const rearX = -hl + 0.85;
-    const frontX = hl - 0.85;
+    const wheelLen = layout.wheelLen || 0.78;
+    const wheelW = layout.wheelW || 0.28;
     const wheelY = hw + 0.04;
+    const rearXs = layout.rearXs || [layout.rearX !== undefined ? layout.rearX : -v.length * 0.5 + 0.85];
+    const frontXs = layout.frontXs || [layout.frontX !== undefined ? layout.frontX : v.length * 0.5 - 0.85];
     ctx.fillStyle = '#0f172a';
-    ctx.fillRect(rearX - wheelLen * 0.5, -wheelY - wheelW * 0.5, wheelLen, wheelW);
-    ctx.fillRect(rearX - wheelLen * 0.5, wheelY - wheelW * 0.5, wheelLen, wheelW);
-    for (const side of [-1, 1]) {
-      ctx.save();
-      ctx.translate(frontX, side * wheelY);
-      ctx.rotate(v.delta || 0);
-      ctx.fillRect(-wheelLen * 0.5, -wheelW * 0.5, wheelLen, wheelW);
-      ctx.restore();
+    for (const rx of rearXs) {
+      ctx.fillRect(rx - wheelLen * 0.5, -wheelY - wheelW * 0.5, wheelLen, wheelW);
+      ctx.fillRect(rx - wheelLen * 0.5, wheelY - wheelW * 0.5, wheelLen, wheelW);
     }
-
-    // Car body
-    ctx.fillStyle = v.isEgo ? '#0ea5e9' : isStalled ? '#d97706' : v.color;
-    ctx.strokeStyle = v.isEgo ? '#e0f2fe' : isStalled ? '#fef3c7' : '#0f172a';
-    ctx.lineWidth = v.isEgo ? 0.24 : 0.16;
-    this.roundRect(ctx, -hl, -hw, v.length, v.width, 0.52);
-    ctx.fill();
-    ctx.stroke();
-
-    // Cabin / windshield
-    ctx.fillStyle = v.isEgo ? '#0c4a6e' : 'rgba(15, 23, 42, 0.74)';
-    this.roundRect(ctx, -hl + 0.85, -hw + 0.28, v.length - 1.85, v.width - 0.56, 0.34);
-    ctx.fill();
-    ctx.fillStyle = v.isEgo ? '#38bdf8' : isStalled ? '#f59e0b' : 'rgba(226, 232, 240, 0.32)';
-    this.roundRect(ctx, -hl + 1.45, -hw + 0.42, v.length - 3.1, v.width - 0.84, 0.2);
-    ctx.fill();
-
-    if (v.isEgo) {
-      const grad = ctx.createLinearGradient(hl, 0, hl + 9.0, 0);
-      grad.addColorStop(0, 'rgba(224, 242, 254, 0.32)');
-      grad.addColorStop(1, 'rgba(224, 242, 254, 0)');
-      ctx.fillStyle = grad;
-      ctx.beginPath();
-      ctx.moveTo(hl, -hw + 0.2);
-      ctx.lineTo(hl + 9.0, -hw - 2.3);
-      ctx.lineTo(hl + 9.0, hw + 2.3);
-      ctx.lineTo(hl, hw - 0.2);
-      ctx.closePath();
-      ctx.fill();
+    for (const fx of frontXs) {
+      for (const side of [-1, 1]) {
+        ctx.save();
+        ctx.translate(fx, side * wheelY);
+        ctx.rotate(v.delta || 0);
+        ctx.fillRect(-wheelLen * 0.5, -wheelW * 0.5, wheelLen, wheelW);
+        ctx.restore();
+      }
     }
+  }
+
+  drawVehicleShadow(ctx, v, vz) {
+    ctx.fillStyle = vz > 0.25 ? 'rgba(2, 6, 23, 0.58)' : 'rgba(2, 6, 23, 0.5)';
+    this.roundRect(ctx, -v.length * 0.5 + 0.25 + vz * 0.35, -v.width * 0.5 + 0.3 + vz * 0.45, v.length, v.width, 0.55);
+    ctx.fill();
+  }
+
+  drawEgoHeadlightBeam(ctx, hl, hw) {
+    const grad = ctx.createLinearGradient(hl, 0, hl + 9.0, 0);
+    grad.addColorStop(0, 'rgba(224, 242, 254, 0.32)');
+    grad.addColorStop(1, 'rgba(224, 242, 254, 0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.moveTo(hl, -hw + 0.2);
+    ctx.lineTo(hl + 9.0, -hw - 2.3);
+    ctx.lineTo(hl + 9.0, hw + 2.3);
+    ctx.lineTo(hl, hw - 0.2);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  drawVehicleLights(ctx, v, simTime, isStalled, fastMode, hl, hw) {
     ctx.fillStyle = '#fef9c3';
     ctx.fillRect(hl - 0.16, -hw + 0.25, 0.18, 0.36);
     ctx.fillRect(hl - 0.16, hw - 0.61, 0.18, 0.36);
@@ -2368,6 +2449,555 @@ export class SimulationRenderer {
       ctx.arc(-hl + 0.1, sy, 0.2, 0, Math.PI * 2);
       ctx.fill();
     }
+  }
+
+  drawCarBody(ctx, v, simTime, isStalled, fastMode, fill, stroke) {
+    const hl = v.length * 0.5;
+    const hw = v.width * 0.5;
+    this.drawVehicleWheels(ctx, v, { rearX: -hl + 0.85, frontX: hl - 0.85, wheelLen: 0.78, wheelW: 0.28 });
+
+    ctx.fillStyle = fill;
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = v.isEgo ? 0.24 : 0.16;
+    this.roundRect(ctx, -hl, -hw, v.length, v.width, 0.52);
+    ctx.fill();
+    ctx.stroke();
+
+    // Cabin / windshield
+    ctx.fillStyle = v.isEgo ? '#0c4a6e' : 'rgba(15, 23, 42, 0.74)';
+    this.roundRect(ctx, -hl + 0.85, -hw + 0.28, v.length - 1.85, v.width - 0.56, 0.34);
+    ctx.fill();
+    ctx.fillStyle = v.isEgo ? '#38bdf8' : isStalled ? '#f59e0b' : 'rgba(226, 232, 240, 0.32)';
+    this.roundRect(ctx, -hl + 1.45, -hw + 0.42, v.length - 3.1, v.width - 0.84, 0.2);
+    ctx.fill();
+
+    if (v.isEgo) this.drawEgoHeadlightBeam(ctx, hl, hw);
+  }
+
+  drawVanBody(ctx, v, simTime, isStalled, fastMode, fill, stroke) {
+    const hl = v.length * 0.5;
+    const hw = v.width * 0.5;
+    this.drawVehicleWheels(ctx, v, {
+      rearXs: [-hl + 1.05],
+      frontXs: [hl - 1.05],
+      wheelLen: 0.8,
+      wheelW: 0.3,
+    });
+
+    ctx.fillStyle = fill;
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = v.isEgo ? 0.24 : 0.16;
+    this.roundRect(ctx, -hl, -hw, v.length, v.width, 0.4);
+    ctx.fill();
+    ctx.stroke();
+
+    // Box cargo roof panel with ribs
+    const cargoX0 = -hl + 0.3;
+    const cargoX1 = hl - 1.3;
+    ctx.fillStyle = v.isEgo ? '#075985' : 'rgba(15, 23, 42, 0.22)';
+    this.roundRect(ctx, cargoX0, -hw + 0.24, cargoX1 - cargoX0, v.width - 0.48, 0.22);
+    ctx.fill();
+    if (!fastMode) {
+      ctx.strokeStyle = v.isEgo ? 'rgba(186, 230, 253, 0.32)' : 'rgba(226, 232, 240, 0.22)';
+      ctx.lineWidth = 0.11;
+      for (let x = cargoX0 + 0.62; x < cargoX1 - 0.2; x += 0.58) {
+        ctx.beginPath();
+        ctx.moveTo(x, -hw + 0.34);
+        ctx.lineTo(x, hw - 0.34);
+        ctx.stroke();
+      }
+    }
+
+    // Short hood windshield + side cab windows
+    ctx.fillStyle = v.isEgo ? '#38bdf8' : isStalled ? '#f59e0b' : 'rgba(226, 232, 240, 0.34)';
+    this.roundRect(ctx, hl - 1.12, -hw + 0.36, 0.62, v.width - 0.72, 0.18);
+    ctx.fill();
+    ctx.fillStyle = v.isEgo ? '#0c4a6e' : 'rgba(15, 23, 42, 0.62)';
+    this.roundRect(ctx, hl - 0.46, -hw + 0.16, 0.58, 0.34, 0.1);
+    ctx.fill();
+    this.roundRect(ctx, hl - 0.46, hw - 0.5, 0.58, 0.34, 0.1);
+    ctx.fill();
+
+    if (!fastMode) {
+      // Rear roll-up door seam
+      ctx.strokeStyle = 'rgba(15, 23, 42, 0.45)';
+      ctx.lineWidth = 0.09;
+      ctx.beginPath();
+      ctx.moveTo(-hl + 0.52, -hw + 0.18);
+      ctx.lineTo(-hl + 0.52, hw - 0.18);
+      ctx.stroke();
+    }
+    if (v.isEgo) this.drawEgoHeadlightBeam(ctx, hl, hw);
+  }
+
+  drawBusBody(ctx, v, simTime, isStalled, fastMode, fill, stroke) {
+    const hl = v.length * 0.5;
+    const hw = v.width * 0.5;
+    this.drawVehicleWheels(ctx, v, {
+      rearXs: [hl - v.wheelbase - 0.85],
+      frontXs: [hl - 0.95],
+      wheelLen: 0.9,
+      wheelW: 0.32,
+    });
+
+    ctx.fillStyle = fill;
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = v.isEgo ? 0.24 : 0.16;
+    this.roundRect(ctx, -hl, -hw, v.length, v.width, 0.72);
+    ctx.fill();
+    ctx.stroke();
+
+    // Panoramic windshield
+    ctx.fillStyle = v.isEgo ? '#38bdf8' : isStalled ? '#f59e0b' : 'rgba(226, 232, 240, 0.38)';
+    this.roundRect(ctx, hl - 0.6, -hw + 0.24, 0.42, v.width - 0.48, 0.16);
+    ctx.fill();
+
+    // Continuous side window bands
+    const bandX = -hl + 0.85;
+    const bandW = v.length - 1.85;
+    ctx.fillStyle = v.isEgo ? '#0c4a6e' : 'rgba(15, 23, 42, 0.72)';
+    this.roundRect(ctx, bandX, -hw + 0.15, bandW, 0.34, 0.14);
+    ctx.fill();
+    this.roundRect(ctx, bandX, hw - 0.49, bandW, 0.34, 0.14);
+    ctx.fill();
+    if (!fastMode) {
+      ctx.strokeStyle = 'rgba(226, 232, 240, 0.28)';
+      ctx.lineWidth = 0.09;
+      for (let x = bandX + 1.05; x < bandX + bandW - 0.3; x += 1.05) {
+        ctx.beginPath();
+        ctx.moveTo(x, -hw + 0.2);
+        ctx.lineTo(x, -hw + 0.44);
+        ctx.moveTo(x, hw - 0.44);
+        ctx.lineTo(x, hw - 0.2);
+        ctx.stroke();
+      }
+    }
+
+    // Destination board + roof twin AC units
+    ctx.fillStyle = '#fbbf24';
+    ctx.fillRect(hl - 0.28, -hw + 0.58, 0.14, v.width - 1.16);
+    if (!fastMode) {
+      ctx.fillStyle = v.isEgo ? '#e0f2fe' : 'rgba(226, 232, 240, 0.55)';
+      this.roundRect(ctx, -hl + 1.4, -0.5, 1.9, 1.0, 0.24);
+      ctx.fill();
+      this.roundRect(ctx, -hl + 3.7, -0.5, 1.9, 1.0, 0.24);
+      ctx.fill();
+    }
+    if (v.isEgo) this.drawEgoHeadlightBeam(ctx, hl, hw);
+  }
+
+  drawTrailerTailLights(ctx, v, simTime, isStalled, fastMode, hl, hw, { linkedSignal = false } = {}) {
+    const braking = !isStalled && v.a < -0.55;
+    ctx.fillStyle = braking ? '#ff2d55' : 'rgba(185, 28, 28, 0.6)';
+    if (braking && !fastMode) {
+      ctx.shadowColor = '#ff2d55';
+      ctx.shadowBlur = 5;
+    }
+    ctx.fillRect(-hl - 0.04, -hw + 0.2, 0.2, 0.42);
+    ctx.fillRect(-hl - 0.04, hw - 0.62, 0.2, 0.42);
+    if (braking && !fastMode) ctx.shadowBlur = 0;
+    if (linkedSignal && !isStalled && v.turnSignal !== 0 && Math.floor(simTime * 3.5) % 2 === 0) {
+      const sy = v.turnSignal < 0 ? -hw + 0.12 : hw - 0.12;
+      ctx.fillStyle = '#fbbf24';
+      ctx.beginPath();
+      ctx.arc(-hl + 0.12, sy, 0.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  drawArticulatedRearBody(ctx, v, tp, simTime, isStalled, fastMode, fill, stroke) {
+    const hl = tp.length * 0.5;
+    const hw = tp.width * 0.5;
+    this.drawVehicleWheels(ctx, { width: tp.width, length: tp.length, delta: 0, isEgo: v.isEgo }, {
+      rearXs: [-hl + 1.0],
+      frontXs: [],
+      wheelLen: 0.86,
+      wheelW: 0.3,
+    });
+
+    ctx.fillStyle = fill;
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = v.isEgo ? 0.24 : 0.16;
+    this.roundRect(ctx, -hl, -hw, tp.length, tp.width, 0.5);
+    ctx.fill();
+    ctx.stroke();
+
+    // Side window bands
+    ctx.fillStyle = v.isEgo ? '#0c4a6e' : 'rgba(15, 23, 42, 0.72)';
+    this.roundRect(ctx, -hl + 0.55, -hw + 0.15, tp.length - 1.0, 0.32, 0.13);
+    ctx.fill();
+    this.roundRect(ctx, -hl + 0.55, hw - 0.47, tp.length - 1.0, 0.32, 0.13);
+    ctx.fill();
+    if (!fastMode) {
+      ctx.strokeStyle = 'rgba(226, 232, 240, 0.28)';
+      ctx.lineWidth = 0.09;
+      for (let x = -hl + 1.45; x < hl - 0.5; x += 1.0) {
+        ctx.beginPath();
+        ctx.moveTo(x, -hw + 0.2);
+        ctx.lineTo(x, -hw + 0.42);
+        ctx.moveTo(x, hw - 0.42);
+        ctx.lineTo(x, hw - 0.2);
+        ctx.stroke();
+      }
+      ctx.fillStyle = v.isEgo ? '#e0f2fe' : 'rgba(226, 232, 240, 0.55)';
+      this.roundRect(ctx, -1.2, -0.45, 1.8, 0.9, 0.22);
+      ctx.fill();
+    }
+    this.drawTrailerTailLights(ctx, v, simTime, isStalled, fastMode, hl, hw, { linkedSignal: false });
+  }
+
+  drawSemiTrailerBody(ctx, v, tp, simTime, isStalled, fastMode, fill, stroke) {
+    const hl = tp.length * 0.5;
+    const hw = tp.width * 0.5;
+    this.drawVehicleWheels(ctx, { width: tp.width, length: tp.length, delta: 0, isEgo: v.isEgo }, {
+      rearXs: [-hl + 1.15, -hl + 2.35],
+      frontXs: [],
+      wheelLen: 0.86,
+      wheelW: 0.3,
+    });
+
+    // Container body
+    ctx.fillStyle = fill;
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = v.isEgo ? 0.24 : 0.16;
+    this.roundRect(ctx, -hl, -hw, tp.length, tp.width, 0.22);
+    ctx.fill();
+    ctx.stroke();
+
+    // Roof corrugation ribs
+    if (!fastMode) {
+      ctx.strokeStyle = v.isEgo ? 'rgba(224, 242, 254, 0.3)' : 'rgba(15, 23, 42, 0.32)';
+      ctx.lineWidth = 0.1;
+      for (let x = -hl + 0.55; x < hl - 0.45; x += 0.58) {
+        ctx.beginPath();
+        ctx.moveTo(x, -hw + 0.28);
+        ctx.lineTo(x, hw - 0.28);
+        ctx.stroke();
+      }
+      ctx.strokeStyle = 'rgba(226, 232, 240, 0.2)';
+      this.roundRect(ctx, -hl + 0.35, -hw + 0.24, tp.length - 0.7, tp.width - 0.48, 0.12);
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = v.isEgo ? 'rgba(7, 89, 133, 0.6)' : 'rgba(15, 23, 42, 0.22)';
+      this.roundRect(ctx, -hl + 0.5, -hw + 0.3, tp.length - 1.0, tp.width - 0.6, 0.1);
+      ctx.fill();
+    }
+
+    // Rear red/white reflective strip + bumper
+    if (!fastMode) {
+      const stripX = -hl + 0.08;
+      const y0 = -hw + 0.24;
+      const span = tp.width - 0.48;
+      const seg = span / 8;
+      for (let i = 0; i < 8; i++) {
+        ctx.fillStyle = i % 2 === 0 ? '#f8fafc' : '#ef4444';
+        ctx.fillRect(stripX, y0 + i * seg + 0.03, 0.15, seg - 0.06);
+      }
+    } else {
+      ctx.fillStyle = '#ef4444';
+      ctx.fillRect(-hl + 0.06, -hw + 0.3, 0.15, tp.width * 0.5 - 0.3);
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillRect(-hl + 0.06, 0.02, 0.15, tp.width * 0.5 - 0.32);
+    }
+    ctx.fillStyle = '#1e293b';
+    ctx.fillRect(-hl + 0.02, -hw + 0.16, 0.16, tp.width - 0.32);
+
+    this.drawTrailerTailLights(ctx, v, simTime, isStalled, fastMode, hl, hw, { linkedSignal: true });
+  }
+
+  drawArticulatedFrontBody(ctx, v, simTime, isStalled, fastMode, fill, stroke) {
+    const hl = v.length * 0.5;
+    const hw = v.width * 0.5;
+    this.drawVehicleWheels(ctx, v, {
+      rearXs: [-hl + 1.15],
+      frontXs: [hl - 1.3],
+      wheelLen: 0.88,
+      wheelW: 0.32,
+    });
+
+    ctx.fillStyle = fill;
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = v.isEgo ? 0.24 : 0.16;
+    this.roundRect(ctx, -hl, -hw, v.length, v.width, 0.62);
+    ctx.fill();
+    ctx.stroke();
+
+    // Panoramic windshield
+    ctx.fillStyle = v.isEgo ? '#38bdf8' : isStalled ? '#f59e0b' : 'rgba(226, 232, 240, 0.38)';
+    this.roundRect(ctx, hl - 0.58, -hw + 0.24, 0.42, v.width - 0.48, 0.16);
+    ctx.fill();
+    // Side windows
+    ctx.fillStyle = v.isEgo ? '#0c4a6e' : 'rgba(15, 23, 42, 0.72)';
+    this.roundRect(ctx, -hl + 0.7, -hw + 0.15, v.length - 1.55, 0.32, 0.13);
+    ctx.fill();
+    this.roundRect(ctx, -hl + 0.7, hw - 0.47, v.length - 1.55, 0.32, 0.13);
+    ctx.fill();
+    if (!fastMode) {
+      ctx.strokeStyle = 'rgba(226, 232, 240, 0.28)';
+      ctx.lineWidth = 0.09;
+      for (let x = -hl + 1.6; x < hl - 0.95; x += 1.0) {
+        ctx.beginPath();
+        ctx.moveTo(x, -hw + 0.2);
+        ctx.lineTo(x, -hw + 0.42);
+        ctx.moveTo(x, hw - 0.42);
+        ctx.lineTo(x, hw - 0.2);
+        ctx.stroke();
+      }
+      ctx.fillStyle = v.isEgo ? '#e0f2fe' : 'rgba(226, 232, 240, 0.55)';
+      this.roundRect(ctx, -1.1, -0.45, 1.8, 0.9, 0.22);
+      ctx.fill();
+    }
+    ctx.fillStyle = '#fbbf24';
+    ctx.fillRect(hl - 0.26, -hw + 0.58, 0.14, v.width - 1.16);
+    if (v.isEgo) this.drawEgoHeadlightBeam(ctx, hl, hw);
+  }
+
+  drawSemiTractorBody(ctx, v, simTime, isStalled, fastMode, fill, stroke) {
+    const hl = v.length * 0.5;
+    const hw = v.width * 0.5;
+    this.drawVehicleWheels(ctx, v, {
+      rearXs: [-hl + 1.15, -hl + 2.05],
+      frontXs: [hl - 1.0],
+      wheelLen: 0.82,
+      wheelW: 0.3,
+    });
+
+    // Chassis rear deck
+    ctx.fillStyle = '#1e293b';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 0.12;
+    this.roundRect(ctx, -hl + 0.1, -hw + 0.42, 2.35, v.width - 0.84, 0.18);
+    ctx.fill();
+    ctx.stroke();
+
+    // High-roof cab
+    ctx.fillStyle = fill;
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = v.isEgo ? 0.24 : 0.16;
+    const cabX0 = -0.35;
+    this.roundRect(ctx, cabX0, -hw, hl - cabX0, v.width, 0.42);
+    ctx.fill();
+    ctx.stroke();
+
+    // Windshield + side cab windows
+    ctx.fillStyle = v.isEgo ? '#38bdf8' : isStalled ? '#f59e0b' : 'rgba(226, 232, 240, 0.38)';
+    this.roundRect(ctx, hl - 0.72, -hw + 0.28, 0.44, v.width - 0.56, 0.14);
+    ctx.fill();
+    ctx.fillStyle = v.isEgo ? '#0c4a6e' : 'rgba(15, 23, 42, 0.72)';
+    this.roundRect(ctx, cabX0 + 0.45, -hw + 0.2, 0.95, 0.34, 0.1);
+    ctx.fill();
+    this.roundRect(ctx, cabX0 + 0.45, hw - 0.54, 0.95, 0.34, 0.1);
+    ctx.fill();
+
+    // Roof deflector + marker lights
+    if (!fastMode) {
+      ctx.fillStyle = v.isEgo ? '#075985' : 'rgba(15, 23, 42, 0.24)';
+      this.roundRect(ctx, cabX0 + 0.3, -hw + 0.36, hl - cabX0 - 1.15, v.width - 0.72, 0.2);
+      ctx.fill();
+      ctx.fillStyle = '#fbbf24';
+      for (const my of [-0.7, 0, 0.7]) {
+        ctx.beginPath();
+        ctx.arc(hl - 0.78, my, 0.11, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // Fifth-wheel saddle near rear axle
+    const hitchX = -(v.length * 0.5 - 0.95);
+    ctx.fillStyle = '#020617';
+    ctx.strokeStyle = '#64748b';
+    ctx.lineWidth = 0.14;
+    ctx.beginPath();
+    ctx.ellipse(hitchX, 0, 0.62, 0.46, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    if (v.isEgo) this.drawEgoHeadlightBeam(ctx, hl, hw);
+  }
+
+  drawArticulationJoint(ctx, v, tp, simTime, spec, fastMode, vz) {
+    const typeKey = spec.key;
+    const vTheta = v.theta || 0;
+    const hitch =
+      (tp && tp.hitch) ||
+      (typeof v.getHitchPoint === 'function'
+        ? (() => {
+            try {
+              return v.getHitchPoint();
+            } catch {
+              return null;
+            }
+          })()
+        : null) ||
+      (() => {
+        const off =
+          spec.hitchOffset !== undefined
+            ? spec.hitchOffset
+            : typeKey === 'semi_truck'
+              ? -(v.length * 0.5 - 0.95)
+              : -(v.length * 0.5 - 0.35);
+        return { x: v.x + off * Math.cos(vTheta), y: v.y + off * Math.sin(vTheta) };
+      })();
+
+    if (typeKey === 'semi_truck') {
+      const tTheta = tp ? tp.theta : vTheta;
+      const frontX = tp ? tp.x + tp.length * 0.5 * Math.cos(tTheta) : hitch.x;
+      const frontY = tp ? tp.y + tp.length * 0.5 * Math.sin(tTheta) : hitch.y;
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 0.58;
+      ctx.beginPath();
+      ctx.moveTo(hitch.x, hitch.y);
+      ctx.lineTo(frontX, frontY);
+      ctx.stroke();
+      ctx.strokeStyle = '#64748b';
+      ctx.lineWidth = 0.2;
+      ctx.beginPath();
+      ctx.moveTo(hitch.x, hitch.y);
+      ctx.lineTo(frontX, frontY);
+      ctx.stroke();
+      // Kingpin cap
+      ctx.fillStyle = '#020617';
+      ctx.strokeStyle = '#94a3b8';
+      ctx.lineWidth = 0.14;
+      ctx.beginPath();
+      ctx.arc(hitch.x, hitch.y, 0.46, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#cbd5e1';
+      ctx.beginPath();
+      ctx.arc(hitch.x, hitch.y, 0.16, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+      return;
+    }
+
+    // Articulated bus accordion bellows between front section tail and rear section front
+    if (!tp) return;
+    const tTheta = tp.theta;
+    const backX = v.x - (v.length * 0.5 - 0.16) * Math.cos(vTheta);
+    const backY = v.y - (v.length * 0.5 - 0.16) * Math.sin(vTheta);
+    const frontX = tp.x + (tp.length * 0.5 - 0.12) * Math.cos(tTheta);
+    const frontY = tp.y + (tp.length * 0.5 - 0.12) * Math.sin(tTheta);
+    const halfW = Math.max(0.6, Math.min(v.width, tp.width) * 0.5 - 0.2);
+    const vnX = -Math.sin(vTheta);
+    const vnY = Math.cos(vTheta);
+    const tnX = -Math.sin(tTheta);
+    const tnY = Math.cos(tTheta);
+
+    ctx.save();
+    ctx.fillStyle = '#1e293b';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 0.16;
+    ctx.beginPath();
+    ctx.moveTo(backX + vnX * halfW, backY + vnY * halfW);
+    ctx.lineTo(backX - vnX * halfW, backY - vnY * halfW);
+    ctx.lineTo(frontX - tnX * halfW, frontY - tnY * halfW);
+    ctx.lineTo(frontX + tnX * halfW, frontY + tnY * halfW);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    if (!fastMode) {
+      const pleats = 5;
+      for (let i = 1; i < pleats; i++) {
+        const t = i / pleats;
+        const ax = backX + (frontX - backX) * t;
+        const ay = backY + (frontY - backY) * t;
+        const nx = vnX + (tnX - vnX) * t;
+        const ny = vnY + (tnY - vnY) * t;
+        const nLen = Math.hypot(nx, ny) || 1;
+        const ux = (nx / nLen) * halfW * 0.94;
+        const uy = (ny / nLen) * halfW * 0.94;
+        ctx.strokeStyle = i % 2 === 0 ? '#475569' : '#334155';
+        ctx.lineWidth = 0.17;
+        ctx.beginPath();
+        ctx.moveTo(ax + ux, ay + uy);
+        ctx.lineTo(ax - ux, ay - uy);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
+  drawArticulatedVehicle(ctx, v, simTime, isStalled, alpha, fastMode, spec) {
+    const tp = this.getTrailerRenderPose(v, spec);
+    const vz = v.z !== undefined ? v.z : (v.level || 0);
+    const elevScale = vz > 0.05 ? 1 + 0.055 * vz : 1.0;
+    const bodyFill = v.isEgo ? '#0ea5e9' : isStalled ? '#d97706' : v.color;
+    const bodyStroke = v.isEgo ? '#e0f2fe' : isStalled ? '#fef3c7' : '#0f172a';
+    const typeKey = spec.key;
+
+    ctx.save();
+    ctx.globalAlpha = alpha;
+
+    // Trailer first (underneath junction/tractor)
+    if (tp) {
+      ctx.save();
+      ctx.translate(tp.x, tp.y);
+      ctx.rotate(tp.theta);
+      if (elevScale > 1.001) ctx.scale(elevScale, elevScale);
+      ctx.fillStyle = vz > 0.25 ? 'rgba(2, 6, 23, 0.58)' : 'rgba(2, 6, 23, 0.5)';
+      this.roundRect(ctx, -tp.length * 0.5 + 0.25 + vz * 0.35, -tp.width * 0.5 + 0.3 + vz * 0.45, tp.length, tp.width, 0.55);
+      ctx.fill();
+      if (typeKey === 'semi_truck') {
+        this.drawSemiTrailerBody(ctx, v, tp, simTime, isStalled, fastMode, bodyFill, bodyStroke);
+      } else {
+        this.drawArticulatedRearBody(ctx, v, tp, simTime, isStalled, fastMode, bodyFill, bodyStroke);
+      }
+      ctx.restore();
+    }
+
+    this.drawArticulationJoint(ctx, v, tp, simTime, spec, fastMode, vz);
+
+    // Tractor
+    ctx.save();
+    ctx.translate(v.x, v.y);
+    ctx.rotate(v.theta);
+    if (elevScale > 1.001) ctx.scale(elevScale, elevScale);
+    ctx.fillStyle = vz > 0.25 ? 'rgba(2, 6, 23, 0.58)' : 'rgba(2, 6, 23, 0.5)';
+    this.roundRect(ctx, -v.length * 0.5 + 0.25 + vz * 0.35, -v.width * 0.5 + 0.3 + vz * 0.45, v.length, v.width, 0.55);
+    ctx.fill();
+    if (typeKey === 'semi_truck') {
+      this.drawSemiTractorBody(ctx, v, simTime, isStalled, fastMode, bodyFill, bodyStroke);
+    } else {
+      this.drawArticulatedFrontBody(ctx, v, simTime, isStalled, fastMode, bodyFill, bodyStroke);
+    }
+    this.drawVehicleLights(ctx, v, simTime, isStalled, fastMode, v.length * 0.5, v.width * 0.5);
+    ctx.restore();
+
+    ctx.restore();
+  }
+
+  drawVehicle(ctx, v, simTime, isStalled = false, alpha = 1.0, fastMode = false) {
+    const spec = this.resolveVehicleType(v);
+    if (spec && spec.trailer && v.hasTrailer !== false) {
+      this.drawArticulatedVehicle(ctx, v, simTime, isStalled, alpha, fastMode, spec);
+      return;
+    }
+    const typeKey = spec ? spec.key : 'car';
+    const hl = v.length * 0.5;
+    const hw = v.width * 0.5;
+    const vz = v.z !== undefined ? v.z : (v.level || 0);
+    const elevScale = vz > 0.05 ? 1 + 0.055 * vz : 1.0;
+    const bodyFill = v.isEgo ? '#0ea5e9' : isStalled ? '#d97706' : v.color;
+    const bodyStroke = v.isEgo ? '#e0f2fe' : isStalled ? '#fef3c7' : '#0f172a';
+
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.translate(v.x, v.y);
+    ctx.rotate(v.theta);
+    if (elevScale > 1.001) ctx.scale(elevScale, elevScale);
+
+    this.drawVehicleShadow(ctx, v, vz);
+    if (typeKey === 'van') {
+      this.drawVanBody(ctx, v, simTime, isStalled, fastMode, bodyFill, bodyStroke);
+    } else if (typeKey === 'bus') {
+      this.drawBusBody(ctx, v, simTime, isStalled, fastMode, bodyFill, bodyStroke);
+    } else {
+      this.drawCarBody(ctx, v, simTime, isStalled, fastMode, bodyFill, bodyStroke);
+    }
+    this.drawVehicleLights(ctx, v, simTime, isStalled, fastMode, hl, hw);
 
     ctx.restore();
   }

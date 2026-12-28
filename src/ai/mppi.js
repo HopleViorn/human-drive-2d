@@ -1,5 +1,5 @@
-import { clamp, createRng, randn, angleDiff } from '../core/math.js';
-import { VEHICLE_PARAMS, RULE_GEOMETRY } from '../core/presets.js';
+import { angleDiff, clamp, createRng, randn, sampleBodyWallClearance } from '../core/math.js';
+import { VEHICLE_PARAMS, RULE_GEOMETRY, vehicleStopLineBuffer } from '../core/presets.js';
 import { getLaneCenterOffset } from '../map/costmap.js';
 import {
   isPointInJunctionBox,
@@ -7,7 +7,21 @@ import {
   sampleTurnGuideAtS,
 } from '../map/junctionGuides.js';
 import { stepKinematics } from '../sim/vehicle.js';
-import { preparePredictedObstacles, evaluateDsfAtStep } from './dsf.js';
+import { cacheTrailerForecasts, preparePredictedObstacles, evaluateDsfAtStep } from './dsf.js';
+
+function getVehicleParams(ego) {
+  return (ego && ego.vehicleParams) || VEHICLE_PARAMS;
+}
+
+function getEgoLength(ego, vp) {
+  const raw = ego && ego.vehicleParams;
+  if (raw && raw.length !== undefined) return raw.length;
+  return (ego && ego.length) ?? (vp && vp.length) ?? VEHICLE_PARAMS.length;
+}
+
+function getStopLineBuffer(ego, vp) {
+  return vehicleStopLineBuffer({ length: getEgoLength(ego, vp) });
+}
 
 export class MPPIPlanner {
   constructor(seed = 2026, config = {}) {
@@ -69,7 +83,47 @@ export class MPPIPlanner {
       latAcc: 0,
       wheelbase: VEHICLE_PARAMS.wheelbase,
       level: 0,
+      trailerTheta: 0,
+      trailerYawRate: 0,
+      yawRate: 0,
+      vehicleParams: VEHICLE_PARAMS,
+      hasTrailer: false,
+      length: VEHICLE_PARAMS.length,
+      width: VEHICLE_PARAMS.width,
+      circleOffset: VEHICLE_PARAMS.circleOffset,
+      circleRadius: VEHICLE_PARAMS.circleRadius,
+      bodyCircleCount: 2,
+      circleCount: 2,
     };
+    this._egoParams = VEHICLE_PARAMS;
+    this._egoStopBuf = RULE_GEOMETRY.stopLineBuffer;
+    this._heavyKeepRight = false;
+  }
+
+  syncRolloutState(s, ego) {
+    const vp = getVehicleParams(ego);
+    s.x = ego.x;
+    s.y = ego.y;
+    s.theta = ego.theta;
+    s.v = ego.v;
+    s.delta = ego.delta;
+    s.a = ego.a;
+    s.prevA = ego.prevA;
+    s.wheelbase = ego.wheelbase ?? vp.wheelbase;
+    s.level = ego.level || 0;
+    s.vehicleParams = vp;
+    s.hasTrailer = ego.hasTrailer ?? Boolean(vp.trailer);
+    s.trailerTheta = ego.trailerTheta ?? ego.theta;
+    s.trailerYawRate = ego.trailerYawRate ?? 0;
+    s.yawRate = ego.yawRate ?? 0;
+    s.length = ego.length ?? vp.length;
+    s.width = ego.width ?? vp.width;
+    s.circleOffset = ego.circleOffset ?? vp.circleOffset;
+    s.circleRadius = ego.circleRadius ?? vp.circleRadius;
+    const trailerCount = s.hasTrailer ? vp.trailer?.circleCount ?? 0 : 0;
+    s.bodyCircleCount = ego.bodyCircleCount ?? vp.bodyCircleCount ?? Math.max(1, (ego.circleCount ?? 2 + trailerCount) - trailerCount);
+    s.circleCount = s.bodyCircleCount + trailerCount;
+    return vp;
   }
 
   reset(seed = 2026) {
@@ -95,15 +149,7 @@ export class MPPIPlanner {
 
   rolloutGuidedSeed(k, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, opts) {
     const s = this._state;
-    s.x = ego.x;
-    s.y = ego.y;
-    s.theta = ego.theta;
-    s.v = ego.v;
-    s.delta = ego.delta;
-    s.a = ego.a;
-    s.prevA = ego.prevA;
-    s.wheelbase = ego.wheelbase;
-    s.level = ego.level || 0;
+    const vp = this.syncRolloutState(s, ego);
     const multiLevel = (costmap.numLevels || 1) > 1;
     const hasHierarchy = Boolean(costmap.hasRoadHierarchy);
     const speedFactor = driverParams.targetSpeed / 8.2;
@@ -112,8 +158,14 @@ export class MPPIPlanner {
     const dt = this.dt;
     const base = k * T;
     const speedScale = opts.speedScale !== undefined ? opts.speedScale : 1.0;
-    const maxAccelCap = opts.maxAccelCap !== undefined ? opts.maxAccelCap : VEHICLE_PARAMS.maxAccel;
+    const rawAccelCap = opts.maxAccelCap !== undefined ? opts.maxAccelCap : vp.maxAccel;
+    const maxAccelCap = Math.min(rawAccelCap, vp.maxAccel);
     const brakeOverride = opts.brakeOverride !== undefined ? opts.brakeOverride : null;
+    const egoFront = (s.length ?? VEHICLE_PARAMS.length) * 0.5;
+    const stopBuf = this._egoStopBuf;
+    const maxSpeedCap = Math.max(3.8, (vp.maxSpeed ?? VEHICLE_PARAMS.maxSpeed) - 0.5);
+    const maxSteer = vp.maxSteer ?? VEHICLE_PARAMS.maxSteer;
+    const maxSteerRate = vp.maxSteerRate ?? VEHICLE_PARAMS.maxSteerRate;
     const latMode = opts.latMode || 'keep';
     const latOffset = opts.latOffset || 0;
     const explicitTargetOff = opts.targetOff !== undefined ? opts.targetOff : null;
@@ -125,7 +177,7 @@ export class MPPIPlanner {
     const borrowMode = Boolean(laneDirective && laneDirective.useUndirectedFlow);
     const effUseUndir = useUndir || borrowMode;
     const effSpeedScale = borrowMode ? Math.min(speedScale, 0.78) : speedScale;
-    const targetSpeed = driverParams.targetSpeed;
+    const targetSpeed = Math.min(driverParams.targetSpeed, vp.maxSpeed ?? driverParams.targetSpeed);
     const maxLatAccel = driverParams.maxLatAccel || 3.5;
     const ruleW = driverParams.ruleWeight;
     const hasLaneFn = Boolean(costmap && costmap.sampleLaneInfo);
@@ -193,10 +245,10 @@ export class MPPIPlanner {
         const alpha = angleDiff(Math.atan2(dy, dx), s.theta);
         deltaRef = clamp(
           Math.atan2(2 * s.wheelbase * Math.sin(alpha), Math.max(2.6, lookDist)),
-          -VEHICLE_PARAMS.maxSteer,
-          VEHICLE_PARAMS.maxSteer
+          -maxSteer,
+          maxSteer
         );
-        srCmd = clamp((deltaRef - s.delta) / 0.30, -VEHICLE_PARAMS.maxSteerRate, VEHICLE_PARAMS.maxSteerRate);
+        srCmd = clamp((deltaRef - s.delta) / 0.30, -maxSteerRate, maxSteerRate);
       } else if (
         laneReady &&
         laneInfo.absProj > 0.45 &&
@@ -250,11 +302,11 @@ export class MPPIPlanner {
         const kCte = activeLaneChange ? -1.35 : -0.55;
         const vMinCte = activeLaneChange ? 2.8 : 4.5;
         const eCte = Math.atan2(kCte * cteScale * eLat, Math.max(vMinCte, Math.max(0, s.v)));
-        deltaRef = clamp(kPsi * ePsi + eCte, -VEHICLE_PARAMS.maxSteer, VEHICLE_PARAMS.maxSteer);
+        deltaRef = clamp(kPsi * ePsi + eCte, -maxSteer, maxSteer);
         srCmd = clamp(
           (deltaRef - s.delta) / (activeLaneChange ? 0.24 : 0.34),
-          -VEHICLE_PARAMS.maxSteerRate,
-          VEHICLE_PARAMS.maxSteerRate
+          -maxSteerRate,
+          maxSteerRate
         );
       } else {
         if (laneReady && laneInfo.absProj > 0.35) {
@@ -297,13 +349,13 @@ export class MPPIPlanner {
         const sharpTurn = pullOut || Math.abs(headErr) > 0.5;
         deltaRef = clamp(
           headErr * (sharpTurn ? 1.25 : 0.95),
-          -VEHICLE_PARAMS.maxSteer,
-          VEHICLE_PARAMS.maxSteer
+          -maxSteer,
+          maxSteer
         );
         srCmd = clamp(
           (deltaRef - s.delta) / (sharpTurn ? 0.24 : 0.38),
-          -VEHICLE_PARAMS.maxSteerRate,
-          VEHICLE_PARAMS.maxSteerRate
+          -maxSteerRate,
+          maxSteerRate
         );
       }
 
@@ -314,7 +366,7 @@ export class MPPIPlanner {
         const ly = s.y + sinT * 14.0;
         const lLv = multiLevel ? costmap.resolveLevel(lx, ly, s.level) : s.level;
         const lookLim = costmap.getEffectiveSpeedLimit(lx, ly, lLv) || lim;
-        stepTargetSpeed = clamp(Math.min(lim, lookLim * 1.08) * speedFactor, 3.8, VEHICLE_PARAMS.maxSpeed - 0.5);
+        stepTargetSpeed = clamp(Math.min(lim, lookLim * 1.08) * speedFactor, 3.8, maxSpeedCap);
       }
       let aCmd;
       if (brakeOverride !== null) {
@@ -333,7 +385,8 @@ export class MPPIPlanner {
             if (lat > sl.halfWidth + 1.4) continue;
             const sLine = dx * sl.nx + dy * sl.ny;
             if (sLine < 0.5) {
-              const distToStop = -(RULE_GEOMETRY.stopLineBuffer + 0.15) - sLine;
+              const sb = sl.stopBuffer !== undefined ? sl.stopBuffer : stopBuf;
+              const distToStop = -(sb + 0.15) - sLine;
               if (distToStop <= 0.15) {
                 vRef = 0;
               } else {
@@ -369,23 +422,24 @@ export class MPPIPlanner {
             const lat = -dx * sinT + dy * cosT;
             if (o.isPedestrian) {
               if (along > 0.3 && along < 18.0 && Math.abs(lat) < 2.2) {
-                const vPedSafe = Math.max(0, (along - 3.6) / 1.15);
+                const vPedSafe = Math.max(0, (along - (egoFront + 1.4)) / 1.15);
                 if (vPedSafe < vRef) vRef = vPedSafe;
               }
             } else if (o.isSameDir) {
-              if (along > 0.5 && along < 24.0 && Math.abs(lat) < 2.02) {
+              if (along > 0.5 && along < 24.0 && Math.abs(lat) < Math.max(2.02, (vp.width ?? 1.9) * 0.5 + (o.width ?? 1.9) * 0.5 + 0.08)) {
                 if (headingToDiffLane && along > 5.0) continue;
-                const vLeadSafe = Math.max(0, o.v + (along - 4.4 - 2.6) / 1.25);
+                const leadRear = o.rearExtent ?? 2.2;
+                const vLeadSafe = Math.max(0, o.v + (along - egoFront - leadRear - 2.6) / 1.25);
                 if (vLeadSafe < vRef) vRef = vLeadSafe;
               }
             } else if (o.isOncomingIntruder) {
               if (along > 0.5 && along < 28.0 && Math.abs(lat) < 2.8) {
-                const vIntrudeSafe = Math.max(0, (along - 9.5) / 1.4);
+                const vIntrudeSafe = Math.max(0, (along - (egoFront + 7.3)) / 1.4);
                 if (vIntrudeSafe < vRef) vRef = vIntrudeSafe;
               }
             } else if (o.isCrossing && o.priorityMul >= 1.0) {
               if (along > 0.5 && along < 16.0 && Math.abs(lat) < 2.6) {
-                const vCrossSafe = Math.max(0, (along - 5.5) / 1.2);
+                const vCrossSafe = Math.max(0, (along - (egoFront + 2.3)) / 1.2);
                 if (vCrossSafe < vRef) vRef = vCrossSafe;
               }
             }
@@ -393,7 +447,7 @@ export class MPPIPlanner {
         }
 
         const kAcc = vRef < s.v ? 2.8 : 1.45;
-        aCmd = clamp((vRef - s.v) * kAcc, VEHICLE_PARAMS.maxBrake, maxAccelCap);
+        aCmd = clamp((vRef - s.v) * kAcc, vp.maxBrake ?? VEHICLE_PARAMS.maxBrake, maxAccelCap);
         if (vRef <= 0.05 && s.v > 0.08) {
           aCmd = Math.min(aCmd, -3.5);
         }
@@ -404,7 +458,7 @@ export class MPPIPlanner {
 
       this.candAccel[base + t] = aCmd;
       this.candSteer[base + t] = srCmd;
-      stepKinematics(s, aCmd, srCmd, dt, VEHICLE_PARAMS, false, stepTargetSpeed + 1.5, false);
+      stepKinematics(s, aCmd, srCmd, dt, vp, false, stepTargetSpeed + 1.5, false, true);
       if (multiLevel) s.level = costmap.resolveLevel(s.x, s.y, s.level);
       sTraveled += Math.max(0, s.v) * dt;
     }
@@ -412,18 +466,24 @@ export class MPPIPlanner {
 
   seedConstantCandidate(k, egoDelta, accel, targetDelta, waitForSteer = false) {
     const base = k * this.T;
+    const vp = this._egoParams || VEHICLE_PARAMS;
+    const maxSteer = vp.maxSteer ?? VEHICLE_PARAMS.maxSteer;
+    const maxSteerRate = vp.maxSteerRate ?? VEHICLE_PARAMS.maxSteerRate;
     let curDelta = egoDelta;
     for (let t = 0; t < this.T; t++) {
       this.candAccel[base + t] =
         waitForSteer && accel !== 0 && Math.abs(targetDelta - curDelta) > 0.35 ? 0.0 : accel;
-      const sr = clamp((targetDelta - curDelta) / 0.36, -VEHICLE_PARAMS.maxSteerRate, VEHICLE_PARAMS.maxSteerRate);
+      const sr = clamp((targetDelta - curDelta) / 0.36, -maxSteerRate, maxSteerRate);
       this.candSteer[base + t] = sr;
-      curDelta = clamp(curDelta + sr * this.dt, -VEHICLE_PARAMS.maxSteer, VEHICLE_PARAMS.maxSteer);
+      curDelta = clamp(curDelta + sr * this.dt, -maxSteer, maxSteer);
     }
   }
 
   seedStructuredCandidates(ego, flowField, costmap, preparedObs, activeStopLines, driverParams, allowReverse, localTarget, allowOncomingBorrow, turnGuide = null, ruleCtx = null, laneDirective = null) {
     const egoDelta = ego.delta;
+    const vp = this._egoParams || getVehicleParams(ego);
+    const maxSteer = vp.maxSteer ?? VEHICLE_PARAMS.maxSteer;
+    const maxSteerRate = vp.maxSteerRate ?? VEHICLE_PARAMS.maxSteerRate;
     const allowLaneChange = laneDirective
       ? laneDirective.state === 'COMMITTED' || laneDirective.state === 'PREPARE' || laneDirective.allowLaneDeviation
       : !ruleCtx || ruleCtx.allowSameDirLaneChange || !ruleCtx.holdCurrentLane;
@@ -457,8 +517,8 @@ export class MPPIPlanner {
       !ruleCtx.hasYieldStop &&
       (!activeStopLines || activeStopLines.length === 0)
     ) {
-      this.seedConstantCandidate(4, egoDelta, 1.8, VEHICLE_PARAMS.maxSteer, ego.v < 1.2);
-      this.seedConstantCandidate(5, egoDelta, 1.8, -VEHICLE_PARAMS.maxSteer, ego.v < 1.2);
+      this.seedConstantCandidate(4, egoDelta, 1.8, maxSteer, ego.v < 1.2);
+      this.seedConstantCandidate(5, egoDelta, 1.8, -maxSteer, ego.v < 1.2);
     } else {
       this.rolloutGuidedSeed(4, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, { latMode: 'keep', targetOff: dirTargetOff, speedScale: 0.35, maxAccelCap: 1.4, turnGuide, ruleCtx, laneDirective });
       this.rolloutGuidedSeed(5, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, { latMode: 'yieldRight', brakeOverride: -3.4, turnGuide, ruleCtx, laneDirective });
@@ -475,7 +535,7 @@ export class MPPIPlanner {
     // 8: Guided Hybrid A* recovery arc (if active), S-curve pull-out (only if borrow allowed), else gentle in-lane brake
     if (localTarget) {
       const segDir = allowReverse ? -1 : 1;
-      const L = ego.wheelbase || VEHICLE_PARAMS.wheelbase;
+      const L = ego.wheelbase || vp.wheelbase || VEHICLE_PARAMS.wheelbase;
       const dx = localTarget.x - ego.x;
       const dy = localTarget.y - ego.y;
       const dist = Math.hypot(dx, dy);
@@ -488,8 +548,8 @@ export class MPPIPlanner {
           : 0;
       const guidedDelta = clamp(
         localTarget.theta !== undefined ? ppDelta * 0.72 + headDelta * 0.28 : ppDelta,
-        -VEHICLE_PARAMS.maxSteer,
-        VEHICLE_PARAMS.maxSteer
+        -maxSteer,
+        maxSteer
       );
       this.seedConstantCandidate(8, egoDelta, allowReverse ? -1.7 : 2.0, guidedDelta, Math.abs(ego.v) < 1.2);
     } else if (allowOncomingBorrow) {
@@ -499,9 +559,9 @@ export class MPPIPlanner {
         const targetDelta = t < 8 ? -0.56 : 0.26;
         const a = t < 3 ? 0.6 : t < 8 ? 1.7 : 1.5;
         this.candAccel[base8 + t] = a;
-        const sr = clamp((targetDelta - curDelta) / 0.24, -VEHICLE_PARAMS.maxSteerRate, VEHICLE_PARAMS.maxSteerRate);
+        const sr = clamp((targetDelta - curDelta) / 0.24, -maxSteerRate, maxSteerRate);
         this.candSteer[base8 + t] = sr;
-        curDelta = clamp(curDelta + sr * this.dt, -VEHICLE_PARAMS.maxSteer, VEHICLE_PARAMS.maxSteer);
+        curDelta = clamp(curDelta + sr * this.dt, -maxSteer, maxSteer);
       }
     } else if (
       !allowReverse &&
@@ -512,7 +572,7 @@ export class MPPIPlanner {
       !ruleCtx.hasYieldStop &&
       (!activeStopLines || activeStopLines.length === 0)
     ) {
-      this.seedConstantCandidate(8, egoDelta, 1.8, -VEHICLE_PARAMS.maxSteer, ego.v < 1.2);
+      this.seedConstantCandidate(8, egoDelta, 1.8, -maxSteer, ego.v < 1.2);
     } else {
       this.rolloutGuidedSeed(8, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, { latMode: 'keep', brakeOverride: -1.4, turnGuide, ruleCtx });
     }
@@ -520,9 +580,9 @@ export class MPPIPlanner {
     // 9: Warm-start smooth hold (or Reverse-Left if reverse cusp active)
     if (allowReverse) {
       const revWait = Math.abs(ego.v) < 1.2;
-      this.seedConstantCandidate(9, egoDelta, -1.6, -VEHICLE_PARAMS.maxSteer, revWait);
+      this.seedConstantCandidate(9, egoDelta, -1.6, -maxSteer, revWait);
       this.seedConstantCandidate(10, egoDelta, -1.6, 0.0, revWait);
-      this.seedConstantCandidate(11, egoDelta, -1.6, VEHICLE_PARAMS.maxSteer, revWait);
+      this.seedConstantCandidate(11, egoDelta, -1.6, maxSteer, revWait);
     } else {
       const base9 = 9 * this.T;
       for (let t = 0; t < this.T; t++) {
@@ -539,7 +599,7 @@ export class MPPIPlanner {
         !ruleCtx.hasYieldStop &&
         (!activeStopLines || activeStopLines.length === 0)
       ) {
-        this.seedConstantCandidate(10, egoDelta, 1.8, VEHICLE_PARAMS.maxSteer, ego.v < 1.2);
+        this.seedConstantCandidate(10, egoDelta, 1.8, maxSteer, ego.v < 1.2);
       } else {
         this.rolloutGuidedSeed(10, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, { latMode: 'keep', brakeOverride: -4.2, turnGuide, ruleCtx });
       }
@@ -549,6 +609,10 @@ export class MPPIPlanner {
 
   sampleColoredNoiseCandidates(sigmaA, sigmaS) {
     const { K, T, seedCount, arAlpha } = this;
+    const vp = this._egoParams || VEHICLE_PARAMS;
+    const maxBrake = vp.maxBrake ?? VEHICLE_PARAMS.maxBrake;
+    const maxAccel = vp.maxAccel ?? VEHICLE_PARAMS.maxAccel;
+    const maxSteerRate = vp.maxSteerRate ?? VEHICLE_PARAMS.maxSteerRate;
     const scale = Math.sqrt(1 - arAlpha * arAlpha);
     for (let k = seedCount; k < K; k++) {
       const base = k * T;
@@ -558,30 +622,32 @@ export class MPPIPlanner {
       for (let t = 0; t < T; t++) {
         ea = arAlpha * ea + randn(this.rng) * scale;
         es = arAlpha * es + randn(this.rng) * scale;
-        this.candAccel[base + t] = clamp(this.uAccel[t] + ea * sigmaA * spreadScale, VEHICLE_PARAMS.maxBrake, VEHICLE_PARAMS.maxAccel);
-        this.candSteer[base + t] = clamp(this.uSteer[t] + es * sigmaS * spreadScale, -VEHICLE_PARAMS.maxSteerRate, VEHICLE_PARAMS.maxSteerRate);
+        this.candAccel[base + t] = clamp(this.uAccel[t] + ea * sigmaA * spreadScale, maxBrake, maxAccel);
+        this.candSteer[base + t] = clamp(this.uSteer[t] + es * sigmaS * spreadScale, -maxSteerRate, maxSteerRate);
       }
     }
   }
 
   evaluateSequence(ego, accelArr, steerArr, offset, flowField, costmap, preparedObs, driverParams, outX, outY, outOffset, startDist, allowReverse, localTarget, patienceRelief = 0, activeStopLines = null, allowOncomingBorrow = false, trafficLights = null, turnGuide = null, ruleCtx = null, laneDirective = null) {
     const s = this._state;
-    s.x = ego.x;
-    s.y = ego.y;
-    s.theta = ego.theta;
-    s.v = ego.v;
-    s.delta = ego.delta;
-    s.a = ego.a;
-    s.prevA = ego.prevA;
-    s.wheelbase = ego.wheelbase;
+    const vp = this.syncRolloutState(s, ego);
 
     const T = this.T;
     const dt = this.dt;
     const comfortW = driverParams.comfortWeight;
     const ruleW = driverParams.ruleWeight;
     const safetyScale = driverParams.safetyScale;
-    const maxLatAccel = driverParams.maxLatAccel || 3.5;
-    const targetSpeed = driverParams.targetSpeed;
+    const driverLat = driverParams.maxLatAccel || 3.5;
+    const maxLatAccel = vp.maxLatAccel !== undefined ? Math.min(driverLat, vp.maxLatAccel) : driverLat;
+    const targetSpeed = Math.min(driverParams.targetSpeed, vp.maxSpeed ?? driverParams.targetSpeed);
+    const maxSpeedCap = Math.max(3.8, (vp.maxSpeed ?? VEHICLE_PARAMS.maxSpeed) - 0.5);
+    const egoLength = s.length ?? VEHICLE_PARAMS.length;
+    const longVehicle = Boolean(
+      (vp.bodyCircleCount ?? s.bodyCircleCount ?? 2) > 2 ||
+        egoLength > 5.2 ||
+        (s.hasTrailer && vp.trailer)
+    );
+    const stopBuf = this._egoStopBuf;
 
     outX[outOffset] = s.x;
     outY[outOffset] = s.y;
@@ -642,6 +708,28 @@ export class MPPIPlanner {
     const hasHierarchy = Boolean(costmap.hasRoadHierarchy);
     const speedFactor = driverParams.targetSpeed / 8.2;
     s.level = ego.level || 0;
+    const keepRightWeight = vp.keepRightWeight ?? 0;
+    const laneChangeBusy = Boolean(
+      laneDirective &&
+        (laneDirective.state === 'COMMITTED' ||
+          laneDirective.state === 'PREPARE' ||
+          laneDirective.allowLaneDeviation ||
+          laneDirective.blockageAhead)
+    );
+    const turnActive = Boolean(
+      useTurnGuide ||
+        (laneDirective && laneDirective.desiredTurnSignal !== 0) ||
+        (ruleCtx && (ruleCtx.turnType === 'left' || ruleCtx.turnType === 'right' || ruleCtx.turnType === 'uturn'))
+    );
+    const keepRightActive =
+      keepRightWeight > 0 &&
+      this._heavyKeepRight &&
+      !allowOncomingBorrow &&
+      !allowReverse &&
+      !useLocalTarget &&
+      !laneChangeBusy &&
+      !turnActive;
+    const keepRightLaneW = keepRightActive ? keepRightWeight : 0;
     const startWd = costmap.sampleWallDist(ego.x, ego.y, s.level);
     const hardWallThresh = useLocalTarget && startWd < 1.15 ? 0.68 : 0.85;
     const escapingCurb =
@@ -671,9 +759,9 @@ export class MPPIPlanner {
       let stepTargetSpeed = targetSpeed;
       if (hasHierarchy) {
         const lim = costmap.getEffectiveSpeedLimit(s.x, s.y, s.level) || 8.2;
-        stepTargetSpeed = clamp(lim * speedFactor, 3.8, VEHICLE_PARAMS.maxSpeed - 0.5);
+        stepTargetSpeed = clamp(lim * speedFactor, 3.8, maxSpeedCap);
       }
-      stepKinematics(s, aCmd, srCmd, dt, VEHICLE_PARAMS, false, stepTargetSpeed + 1.5, allowReverse);
+      stepKinematics(s, aCmd, srCmd, dt, vp, false, stepTargetSpeed + 1.5, allowReverse, true);
       if (multiLevel) s.level = costmap.resolveLevel(s.x, s.y, s.level);
       sTraveled += Math.max(0, s.v) * dt;
       const tFuture = (t + 1) * dt;
@@ -740,6 +828,29 @@ export class MPPIPlanner {
         if (rawSc > 38.0 && wd > 1.8 && !isActiveRightReturn) borrowedLane = true;
       }
 
+      if (longVehicle && wd > hardWallThresh) {
+        let clearance = sampleBodyWallClearance(costmap, s.x, s.y, cosT, sinT, s.length * 0.5, s.width * 0.5, s.level, wd);
+        const trSpec = s.hasTrailer ? vp.trailer : null;
+        if (trSpec) {
+          const trTheta = s.trailerTheta;
+          const trCos = Math.cos(trTheta);
+          const trSin = Math.sin(trTheta);
+          const tx = s.x + cosT * vp.hitchOffset - vp.trailerCenterOffset * trCos;
+          const ty = s.y + sinT * vp.hitchOffset - vp.trailerCenterOffset * trSin;
+          clearance = Math.min(clearance,
+            sampleBodyWallClearance(costmap, tx, ty, trCos, trSin, trSpec.length * 0.5, trSpec.width * 0.5, s.level));
+          const excess = Math.abs(angleDiff(s.theta, trTheta)) - 0.72 * vp.maxArticulation;
+          if (excess > 0) cost += 380 * excess * excess + 70 * excess;
+        }
+        if (clearance < 0.24) {
+          cost += 2600 + (0.24 - clearance) * 2400;
+          hadCollision = true;
+        } else if (clearance < 0.8) {
+          const margin = 0.8 - clearance;
+          cost += 350 * margin * margin;
+        }
+      }
+
       // 1a. Strict non-borrow centerline barrier & "让速不让道" lane holding
       if (!allowOncomingBorrow && !allowReverse && !useLocalTarget && hasLaneFn) {
         if (!laneSampled) {
@@ -784,6 +895,17 @@ export class MPPIPlanner {
             const pErr = laneInfo.signedOff - committedLaneTarget;
             cost += effRuleW * 4.5 * Math.min(12.0, pErr * pErr);
           }
+          // Heavy vehicle gentle keep-right preference (non-turn / non-lane-change cruise only)
+          if (keepRightLaneW > 0 && sameStartRoad && laneInfo.absProj > 0.5) {
+            const lc = laneInfo.laneCount || laneInfo.lanesPerDir || 1;
+            if (lc >= 2) {
+              const lIdx = clamp(laneInfo.laneIndex || 0, 0, lc - 1);
+              if (lIdx < lc - 1) {
+                const rightFrac = (lc - 1 - lIdx) / (lc - 1);
+                cost += effRuleW * keepRightLaneW * rightFrac * 2.4;
+              }
+            }
+          }
         }
       }
 
@@ -813,6 +935,35 @@ export class MPPIPlanner {
         if (stopCost > 0) {
           cost += stopCost;
           totalStopLine += stopCost;
+        }
+        // Fallback nose buffer for long vehicles when stop line metadata lacks explicit stopBuffer
+        if (stopBuf > RULE_GEOMETRY.stopLineBuffer + 0.01) {
+          for (let si = 0; si < activeStopLines.length; si++) {
+            const sl = activeStopLines[si];
+            if (sl.stopBuffer !== undefined) continue; // TrafficLightManager already owns per-line buffer penalty
+            const sBuf = stopBuf;
+            if (sBuf <= RULE_GEOMETRY.stopLineBuffer + 0.01) continue;
+            const dxs = s.x - sl.x;
+            const dys = s.y - sl.y;
+            const latSL = Math.abs(-dxs * sl.ny + dys * sl.nx);
+            if (latSL > sl.halfWidth + 1.4) continue;
+            const sLine = dxs * sl.nx + dys * sl.ny;
+            if (sLine > -(sBuf - 0.2)) {
+              const base = sl.color === 'red' ? 620.0 : 240.0;
+              const pen = ruleW * base * (1.0 + Math.max(0, sLine + (sBuf - 0.2)) * 0.5);
+              cost += pen;
+              totalStopLine += pen;
+            } else if (sLine > -18.5) {
+              const distToStop = Math.max(0, -(sBuf - 0.1) - sLine);
+              const vAllow = Math.sqrt(2.0 * 2.0 * distToStop);
+              if (s.v > vAllow + 0.25) {
+                const ex = s.v - (vAllow + 0.25);
+                const pen = ruleW * 8.0 * ex * ex;
+                cost += pen;
+                totalStopLine += pen;
+              }
+            }
+          }
         }
       }
 
@@ -861,7 +1012,9 @@ export class MPPIPlanner {
         safetyScale,
         this._dsfOut,
         cosT,
-        sinT
+        sinT,
+        s,
+        t
       );
       cost += dsf.cost;
       totalPhantom += dsf.phantomHit;
@@ -875,8 +1028,7 @@ export class MPPIPlanner {
         if (s.v > 0.15) cost += 26.0 + s.v * 18.0;
         if (s.v < -2.0) cost += (Math.abs(s.v) - 2.0) * 32.0;
       } else {
-        const curv = Math.abs(Math.tan(s.delta)) / s.wheelbase;
-        const vCurvMax = Math.sqrt(maxLatAccel / Math.max(curv, 0.01));
+        const vCurvMax = Math.sqrt(maxLatAccel / Math.max(s.curvature, 0.01));
         const vRef = Math.min(stepTargetSpeed, vCurvMax);
         if (s.v > vRef) {
           const overspeed = s.v - vRef;
@@ -980,9 +1132,18 @@ export class MPPIPlanner {
     const ruleCtx = opts.ruleCtx || null;
     const laneDirective = opts.laneDirective || null;
     const perceivedPedestrians = opts.perceivedPedestrians || null;
+    this._egoParams = getVehicleParams(ego);
+    this._egoStopBuf = getStopLineBuffer(ego, this._egoParams);
+    this._heavyKeepRight =
+      opts.heavyKeepRightEnabled !== undefined
+        ? Boolean(opts.heavyKeepRightEnabled)
+        : ruleCtx && ruleCtx.heavyKeepRightEnabled !== undefined
+          ? Boolean(ruleCtx.heavyKeepRightEnabled)
+          : true;
 
     this.shiftWarmStart(planDt);
     const preparedObs = preparePredictedObstacles(allObstacles, patienceRelief, ego, costmap, ruleCtx, perceivedPedestrians);
+    cacheTrailerForecasts(preparedObs, this.dt, this.T);
     this.seedStructuredCandidates(
       ego,
       flowField,

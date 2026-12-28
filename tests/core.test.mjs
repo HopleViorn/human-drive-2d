@@ -1,17 +1,30 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { obbIntersect, twoCircleMinDist, wrapAngle, angleDiff } from '../src/core/math.js';
-import { DRIVER_PRESETS, VEHICLE_PARAMS } from '../src/core/presets.js';
+import {
+  obbIntersect, twoCircleMinDist, wrapAngle, angleDiff, createRng,
+  getVehicleObbParts, vehicleObbIntersect, vehicleObbCircleIntersect,
+  getVehicleEnvelopeRadius, writeVehicleCircles, vehicleCircleMinDist, MAX_VEHICLE_CIRCLES,
+} from '../src/core/math.js';
+import {
+  DRIVER_PRESETS, VEHICLE_PARAMS, VEHICLE_TYPES, getVehicleType, vehicleStopLineBuffer,
+  SLIDER_META, ROAD_CLASS,
+} from '../src/core/presets.js';
+import {
+  SPEED_UNITS, DEFAULT_SPEED_UNIT, mpsToDisplay, displayToMps, formatSpeed,
+  cycleSpeedUnit, getSliderDisplaySpec, loadSpeedUnit, saveSpeedUnit,
+} from '../src/core/units.js';
 import { createScenario } from '../src/map/scenarios.js';
 import { CostMap } from '../src/map/costmap.js';
 import { buildFlowField } from '../src/map/flowfield.js';
-import { Vehicle } from '../src/sim/vehicle.js';
+import { Vehicle, stepKinematics } from '../src/sim/vehicle.js';
 import { HumanPerception } from '../src/ai/perception.js';
 import { preparePredictedObstacles, evaluateDsfAtStep } from '../src/ai/dsf.js';
 import { MPPIPlanner } from '../src/ai/mppi.js';
 import { planHybridAStar } from '../src/ai/hybridAStar.js';
 import { AgentController } from '../src/ai/agentController.js';
+import { LaneChangeManager } from '../src/ai/laneChange.js';
+import { pickVehicleType } from '../src/sim/traffic.js';
 import { TrafficLightManager } from '../src/sim/trafficLights.js';
 import { getCachedFlowField } from '../src/map/flowfield.js';
 import { SimulationWorld } from '../src/sim/world.js';
@@ -1183,4 +1196,450 @@ test('urban_grid dense traffic (all 4-way junctions signalized, excluding 5-way)
     world.stats.fleetWrongWayPct < 2.5,
     `Expected fleetWrongWayPct < 2.5%, got ${world.stats.fleetWrongWayPct.toFixed(2)}%`
   );
+});
+
+test('Speed unit conversions, cycling, slider specs and persistence stay consistent', () => {
+  for (const [unit, factor] of Object.entries({ kmh: 3.6, mph: 2.236936, ms: 1.0 })) {
+    assert.ok(SPEED_UNITS[unit], `Missing unit ${unit}`);
+    assert.equal(SPEED_UNITS[unit].factor, factor);
+    assert.ok(Math.abs(mpsToDisplay(10, unit) - 10 * factor) < 1e-9);
+    assert.ok(Math.abs(displayToMps(mpsToDisplay(10, unit), unit) - 10) < 1e-9);
+  }
+  assert.equal(DEFAULT_SPEED_UNIT, 'kmh');
+  assert.equal(formatSpeed(10, 'kmh'), '36.0');
+  assert.equal(formatSpeed(10, 'kmh', 0), '36');
+  assert.equal(formatSpeed(10, 'ms'), '10.0');
+  assert.ok(Math.abs(Number(formatSpeed(10, 'mph')) - 22.4) < 0.06);
+  assert.equal(cycleSpeedUnit('kmh'), 'mph');
+  assert.equal(cycleSpeedUnit('mph'), 'ms');
+  assert.equal(cycleSpeedUnit('ms'), 'kmh');
+  assert.equal(cycleSpeedUnit('unknown'), 'mph');
+
+  const meta = SLIDER_META.find((m) => m.key === 'targetSpeed');
+  assert.ok(meta && meta.valueKind === 'speed');
+  for (const unit of ['kmh', 'mph', 'ms']) {
+    const spec = getSliderDisplaySpec(meta, unit);
+    assert.equal(spec.isSpeed, true);
+    assert.equal(spec.unitId, unit);
+    assert.equal(spec.unitLabel, SPEED_UNITS[unit].label);
+    assert.ok(Math.abs(spec.toDisplay(10) - mpsToDisplay(10, unit)) < 1e-9);
+    assert.ok(Math.abs(spec.fromDisplay(spec.toDisplay(10)) - 10) < 1e-9);
+    assert.equal(spec.fromDisplay(-100), meta.min);
+    assert.equal(spec.fromDisplay(1e6), meta.max);
+    assert.ok(spec.formatDisplay(spec.toDisplay(meta.min)).includes(SPEED_UNITS[unit].label));
+    assert.ok(spec.formatInternal(meta.min).includes(SPEED_UNITS[unit].label));
+    assert.ok(spec.min <= mpsToDisplay(meta.min, unit) + 1e-6);
+    assert.ok(spec.max >= mpsToDisplay(meta.max, unit) - 1e-6);
+  }
+  const delaySpec = getSliderDisplaySpec(SLIDER_META.find((m) => m.key === 'reactionDelay'), 'kmh');
+  assert.equal(delaySpec.isSpeed, false);
+  assert.equal(delaySpec.toDisplay(0.3), 0.3);
+  assert.equal(delaySpec.fromDisplay(0.3), 0.3);
+
+  const prevDesc = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const store = {
+    data: {},
+    getItem(k) { return Object.hasOwn(this.data, k) ? this.data[k] : null; },
+    setItem(k, v) { this.data[k] = String(v); },
+  };
+  Object.defineProperty(globalThis, 'localStorage', { value: store, configurable: true, writable: true });
+  try {
+    assert.equal(saveSpeedUnit('mph'), 'mph');
+    assert.equal(loadSpeedUnit(), 'mph');
+    assert.equal(saveSpeedUnit('not-a-unit'), 'kmh');
+    assert.equal(loadSpeedUnit(), 'kmh');
+  } finally {
+    if (prevDesc) Object.defineProperty(globalThis, 'localStorage', prevDesc);
+    else delete globalThis.localStorage;
+  }
+});
+
+test('Vehicle type presets cover fleet, geometry metadata and stop-line buffer', () => {
+  const expectedKeys = ['articulated_bus', 'bus', 'car', 'semi_truck', 'van'];
+  assert.deepEqual(Object.keys(VEHICLE_TYPES).sort(), expectedKeys);
+  const shareSum = Object.values(VEHICLE_TYPES).reduce((s, t) => s + t.fleetShare, 0);
+  assert.ok(Math.abs(shareSum - 1) < 1e-6, `fleet shares should sum to 1, got ${shareSum}`);
+  const ids = new Set();
+  for (const key of expectedKeys) {
+    const spec = VEHICLE_TYPES[key];
+    ids.add(spec.typeId);
+    assert.equal(getVehicleType(key), spec);
+    assert.equal(getVehicleType(spec.typeId), spec);
+    assert.equal(spec.circleCount, spec.bodyCircleCount + (spec.trailer ? spec.trailer.circleCount : 0));
+    assert.ok(spec.circleCount <= MAX_VEHICLE_CIRCLES);
+    const v = new Vehicle({ vehicleType: key });
+    assert.equal(v.vehicleType, key);
+    assert.equal(v.vehicleTypeId, spec.typeId);
+    assert.equal(v.hasTrailer, Boolean(spec.trailer));
+    assert.equal(v.circleCount, spec.circleCount);
+    assert.ok(Number.isFinite(v.trailerTheta));
+  }
+  assert.equal(ids.size, 5);
+  assert.equal(getVehicleType('missing'), VEHICLE_TYPES.car);
+  assert.equal(getVehicleType(999), VEHICLE_TYPES.car);
+  assert.equal(VEHICLE_TYPES.car.trailer, null);
+  assert.equal(VEHICLE_TYPES.articulated_bus.trailer.length, 4.8);
+  assert.equal(VEHICLE_TYPES.semi_truck.trailer.length, 7.0);
+  assert.equal(VEHICLE_TYPES.semi_truck.totalLength, 11.0);
+  assert.equal(VEHICLE_TYPES.articulated_bus.totalLength, 11.1);
+
+  const byId = new Vehicle({ vehicleTypeId: 4 });
+  assert.equal(byId.vehicleType, 'semi_truck');
+  assert.equal(byId.vehicleTypeId, 4);
+  assert.equal(byId.hasTrailer, true);
+  assert.equal(byId.length, 4.6);
+  assert.equal(byId.width, 2.35);
+
+  const car = new Vehicle({ vehicleType: 'car' });
+  const bus = new Vehicle({ vehicleType: 'bus' });
+  const semi = new Vehicle({ vehicleType: 'semi_truck' });
+  assert.ok(Math.abs(vehicleStopLineBuffer(car) - (4.4 * 0.5 + 0.35)) < 1e-6);
+  assert.ok(vehicleStopLineBuffer(car) >= 2.2);
+  assert.ok(Math.abs(vehicleStopLineBuffer(bus) - (8.8 * 0.5 + 0.35)) < 1e-6);
+  assert.ok(vehicleStopLineBuffer(bus) > vehicleStopLineBuffer(semi));
+  assert.ok(vehicleStopLineBuffer(semi) > vehicleStopLineBuffer(car));
+});
+
+test('Articulated trailer follows straight, lags in turns and reverse jackknife guard bounds articulation', () => {
+  const semi = new Vehicle({ x: 0, y: 0, theta: 0, v: 5, vehicleType: 'semi_truck' });
+  const params = semi.vehicleParams;
+  for (let i = 0; i < 120; i++) semi.step(0, 0, 1 / 60);
+  assert.ok(semi.x > 8, `Expected forward travel, got x=${semi.x}`);
+  assert.ok(Math.abs(wrapAngle(semi.theta)) < 1e-6);
+  assert.ok(Math.abs(wrapAngle(semi.trailerTheta)) < 1e-6);
+  const hitch = semi.getHitchPoint();
+  const trailer = semi.getTrailerPose();
+  assert.ok(Math.abs(hitch.x - (semi.x + params.hitchOffset)) < 1e-9);
+  assert.ok(Math.abs(hitch.y - semi.y) < 1e-9);
+  assert.ok(Math.abs(trailer.x - (hitch.x - params.trailerCenterOffset)) < 1e-9);
+  assert.ok(Math.abs(trailer.y - hitch.y) < 1e-9);
+  assert.equal(trailer.length, params.trailer.length);
+  assert.equal(trailer.width, params.trailer.width);
+  assert.equal(new Vehicle({ vehicleType: 'car' }).getHitchPoint(), null);
+  assert.equal(new Vehicle({ vehicleType: 'car' }).getTrailerPose(), null);
+
+  // Turning: trailer yaw lags tractor heading but stays within articulation limits.
+  const turning = new Vehicle({ x: 0, y: 0, theta: 0, v: 6, vehicleType: 'articulated_bus' });
+  let maxGamma = 0;
+  for (let i = 0; i < 180; i++) {
+    turning.step(0, 0.4, 1 / 60);
+    maxGamma = Math.max(maxGamma, Math.abs(wrapAngle(turning.theta - turning.trailerTheta)));
+  }
+  const tp = turning.getTrailerPose();
+  const hp = turning.getHitchPoint();
+  assert.ok(Math.abs(Math.hypot(tp.x - hp.x, tp.y - hp.y) - turning.vehicleParams.trailerCenterOffset) < 1e-6);
+  assert.ok(wrapAngle(turning.theta) > 0.5, `Expected tractor to turn, theta=${turning.theta}`);
+  assert.ok(maxGamma > 0.15, `Expected trailer lag during turn, maxGamma=${maxGamma}`);
+  assert.ok(maxGamma <= turning.vehicleParams.maxArticulation + 1e-6);
+
+  // Reverse full-lock: guard clamps relative articulation and vehicle stays finite.
+  for (const typeKey of ['articulated_bus', 'semi_truck']) {
+    const v = new Vehicle({ x: 0, y: 0, theta: 0, v: 0, vehicleType: typeKey });
+    const maxArtic = v.vehicleParams.maxArticulation;
+    let peak = 0;
+    for (let i = 0; i < 60 * 12; i++) {
+      v.step(-3, 2.0, 1 / 60, v.vehicleParams, null, true);
+      const gamma = Math.abs(wrapAngle(v.theta - v.trailerTheta));
+      peak = Math.max(peak, gamma);
+      assert.ok(Number.isFinite(v.x) && Number.isFinite(v.y) && Number.isFinite(v.trailerTheta));
+    }
+    assert.ok(v.v < -1.5, `${typeKey} should reverse, got v=${v.v}`);
+    assert.ok(peak <= maxArtic + 1e-6, `${typeKey} exceeded max articulation: ${peak} > ${maxArtic}`);
+    assert.ok(peak >= maxArtic - 0.02, `${typeKey} expected guard to engage near limit, peak=${peak}`);
+  }
+
+  // stepKinematics falls back to state.vehicleParams, then to default VEHICLE_PARAMS.
+  const st = { x: 0, y: 0, theta: 0, v: 0, a: 0, delta: 0, trailerTheta: 0, vehicleParams: VEHICLE_TYPES.semi_truck };
+  stepKinematics(st, 10, 0, 1 / 60);
+  assert.ok(Math.abs(st.v - VEHICLE_TYPES.semi_truck.maxAccel / 60) < 1e-9);
+  assert.equal(st.vehicleParams.key, 'semi_truck');
+  const plain = { x: 0, y: 0, theta: 0, v: 0, a: 0, delta: 0 };
+  stepKinematics(plain, 10, 0, 1 / 60);
+  assert.ok(Math.abs(plain.v - VEHICLE_PARAMS.maxAccel / 60) < 1e-9);
+  assert.equal(plain.hasTrailer, undefined);
+});
+
+test('Trailer tail collides with vehicles and circles while tractor OBB stays clear', () => {
+  const semi = new Vehicle({ x: 100, y: 50, theta: 0, v: 0, vehicleType: 'semi_truck' });
+  const tailCar = new Vehicle({ x: 91.5, y: 50, theta: 0, v: 0, vehicleType: 'car' });
+  const farCar = new Vehicle({ x: 70, y: 50, theta: 0, v: 0, vehicleType: 'car' });
+  assert.equal(obbIntersect(semi, tailCar), false, 'tractor OBB alone should not touch car at trailer tail');
+  assert.equal(vehicleObbIntersect(semi, tailCar), true, 'trailer OBB should detect tail contact');
+  assert.equal(vehicleObbIntersect(semi, farCar), false);
+  assert.equal(vehicleObbCircleIntersect(semi, 92.0, 50.0, 0.4), true);
+  assert.equal(vehicleObbCircleIntersect(semi, 92.0, 54.0, 0.4), false);
+  assert.ok(vehicleCircleMinDist(semi, tailCar) < 0, 'circle envelope should detect trailer tail overlap');
+  assert.ok(vehicleCircleMinDist(semi, farCar) > 0);
+
+  const parts = [];
+  const car = new Vehicle({ x: 10, y: 10, theta: 0, vehicleType: 'car' });
+  assert.equal(getVehicleObbParts(car, parts).length, 1);
+  assert.equal(parts[0], car);
+  assert.equal(getVehicleObbParts(semi, parts).length, 2);
+  const tp = semi.getTrailerPose();
+  assert.ok(Math.abs(parts[1].x - tp.x) < 1e-9 && Math.abs(parts[1].y - tp.y) < 1e-9);
+  assert.ok(getVehicleEnvelopeRadius(semi) > getVehicleEnvelopeRadius(car) * 2);
+  assert.ok(getVehicleEnvelopeRadius(new Vehicle({ vehicleType: 'bus' })) > getVehicleEnvelopeRadius(car));
+
+  const buf = new Float64Array(MAX_VEHICLE_CIRCLES * 3);
+  for (const key of Object.keys(VEHICLE_TYPES)) {
+    const v = new Vehicle({ vehicleType: key });
+    const n = writeVehicleCircles(v, buf);
+    assert.equal(n, VEHICLE_TYPES[key].circleCount);
+    assert.ok(n <= MAX_VEHICLE_CIRCLES);
+    for (let i = 0; i < n; i++) {
+      assert.ok(Number.isFinite(buf[i * 3]) && Number.isFinite(buf[i * 3 + 1]) && buf[i * 3 + 2] > 0);
+    }
+  }
+  const nSemi = writeVehicleCircles(semi, buf);
+  assert.equal(nSemi, 5);
+  const p = semi.vehicleParams;
+  const trailerX = semi.x + p.hitchOffset - p.trailerCenterOffset;
+  const close = (a, b) => Math.abs(a - b) < 1e-6;
+  assert.ok(close(buf[0], 100 + p.circleOffset) && close(buf[1], 50) && close(buf[2], p.circleRadius));
+  assert.ok(close(buf[3], 100 - p.circleOffset) && close(buf[4], 50) && close(buf[5], p.circleRadius));
+  for (let i = 0; i < p.trailer.circleCount; i++) {
+    const j = (p.bodyCircleCount + i) * 3;
+    const longitudinal = p.trailer.circleOffset * (1 - (2 * i) / (p.trailer.circleCount - 1));
+    assert.ok(close(buf[j], trailerX + longitudinal));
+    assert.ok(close(buf[j + 1], 50));
+    assert.ok(close(buf[j + 2], p.trailer.circleRadius));
+  }
+});
+
+test('DSF refines a trailer near-miss in a junction without ignoring a real overlap', () => {
+  const truck = new Vehicle({ id: 'truck', x: 100, y: 50, vehicleType: 'semi_truck', isStalled: true });
+  const car = new Vehicle({ id: 'ego', x: 93, y: 52.5, v: 0.8 });
+  const evaluate = (ruleCtx) => evaluateDsfAtStep(car.x, car.y, car.theta, car.v,
+    preparePredictedObstacles([truck], 0, car, null, ruleCtx), 0, 1, null, undefined, undefined, car);
+  assert.equal(evaluate(null).hardCollision, true);
+  assert.equal(evaluate({ egoInConflictBox: true }).hardCollision, false);
+  car.y = 52.1;
+  assert.equal(evaluate({ egoInConflictBox: true }).hardCollision, true);
+});
+
+test('AEB brakes for a trailer tail in front and guards a trailer backing towards traffic', () => {
+  const world = new SimulationWorld({ scenarioId: 'urban_grid', agentCount: 1, pedestrianCount: 0 });
+  const ctrl = world.egoController;
+  const ego = world.ego;
+  Object.assign(ego, { x: 90, y: 125.7, theta: 0, v: 5, delta: 0 });
+  const truck = new Vehicle({ id: 'truck', x: 102, y: ego.y, vehicleType: 'semi_truck', isStalled: true });
+  assert.equal(ctrl.applySafetyShield(1, [ego], [truck]), ego.vehicleParams.maxBrake);
+
+  world.setEgoVehicleType('semi_truck');
+  Object.assign(ego, { v: -1, delta: 0 });
+  ctrl.allowReverse = true;
+  const rearCar = new Vehicle({ id: 'rear', x: ego.x - 12, y: ego.y, v: 2 });
+  assert.ok(ctrl.applySafetyShield(-1, [ego, rearCar], []) > 0);
+});
+
+test('Heavy vehicles auto-return right only when safe, with switch, turn guidance and lane-0 exceptions', () => {
+  const dp = { ...DRIVER_PRESETS.balanced };
+  const runLane = (costmap, vehicle, perceived, opts = {}) => {
+    const lc = new LaneChangeManager();
+    let d;
+    const frames = opts.frames || 40;
+    for (let i = 0; i < frames; i++) {
+      const callOpts = { dt: 1 / 60, driverParams: dp, heavyKeepRightEnabled: opts.keepRight !== false, ...(opts.extra || {}) };
+      if (opts.keepRight === false) callOpts.heavyKeepRightEnabled = false;
+      d = lc.update(vehicle, costmap, perceived, callOpts);
+    }
+    return { d, lc };
+  };
+  const baseY = 100;
+  const laneW = 3.5;
+  const hw = 10.5;
+  const lpd = 3;
+  const mock = {
+    hasRoadHierarchy: true,
+    junctions: [],
+    sampleLaneInfo(x, y, heading, out) {
+      const s = y - baseY;
+      out.onRoad = s >= 0 && s <= hw;
+      out.isOneWay = false;
+      out.roadClass = ROAD_CLASS.ARTERIAL;
+      out.speedLimit = 13.2;
+      out.dirX = 1;
+      out.dirY = 0;
+      out.desiredSign = 1;
+      out.signedOff = s;
+      out.halfWidth = hw;
+      out.laneCount = lpd;
+      out.laneWidth = laneW;
+      out.laneIndex = Math.max(0, Math.min(lpd - 1, Math.floor(s / laneW)));
+      out.lanesPerDir = lpd;
+      out.isSolid = false;
+      out.laneErr = 0;
+      out.proj = 1;
+      out.absProj = 1;
+      return out;
+    },
+  };
+
+  // 1. Safe empty lane: heavy bus in lane 0 merges right; disabled switch or car stays put.
+  const bus = new Vehicle({ x: 90, y: baseY + 1.75, theta: 0, v: 7, vehicleType: 'bus' });
+  const safeRes = runLane(mock, bus, []);
+  assert.equal(safeRes.d.state, 'COMMITTED');
+  assert.equal(safeRes.d.targetLaneIdx, 1);
+  assert.equal(safeRes.d.desiredTurnSignal, 1);
+  const offRes = runLane(mock, new Vehicle({ x: 90, y: baseY + 1.75, theta: 0, v: 7, vehicleType: 'bus' }), [], { keepRight: false });
+  assert.equal(offRes.d.state, 'KEEP');
+  assert.equal(offRes.d.targetLaneIdx, 0);
+  const carRes = runLane(mock, new Vehicle({ x: 90, y: baseY + 1.75, theta: 0, v: 7, vehicleType: 'car' }), []);
+  assert.equal(carRes.d.state, 'KEEP');
+
+  // 2. Left-turn preference overrides keep-right; junction allowed lanes protect current lane.
+  const leftTurn = runLane(mock, new Vehicle({ x: 90, y: baseY + 5.25, theta: 0, v: 7, vehicleType: 'bus' }), [], {
+    extra: { targetLanePreference: 0 },
+  });
+  assert.equal(leftTurn.d.state, 'COMMITTED');
+  assert.equal(leftTurn.d.targetLaneIdx, 0);
+  assert.equal(leftTurn.d.desiredTurnSignal, -1);
+  const guided = runLane(mock, new Vehicle({ x: 90, y: baseY + 1.75, theta: 0, v: 7, vehicleType: 'bus' }), [], {
+    extra: { allowedLaneIndices: [0], distToJunctionEntry: 20 },
+  });
+  assert.equal(guided.d.state, 'KEEP');
+  assert.equal(guided.d.targetLaneIdx, 0);
+
+  // 3. Lane-0 protection: with right lane blocked and a slow lead, heavy stays out of inner lane 0; car may use it.
+  const slow = { id: 'slow', x: 99, y: baseY + 5.25, theta: 0, v: 1.0, observedStationarySec: 0 };
+  const blockRight = { id: 'blk2', x: 96, y: baseY + 8.75, theta: 0, v: 0, observedStationarySec: 3 };
+  const heavyBlocked = runLane(mock, new Vehicle({ x: 90, y: baseY + 5.25, theta: 0, v: 7, vehicleType: 'bus' }), [slow, blockRight], { frames: 200 });
+  assert.equal(heavyBlocked.d.state, 'KEEP');
+  assert.equal(heavyBlocked.d.slowLeadInLane, true);
+  const carBlocked = runLane(mock, new Vehicle({ x: 90, y: baseY + 5.25, theta: 0, v: 7, vehicleType: 'car' }), [slow, blockRight], { frames: 200 });
+  assert.equal(carBlocked.d.state, 'COMMITTED');
+  assert.equal(carBlocked.d.targetLaneIdx, 0);
+
+  // 4. Stationary blockage in leftmost lane still forces heavy to leave lane 0 rightward.
+  const blockOwn = { id: 'blk0', x: 98, y: baseY + 1.75, theta: 0, v: 0, observedStationarySec: 3 };
+  const blockedOwn = runLane(mock, new Vehicle({ x: 90, y: baseY + 1.75, theta: 0, v: 7, vehicleType: 'bus' }), [blockOwn], { frames: 60 });
+  assert.equal(blockedOwn.d.state, 'COMMITTED');
+  assert.equal(blockedOwn.d.targetLaneIdx, 1);
+
+  // 5. Rear clearance scales with trailer size: fast close rear blocks semi merge, far rear allows it.
+  const semiBlocked = runLane(
+    mock,
+    new Vehicle({ x: 90, y: baseY + 1.75, theta: 0, v: 7, vehicleType: 'semi_truck' }),
+    [{ id: 'rear', x: 70, y: baseY + 5.25, theta: 0, v: 12, observedStationarySec: 0 }]
+  );
+  assert.equal(semiBlocked.d.state, 'KEEP');
+  const semiSafe = runLane(
+    mock,
+    new Vehicle({ x: 90, y: baseY + 1.75, theta: 0, v: 7, vehicleType: 'semi_truck' }),
+    [{ id: 'rear', x: 55, y: baseY + 5.25, theta: 0, v: 12, observedStationarySec: 0 }]
+  );
+  assert.equal(semiSafe.d.state, 'COMMITTED');
+  assert.equal(semiSafe.d.targetLaneIdx, 1);
+
+  // 6. Real urban_grid multi-lane H1 integration check.
+  const cm = new CostMap(createScenario('urban_grid'));
+  const realBus = new Vehicle({ x: 90, y: 121.9, theta: 0, v: 7, vehicleType: 'bus' });
+  const realRes = runLane(cm, realBus, []);
+  assert.equal(realRes.d.state, 'COMMITTED');
+  assert.equal(realRes.d.targetLaneIdx, 1);
+  const realOff = runLane(cm, new Vehicle({ x: 90, y: 121.9, theta: 0, v: 7, vehicleType: 'bus' }), [], { keepRight: false });
+  assert.equal(realOff.d.state, 'KEEP');
+});
+
+test('Perception occlusion is widened by trailer OBB and carries heavy vehicle metadata', () => {
+  const cm = new CostMap(createScenario('urban_grid'));
+  const driver = { ...DRIVER_PRESETS.balanced, reactionDelay: 0, noiseLevel: 0 };
+  const ego = new Vehicle({ x: 60, y: 125.7, theta: 0, v: 5 });
+  const target = new Vehicle({ id: 'target', x: 85, y: 125.7, theta: 0, v: 0 });
+
+  const clearP = new HumanPerception(cm, 7);
+  const clearRes = clearP.update(0, 0.1, ego, [target], [], driver);
+  assert.equal(clearRes.visibleIds.has('target'), true, 'Target ahead should be visible without blocker');
+
+  const semi = new Vehicle({ id: 'semi', x: 75, y: 118, theta: -Math.PI / 2, v: 0, vehicleType: 'semi_truck' });
+  const blockedP = new HumanPerception(cm, 7);
+  const blockedRes = blockedP.update(0, 0.1, ego, [target, semi], [], driver);
+  assert.equal(blockedRes.visibleIds.has('semi'), true);
+  assert.equal(blockedRes.visibleIds.has('target'), false, 'Trailer OBB should occlude target beyond it');
+  const seen = blockedRes.vehicles.find((v) => v.id === 'semi');
+  assert.ok(seen);
+  assert.equal(seen.vehicleTypeId, 4);
+  assert.equal(seen.circleCount, 5);
+  assert.equal(seen.hasTrailer, true);
+  assert.ok(Math.abs(wrapAngle(seen.trailerTheta - semi.trailerTheta)) < 1e-6);
+
+  const carBlocker = new Vehicle({ id: 'carblock', x: 75, y: 118, theta: -Math.PI / 2, v: 0, vehicleType: 'car' });
+  const carP = new HumanPerception(cm, 7);
+  const carRes = carP.update(0, 0.1, ego, [target, carBlocker], [], driver);
+  assert.equal(carRes.visibleIds.has('target'), true, 'Small car at same pose should not block target');
+});
+
+test('Deterministic vehicle type sampling covers fleet shares and narrow/compact constraints', () => {
+  const arterial = { onRoad: true, laneWidth: 3.8, roadClass: ROAD_CLASS.ARTERIAL };
+  const rng = createRng(2026);
+  const keys = [];
+  for (let i = 0; i < 400; i++) keys.push(pickVehicleType(rng, undefined, arterial, 'urban_grid'));
+  const counts = {};
+  for (const k of keys) counts[k] = (counts[k] || 0) + 1;
+  for (const key of Object.keys(VEHICLE_TYPES)) {
+    assert.ok((counts[key] || 0) > 0, `Expected ${key} to appear in arterial fleet sample, got ${JSON.stringify(counts)}`);
+  }
+  assert.ok(counts.car > counts.semi_truck, `Expected car more frequent than semi_truck, got ${JSON.stringify(counts)}`);
+
+  const rng2 = createRng(2026);
+  const replay = [];
+  for (let i = 0; i < 400; i++) replay.push(pickVehicleType(rng2, undefined, arterial, 'urban_grid'));
+  assert.deepEqual(replay, keys);
+
+  const rngCompact = createRng(11);
+  for (let i = 0; i < 200; i++) {
+    const k = pickVehicleType(rngCompact, ROAD_CLASS.ARTERIAL, arterial, 'five_way');
+    assert.ok(k !== 'semi_truck' && k !== 'articulated_bus', `Compact scenario must not spawn ${k}`);
+  }
+  const rngLocal = createRng(12);
+  for (let i = 0; i < 200; i++) {
+    const k = pickVehicleType(rngLocal, ROAD_CLASS.LOCAL, { onRoad: true, laneWidth: 2.5 }, 'urban_grid');
+    assert.ok(k === 'car' || k === 'van', `Narrow local road must only spawn car/van, got ${k}`);
+  }
+});
+
+test('Single-thread world exposes ego vehicle type switching, heavy keep-right flag and typed stalls', () => {
+  const world = new SimulationWorld({
+    scenarioId: 'urban_grid',
+    agentCount: 8,
+    seed: 2026,
+    egoVehicleType: 'semi_truck',
+    heavyKeepRightEnabled: false,
+    mixedFleetEnabled: false,
+  });
+  assert.equal(world.ego.vehicleType, 'semi_truck');
+  assert.equal(world.ego.vehicleTypeId, 4);
+  assert.equal(world.ego.hasTrailer, true);
+  assert.equal(world.heavyKeepRightEnabled, false);
+  for (const a of world.getAllAgents()) {
+    if (a.vehicle.id !== 'ego') assert.equal(a.vehicle.vehicleType, 'car');
+  }
+  assert.equal(world.setEgoVehicleType('bus'), 'bus');
+  assert.equal(world.ego.vehicleType, 'bus');
+  assert.equal(world.ego.vehicleTypeId, 2);
+  assert.equal(world.ego.hasTrailer, false);
+  assert.equal(world.ego.length, 8.8);
+  assert.equal(world.setEgoVehicleType(4), 'semi_truck');
+  assert.equal(world.ego.hasTrailer, true);
+
+  assert.equal(world.setHeavyKeepRightEnabled(false), false);
+  assert.equal(world.heavyKeepRightEnabled, false);
+  assert.equal(world.trafficManager.heavyKeepRightEnabled, false);
+  assert.equal(world.setHeavyKeepRightEnabled(true), true);
+  assert.equal(world.trafficManager.heavyKeepRightEnabled, true);
+
+  const stalled = world.addStalledCar(100, 121.9, 0, 0, 'bus');
+  assert.ok(stalled);
+  assert.equal(stalled.vehicleType, 'bus');
+  assert.equal(stalled.vehicleTypeId, 2);
+  assert.equal(stalled.circleCount, 4);
+  assert.equal(stalled.hasTrailer, false);
+  const stalledSemi = world.addStalledCar(120, 121.9, 0, 0, 'semi_truck');
+  assert.ok(stalledSemi);
+  assert.equal(stalledSemi.vehicleType, 'semi_truck');
+  assert.equal(stalledSemi.vehicleTypeId, 4);
+  assert.equal(stalledSemi.hasTrailer, true);
+  assert.equal(stalledSemi.circleCount, 5);
+  assert.ok(Math.abs(wrapAngle(stalledSemi.trailerTheta)) < 1e-6);
 });

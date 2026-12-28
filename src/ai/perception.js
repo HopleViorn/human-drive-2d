@@ -1,6 +1,37 @@
-import { clamp, polygonEdges, raySegmentIntersect, createRng, randn, wrapAngle, angleDiff } from '../core/math.js';
-import { getObbCorners } from '../core/math.js';
-import { RULE_GEOMETRY, ROAD_CLASS } from '../core/presets.js';
+import {
+  angleDiff, clamp, createRng, getObbCorners, getVehicleEnvelopeRadius, getVehicleObbParts,
+  polygonEdges, randn, raySegmentIntersect, wrapAngle,
+} from '../core/math.js';
+import { getVehicleType, RULE_GEOMETRY, ROAD_CLASS } from '../core/presets.js';
+import { getTrailerYawRate } from '../sim/vehicle.js';
+
+function rayBoxDistance(ox, oy, dx, dy, box) {
+  const px = ox - box.x;
+  const py = oy - box.y;
+  const x = px * box.cos + py * box.sin;
+  const y = py * box.cos - px * box.sin;
+  const vx = dx * box.cos + dy * box.sin;
+  const vy = dy * box.cos - dx * box.sin;
+  let near = 0;
+  let far = Infinity;
+  if (Math.abs(vx) < 1e-8) {
+    if (Math.abs(x) > box.halfLength) return Infinity;
+  } else {
+    const t1 = (-box.halfLength - x) / vx;
+    const t2 = (box.halfLength - x) / vx;
+    near = Math.max(near, Math.min(t1, t2));
+    far = Math.min(far, Math.max(t1, t2));
+  }
+  if (Math.abs(vy) < 1e-8) {
+    if (Math.abs(y) > box.halfWidth) return Infinity;
+  } else {
+    const t1 = (-box.halfWidth - y) / vy;
+    const t2 = (box.halfWidth - y) / vy;
+    near = Math.max(near, Math.min(t1, t2));
+    far = Math.min(far, Math.max(t1, t2));
+  }
+  return near <= far ? near : Infinity;
+}
 
 export class HumanPerception {
   constructor(costmap, seed = 42) {
@@ -22,6 +53,10 @@ export class HumanPerception {
     this.lastVisibleIds = new Set();
     this.lastVisiblePedIds = new Set();
     this._culledSegs = [];
+    this._occluders = [];
+    this._occluderPool = [];
+    this._obbParts = [{}, {}];
+    this._trailerPose = {};
     this._nearbyBuf = [];
     this._nearbyPedBuf = [];
   }
@@ -40,9 +75,10 @@ export class HumanPerception {
   }
 
   getEyePosition(ego) {
+    const forward = 0.65 + Math.max(0, ((ego.length ?? 4.4) - 4.4) * 0.5);
     return {
-      x: ego.x + Math.cos(ego.theta) * 0.65,
-      y: ego.y + Math.sin(ego.theta) * 0.65,
+      x: ego.x + Math.cos(ego.theta) * forward,
+      y: ego.y + Math.sin(ego.theta) * forward,
     };
   }
 
@@ -54,13 +90,57 @@ export class HumanPerception {
       segs.push({ seg: base[i], kind: 'building' });
     }
     for (let i = 0; i < stalledCars.length; i++) {
-      const c = stalledCars[i];
-      const edges = polygonEdges(getObbCorners(c));
-      for (let j = 0; j < edges.length; j++) {
-        segs.push({ seg: edges[j], kind: 'car' });
+      const parts = getVehicleObbParts(stalledCars[i], this._obbParts);
+      for (let j = 0; j < parts.length; j++) {
+        const edges = polygonEdges(getObbCorners(parts[j]));
+        for (let k = 0; k < edges.length; k++) segs.push({ seg: edges[k], kind: 'car' });
       }
     }
     return segs;
+  }
+
+  collectVehicleOccluders(ego, eye, vehicles, stalledCars) {
+    const boxes = this._occluders;
+    const egoZ = ego.z ?? ego.level ?? 0;
+    boxes.length = 0;
+    for (let group = 0; group < 2; group++) {
+      const list = group === 0 ? vehicles : stalledCars;
+      for (let i = 0; i < list.length; i++) {
+        const v = list[i];
+        if (v.id === ego.id || Math.abs((v.z ?? v.level ?? 0) - egoZ) >= RULE_GEOMETRY.elevationSep) continue;
+        if (!v.vehicleParams?.trailer && (v.length ?? 0) < 8) continue;
+        const reach = this.maxRange + getVehicleEnvelopeRadius(v);
+        if ((v.x - eye.x) ** 2 + (v.y - eye.y) ** 2 > reach * reach) continue;
+        const parts = getVehicleObbParts(v, this._obbParts);
+        for (let j = 0; j < parts.length; j++) {
+          const p = parts[j];
+          const box = this._occluderPool[boxes.length] ||= {};
+          box.id = v.id;
+          box.x = p.x;
+          box.y = p.y;
+          box.cos = Math.cos(p.theta);
+          box.sin = Math.sin(p.theta);
+          box.halfLength = p.length * 0.5;
+          box.halfWidth = p.width * 0.5;
+          box.radius = Math.hypot(box.halfLength, box.halfWidth);
+          boxes.push(box);
+        }
+      }
+    }
+  }
+
+  castVehicleRay(ox, oy, dx, dy, maxDist, targetId) {
+    let best = maxDist;
+    for (let i = 0; i < this._occluders.length; i++) {
+      const box = this._occluders[i];
+      if (box.id === targetId) continue;
+      const px = box.x - ox;
+      const py = box.y - oy;
+      const proj = px * dx + py * dy;
+      if (proj < -box.radius || proj > best + box.radius || Math.abs(px * dy - py * dx) > box.radius) continue;
+      best = Math.min(best, rayBoxDistance(ox, oy, dx, dy, box));
+    }
+    return best;
   }
 
   castRay(ox, oy, dx, dy, maxDist, buildingSegs) {
@@ -77,7 +157,7 @@ export class HumanPerception {
     return { dist: bestT, x: ox + dx * bestT, y: oy + dy * bestT, hitKind };
   }
 
-  hasLineOfSight(ox, oy, tx, ty, buildingSegs) {
+  hasLineOfSight(ox, oy, tx, ty, buildingSegs, targetId = null) {
     const dx = tx - ox;
     const dy = ty - oy;
     const dist = Math.hypot(dx, dy);
@@ -89,7 +169,17 @@ export class HumanPerception {
       const t = raySegmentIntersect(ox, oy, ux, uy, s[0], s[1], s[2], s[3]);
       if (t < dist - 0.65) return false;
     }
-    return true;
+    return this.castVehicleRay(ox, oy, ux, uy, dist, targetId) >= dist - 0.65;
+  }
+
+  canSeeVehiclePoint(eye, x, y, heading, halfFov, rearRange, buildingSegs, id) {
+    const dx = x - eye.x;
+    const dy = y - eye.y;
+    const d2 = dx * dx + dy * dy;
+    if (d2 > this.maxRange * this.maxRange) return false;
+    if (d2 > rearRange * rearRange && Math.abs(angleDiff(Math.atan2(dy, dx), heading)) > halfFov) return false;
+    if (d2 < 5.5 * 5.5) return true;
+    return this.hasLineOfSight(eye.x, eye.y, x, y, buildingSegs, id);
   }
 
   collectLocalBuildingSegments(ox, oy, range) {
@@ -121,7 +211,12 @@ export class HumanPerception {
     const eye = this.getEyePosition(ego);
     const buildingSegs =
       egoLevel >= 1 && egoZ >= 0.7 ? [] : this.collectLocalBuildingSegments(eye.x, eye.y, this.maxRange);
+    const vehList = spatialGrid?.count
+      ? spatialGrid.queryRadius(eye.x, eye.y, this.maxRange + Math.max(1, spatialGrid.maxVehicleEnvelope), this._nearbyBuf)
+      : (npcs || []);
+    this.collectVehicleOccluders(ego, eye, vehList, stalledCars);
     const halfFov = this.fovRad * 0.5;
+    const rearRange = this.rearRange + Math.max(0, getVehicleEnvelopeRadius(ego) - 2.4);
     const rayData = [];
     const polygon = [];
 
@@ -133,6 +228,7 @@ export class HumanPerception {
       const dx = Math.cos(absAng);
       const dy = Math.sin(absAng);
       const hit = this.castRay(eye.x, eye.y, dx, dy, this.maxRange, buildingSegs);
+      const vehicleDist = this.castVehicleRay(eye.x, eye.y, dx, dy, hit.dist, null);
       rayData.push({
         relAng,
         absAng,
@@ -143,55 +239,65 @@ export class HumanPerception {
         y: hit.y,
         hitKind: hit.hitKind,
       });
-      polygon.push([hit.x, hit.y]);
+      polygon.push([eye.x + dx * vehicleDist, eye.y + dy * vehicleDist]);
     }
     this.lastPolygon = polygon;
 
     // 2. Determine currently visible vehicles (forward FOV + short rear mirror bubble)
     const nowVisible = new Map();
     const visibleIds = new Set();
-    const vehList = spatialGrid
-      ? spatialGrid.queryRadius(eye.x, eye.y, this.maxRange + 1.0, this._nearbyBuf)
-      : npcs;
     for (let group = 0; group < 2; group++) {
       const list = group === 0 ? vehList : stalledCars;
       for (let i = 0; i < list.length; i++) {
         const v = list[i];
         if (v.id === ego.id) continue;
-        const vz = v.z !== undefined ? v.z : (v.level || 0);
+        const vz = v.z ?? v.level ?? 0;
         if (Math.abs(vz - egoZ) >= elevSep) continue;
-        const dx = v.x - eye.x;
-        const dy = v.y - eye.y;
-        const distSq = dx * dx + dy * dy;
-        if (distSq > this.maxRange * this.maxRange) continue;
-        const dist = Math.sqrt(distSq);
-        const angTo = Math.atan2(dy, dx);
-        const rel = Math.abs(angleDiff(angTo, ego.theta));
-        const inForwardFov = rel <= halfFov;
-        const inRearMirror = dist <= this.rearRange;
-        if (!inForwardFov && !inRearMirror) continue;
-
-        if (dist < 5.5 || this.hasLineOfSight(eye.x, eye.y, v.x, v.y, buildingSegs)) {
-          visibleIds.add(v.id);
-          nowVisible.set(v.id, {
-            id: v.id,
-            x: v.x,
-            y: v.y,
-            theta: v.theta,
-            v: v.v,
-            vx: v.v * Math.cos(v.theta),
-            vy: v.v * Math.sin(v.theta),
-            length: v.length || 4.4,
-            width: v.width || 1.9,
-            circleOffset: v.circleOffset !== undefined ? v.circleOffset : 1.15,
-            circleRadius: v.circleRadius !== undefined ? v.circleRadius : 1.0,
-            isPhantom: false,
-            turnSignal: v.turnSignal || 0,
-            level: v.level || 0,
-            z: vz,
-            dist,
-          });
+        let visible = this.canSeeVehiclePoint(eye, v.x, v.y, ego.theta, halfFov, rearRange, buildingSegs, v.id);
+        let viewX = v.x;
+        let viewY = v.y;
+        if (!visible && v.hasTrailer) {
+          const tail = getVehicleObbParts(v, this._obbParts)[1];
+          if (tail) {
+            viewX = tail.x;
+            viewY = tail.y;
+            visible = this.canSeeVehiclePoint(eye, viewX, viewY, ego.theta, halfFov, rearRange, buildingSegs, v.id);
+          }
         }
+        if (!visible) continue;
+        const spec = v.vehicleParams || getVehicleType(v.vehicleType ?? v.vehicleTypeId);
+        const yawRate = v.yawRate ?? (v.v / (v.wheelbase ?? spec.wheelbase)) * Math.tan(v.delta || 0);
+        const trailerTheta = v.trailerTheta ?? v.theta;
+        const hasTrailer = v.hasTrailer ?? Boolean(spec.trailer);
+        visibleIds.add(v.id);
+        nowVisible.set(v.id, {
+          id: v.id,
+          x: v.x,
+          y: v.y,
+          theta: v.theta,
+          v: v.v,
+          vx: v.v * Math.cos(v.theta),
+          vy: v.v * Math.sin(v.theta),
+          length: v.length ?? spec.length,
+          width: v.width ?? spec.width,
+          wheelbase: v.wheelbase ?? spec.wheelbase,
+          circleOffset: v.circleOffset ?? spec.circleOffset,
+          circleRadius: v.circleRadius ?? spec.circleRadius,
+          vehicleType: spec.key,
+          vehicleTypeId: spec.typeId,
+          vehicleParams: spec,
+          bodyCircleCount: v.bodyCircleCount ?? spec.bodyCircleCount,
+          circleCount: v.circleCount ?? spec.circleCount,
+          hasTrailer,
+          trailerTheta,
+          yawRate,
+          trailerYawRate: v.trailerYawRate ?? (hasTrailer ? getTrailerYawRate(spec, v.theta, trailerTheta, v.v, yawRate) : 0),
+          isPhantom: false,
+          turnSignal: v.turnSignal || 0,
+          level: v.level || 0,
+          z: vz,
+          dist: Math.hypot(viewX - eye.x, viewY - eye.y),
+        });
       }
     }
     this.lastVisibleIds = visibleIds;

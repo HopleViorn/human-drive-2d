@@ -1,6 +1,100 @@
-import { clamp } from '../core/math.js';
-import { RULE_GEOMETRY } from '../core/presets.js';
+import * as mathCore from '../core/math.js';
+import { RULE_GEOMETRY, ROAD_CLASS, isHeavyVehicle as presetIsHeavyVehicle } from '../core/presets.js';
 import { getLaneCenterOffset } from '../map/costmap.js';
+
+const clamp = mathCore.clamp;
+
+const DEFAULT_VEHICLE_LENGTH = 4.4;
+const DEFAULT_VEHICLE_WIDTH = 1.9;
+const BASE_PAIR_LENGTH = 8.8;
+const HEAVY_KEEP_RIGHT_WEIGHT = 0.85;
+const SIDE_CLEARANCE_MARGIN = 1.2;
+const REAR_SCAN_DIST = 26.0;
+const FRONT_SCAN_DIST = 24.0;
+const HEAVY_OVERTAKE_SCALE = 1.8;
+
+export function getVehicleKeepRightWeight(veh) {
+  if (!veh) return 0;
+  const vp = veh.vehicleParams;
+  if (vp && Number.isFinite(vp.keepRightWeight)) return vp.keepRightWeight;
+  if (Number.isFinite(veh.keepRightWeight)) return veh.keepRightWeight;
+  return 0;
+}
+
+export function isHeavyVehicle(veh) {
+  if (!veh) return false;
+  if (veh.vehicleParams && Number.isFinite(veh.vehicleParams.keepRightWeight)) {
+    return presetIsHeavyVehicle(veh);
+  }
+  return getVehicleKeepRightWeight(veh) >= HEAVY_KEEP_RIGHT_WEIGHT;
+}
+
+function getVehicleTotalLength(veh) {
+  if (!veh) return DEFAULT_VEHICLE_LENGTH;
+  const vp = veh.vehicleParams;
+  if (vp) {
+    if (Number.isFinite(vp.totalLength)) return vp.totalLength;
+    if (Number.isFinite(vp.length)) return vp.length;
+  }
+  if (Number.isFinite(veh.totalLength)) return veh.totalLength;
+  if (Number.isFinite(veh.length)) return veh.length;
+  return DEFAULT_VEHICLE_LENGTH;
+}
+
+function getVehicleBodyLength(veh) {
+  if (!veh) return DEFAULT_VEHICLE_LENGTH;
+  const vp = veh.vehicleParams;
+  if (vp && Number.isFinite(vp.length)) return vp.length;
+  if (Number.isFinite(veh.length)) return veh.length;
+  return getVehicleTotalLength(veh);
+}
+
+function getVehicleWidth(veh) {
+  if (!veh) return DEFAULT_VEHICLE_WIDTH;
+  const vp = veh.vehicleParams;
+  if (vp && Number.isFinite(vp.width)) return vp.width;
+  if (Number.isFinite(veh.width)) return veh.width;
+  return DEFAULT_VEHICLE_WIDTH;
+}
+
+// Absolute OBB (tractor + trailer, if any) projection onto a unit axis.
+// Prefers the shared geometry helper; falls back to a tractor-front-anchored
+// bounding rectangle when only plain geometry fields are available.
+function projectVehicle(veh, axisX, axisY, out) {
+  const hasGeom =
+    veh &&
+    (veh.vehicleParams || Number.isFinite(veh.length) || Number.isFinite(veh.totalLength));
+  if (hasGeom && typeof mathCore.getVehicleProjection === 'function') {
+    return mathCore.getVehicleProjection(veh, axisX, axisY, out);
+  }
+  const totalLen = getVehicleTotalLength(veh);
+  const bodyLen = getVehicleBodyLength(veh);
+  const width = getVehicleWidth(veh);
+  const th = veh && Number.isFinite(veh.theta) ? veh.theta : 0;
+  const c = Math.cos(th);
+  const s = Math.sin(th);
+  const cx = veh ? veh.x || 0 : 0;
+  const cy = veh ? veh.y || 0 : 0;
+  const centerProj = cx * axisX + cy * axisY;
+  const headingDot = c * axisX + s * axisY;
+  const widthDot = -s * axisX + c * axisY;
+  const frontProj = centerProj + bodyLen * 0.5 * headingDot;
+  const tailProj = frontProj - totalLen * headingDot;
+  const halfWidth = width * 0.5 * Math.abs(widthDot);
+  out.min = Math.min(frontProj, tailProj) - halfWidth;
+  out.max = Math.max(frontProj, tailProj) + halfWidth;
+  return out;
+}
+
+function isArterialOrExpressway(roadClass) {
+  return (
+    roadClass === ROAD_CLASS.ARTERIAL ||
+    roadClass === ROAD_CLASS.EXPRESSWAY ||
+    roadClass === 0 ||
+    roadClass === undefined ||
+    roadClass === null
+  );
+}
 
 function makeLaneScratch() {
   return {
@@ -35,6 +129,8 @@ export class LaneChangeManager {
 
     this._egoLane = makeLaneScratch();
     this._obsLane = makeLaneScratch();
+    this._egoProj = { min: 0, max: 0 };
+    this._obsProj = { min: 0, max: 0 };
     this._directive = {
       state: 'KEEP',
       currentLaneIdx: 0,
@@ -203,6 +299,10 @@ export class LaneChangeManager {
       opts.distToJunctionEntry !== undefined ? opts.distToJunctionEntry : Infinity;
     const trafficLights = opts.trafficLights || null;
     const simTime = opts.simTime || 0;
+    const heavyKeepRightEnabled =
+      opts.heavyKeepRightEnabled !== undefined ? Boolean(opts.heavyKeepRightEnabled) : true;
+    const heavyVehicle = isHeavyVehicle(ego);
+    const heavyKeepRightActive = heavyVehicle && heavyKeepRightEnabled;
 
     const targetSpeed = driverParams ? driverParams.targetSpeed : 8.2;
     const ruleWeight = driverParams ? driverParams.ruleWeight : 1.0;
@@ -263,6 +363,9 @@ export class LaneChangeManager {
     const fy = Math.sin(ego.theta);
     const isMultiLane = laneCount >= 2;
     const alreadyInOncoming = !isOneWay && egoLane.signedOff * desiredSign < -0.15;
+    const egoTotalLength = getVehicleTotalLength(ego);
+    const egoProj = this._egoProj;
+    projectVehicle(ego, fx, fy, egoProj);
 
     if (this.lastDesiredSign !== 0 && this.lastDesiredSign !== desiredSign) {
       this.state = 'KEEP';
@@ -357,16 +460,21 @@ export class LaneChangeManager {
       const checkTargetLane = (candIdx, isMandatory) => {
         const candOff = getLaneCenterOffset(candIdx, desiredSign, hw, laneCount, isOneWay);
         let minFrontLeadV = Infinity;
+        let minFrontGap = Infinity;
         let emergencyConflict = false;
         let safe = true;
+        const egoMin = egoProj.min;
+        const egoMax = egoProj.max;
+        const obsProj = this._obsProj;
 
         for (let i = 0; i < list.length; i++) {
           const o = list[i];
           if (o.isPhantom) continue;
-          const dx = o.x - ego.x;
-          const dy = o.y - ego.y;
-          const along = dx * fx + dy * fy;
-          if (along < -30.0 || along > 28.0) continue;
+
+          projectVehicle(o, fx, fy, obsProj);
+          const obsMin = obsProj.min;
+          const obsMax = obsProj.max;
+          if (obsMax < egoMin - REAR_SCAN_DIST || obsMin > egoMax + FRONT_SCAN_DIST) continue;
 
           costmap.sampleLaneInfo(o.x, o.y, ego.theta, obsLane, undefined, undefined, o.level ?? egoLevel);
           if (
@@ -379,39 +487,50 @@ export class LaneChangeManager {
             continue;
           }
 
-          // Side-by-side physical overlap
-          if (along > -5.5 && along < 6.0) {
+          // Scale clearance windows and TTC margins by combined total length (incl. trailers).
+          const pairScale = clamp(
+            (egoTotalLength + getVehicleTotalLength(o)) / BASE_PAIR_LENGTH,
+            1.0,
+            2.4
+          );
+          const sideMargin = SIDE_CLEARANCE_MARGIN * pairScale;
+
+          // Side-by-side physical overlap (longitudinal projection overlap)
+          if (obsMax > egoMin - sideMargin && obsMin < egoMax + sideMargin) {
             safe = false;
             emergencyConflict = true;
             continue;
           }
 
           // Rear approaching vehicle TTC gap check
-          if (along <= -5.5 && along > -30.0) {
-            const gap = -along - 4.8;
+          if (obsMax <= egoMin - sideMargin) {
+            const gap = egoMin - obsMax;
+            if (gap > REAR_SCAN_DIST) continue;
             const vClose = o.v - ego.v;
-            if (gap < 2.2) {
+            if (gap < 2.2 * pairScale) {
               safe = false;
-              if (gap < 1.5) emergencyConflict = true;
+              if (gap < 1.5 * pairScale) emergencyConflict = true;
             } else if (vClose > 0.3) {
               const ttc = gap / vClose;
-              if (ttc < 2.2 || gap < 4.5 + vClose * 1.4) {
+              if (ttc < 2.2 * pairScale || gap < (4.5 + vClose * 1.4) * pairScale) {
                 safe = false;
-                if (ttc < 0.75) emergencyConflict = true;
+                if (ttc < 0.75 * pairScale) emergencyConflict = true;
               }
             }
             continue;
           }
 
           // Front vehicle in target lane TTC & forward gain check
-          if (along >= 6.0 && along < 28.0) {
-            const gap = along - 4.8;
+          if (obsMin >= egoMax + sideMargin) {
+            const gap = obsMin - egoMax;
+            if (gap > FRONT_SCAN_DIST) continue;
             const vClose = ego.v - o.v;
-            if (vClose > 0.5 && gap / vClose < 1.8) {
+            if (vClose > 0.5 && gap / vClose < 1.8 * pairScale) {
               safe = false;
-              if (gap < 1.5 || gap / vClose < 0.75) emergencyConflict = true;
+              if (gap < 1.5 * pairScale || gap / vClose < 0.75 * pairScale) emergencyConflict = true;
             }
             if (o.v < minFrontLeadV) minFrontLeadV = o.v;
+            if (gap < minFrontGap) minFrontGap = gap;
             if (!isMandatory && o.v < statSpeed && (o.observedStationarySec || 0) >= statDur) {
               safe = false;
             }
@@ -422,7 +541,7 @@ export class LaneChangeManager {
           safe = false;
         }
 
-        return { safe, emergencyConflict };
+        return { safe, emergencyConflict, minFrontLeadV, minFrontGap };
       };
 
       if (this.state === 'BORROW_WAIT' || this.state === 'BORROW_COMMITTED' || this.state === 'BORROW_RETURN') {
@@ -503,25 +622,56 @@ export class LaneChangeManager {
       // KEEP or PREPARE
       let wantIdx = -1;
       let isMandatory = false;
+      const isLaneAllowedByJunction = (candIdx) =>
+        !(
+          costmap.hasRoadHierarchy &&
+          allowedLaneIndices &&
+          allowedLaneIndices.length > 0 &&
+          distToJunctionEntry < 48.0 &&
+          !allowedLaneIndices.includes(candIdx)
+        );
       const pickBestAdjacent = (mandatory) => {
         const cands = [];
-        if (curIdx - 1 >= 0) cands.push(curIdx - 1); // prefer inner/left overtake first
-        if (curIdx + 1 < laneCount) cands.push(curIdx + 1);
+        if (heavyKeepRightActive) {
+          // Heavy vehicles prefer merging right; fall back to the left lane only if needed.
+          if (curIdx + 1 < laneCount) cands.push(curIdx + 1);
+          if (curIdx - 1 >= 0) cands.push(curIdx - 1);
+        } else {
+          if (curIdx - 1 >= 0) cands.push(curIdx - 1); // prefer inner/left overtake first
+          if (curIdx + 1 < laneCount) cands.push(curIdx + 1);
+        }
         for (let i = 0; i < cands.length; i++) {
-          if (
-            !mandatory &&
-            costmap.hasRoadHierarchy &&
-            allowedLaneIndices &&
-            allowedLaneIndices.length > 0 &&
-            distToJunctionEntry < 48.0 &&
-            !allowedLaneIndices.includes(cands[i])
-          ) {
+          const cand = cands[i];
+          if (!mandatory && !isLaneAllowedByJunction(cand)) {
             continue;
           }
-          if (checkTargetLane(cands[i], mandatory).safe) return cands[i];
+          if (
+            heavyKeepRightActive &&
+            !mandatory &&
+            laneCount >= 3 &&
+            cand === 0 &&
+            isArterialOrExpressway(egoLane.roadClass)
+          ) {
+            // Keep heavy vehicles out of the innermost fast lane unless forced by a blockage.
+            continue;
+          }
+          if (checkTargetLane(cand, mandatory).safe) return cand;
         }
         return -1;
       };
+
+      const heavyRightWanted =
+        heavyKeepRightActive &&
+        targetLanePreference === null &&
+        curIdx < laneCount - 1 &&
+        this.cooldownTimer <= 0 &&
+        ego.v > 1.2 &&
+        !hasActiveRedStop &&
+        !waitingAtRedLight &&
+        !hasYieldStop &&
+        !(costmap.hasRoadHierarchy && distToJunctionEntry < 14.0) &&
+        isLaneAllowedByJunction(curIdx + 1) &&
+        !this._isQueuedTraffic(ego, list, costmap, trafficLights, simTime, isMultiLane, egoLevel);
 
       if (blockageAhead) {
         isMandatory = true;
@@ -538,17 +688,33 @@ export class LaneChangeManager {
         if (checkTargetLane(stepIdx, true).safe) {
           wantIdx = stepIdx;
         }
-      } else if (
-        slowLeadInLane &&
-        !hasActiveRedStop &&
-        !hasYieldStop &&
-        !(costmap.hasRoadHierarchy && distToJunctionEntry < 14.0) &&
-        this.cooldownTimer <= 0 &&
-        ((slowLeadV < 1.6 && this.slowLeadTimer >= 0.45) ||
-          (patienceRelief > 0.15 && slowLeadV < targetSpeed * 0.6))
-      ) {
-        isMandatory = false;
-        wantIdx = pickBestAdjacent(false);
+      } else {
+        if (heavyRightWanted) {
+          // Priority 3: heavy vehicle returns to the rightmost lane when safe and unobstructed.
+          const rightCheck = checkTargetLane(curIdx + 1, false);
+          const rightBlockedBySlower =
+            Number.isFinite(rightCheck.minFrontLeadV) && rightCheck.minFrontLeadV < ego.v - 0.5;
+          if (rightCheck.safe && !rightBlockedBySlower) {
+            isMandatory = false;
+            wantIdx = curIdx + 1;
+          }
+        }
+        if (
+          wantIdx === -1 &&
+          slowLeadInLane &&
+          !(heavyKeepRightActive && targetLanePreference !== null) &&
+          !hasActiveRedStop &&
+          !hasYieldStop &&
+          !(costmap.hasRoadHierarchy && distToJunctionEntry < 14.0) &&
+          this.cooldownTimer <= 0 &&
+          ((slowLeadV < 1.6 &&
+            this.slowLeadTimer >= 0.45 * (heavyKeepRightActive ? HEAVY_OVERTAKE_SCALE : 1.0)) ||
+            (patienceRelief > 0.15 * (heavyKeepRightActive ? HEAVY_OVERTAKE_SCALE : 1.0) &&
+              slowLeadV < targetSpeed * 0.6))
+        ) {
+          isMandatory = false;
+          wantIdx = pickBestAdjacent(false);
+        }
       }
 
       if (wantIdx !== -1) {

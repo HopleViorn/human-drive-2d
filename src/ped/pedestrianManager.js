@@ -1,4 +1,4 @@
-import { clamp, createRng } from '../core/math.js';
+import { clamp, createRng, getVehicleProjection } from '../core/math.js';
 import { RULE_GEOMETRY } from '../core/presets.js';
 import { SpatialGrid } from '../core/spatialGrid.js';
 import {
@@ -37,6 +37,7 @@ export class PedestrianManager {
     this.pedSpatialGrid = new SpatialGrid(this.worldWidth, this.worldHeight, 8, MAX_PEDESTRIANS);
     this._pedBuf = [];
     this._vehBuf = [];
+    this._vehicleProjection = {};
 
     this._edgeMap = new Map();
     this._sidewalkEdges = [];
@@ -240,6 +241,11 @@ export class PedestrianManager {
     if (!stalledCars || stalledCars.length === 0) return false;
     for (let i = 0; i < stalledCars.length; i++) {
       const sc = stalledCars[i];
+      if ((sc.z ?? sc.level ?? 0) >= RULE_GEOMETRY.elevationSep) continue;
+      if (sc.hasTrailer || (sc.length ?? 0) > 4.5) {
+        if (this.getCrosswalkVehicleGap(cw, sc, 0.65) <= 0) return true;
+        continue;
+      }
       const dx = sc.x - cw.cx;
       const dy = sc.y - cw.cy;
       const along = dx * cw.ux + dy * cw.uy;
@@ -251,6 +257,16 @@ export class PedestrianManager {
     return false;
   }
 
+  getCrosswalkVehicleGap(cw, vehicle, padding = 0) {
+    const tangent = cw.cx * cw.ux + cw.cy * cw.uy;
+    const normal = cw.cx * cw.nx + cw.cy * cw.ny;
+    const span = cw.roadHalfWidth + padding;
+    const proj = getVehicleProjection(vehicle, cw.ux, cw.uy, this._vehicleProjection);
+    if (proj.min > tangent + span || proj.max < tangent - span) return Infinity;
+    getVehicleProjection(vehicle, cw.nx, cw.ny, proj);
+    return Math.max(proj.min - normal, normal - proj.max) - cw.width * 0.5 - padding;
+  }
+
   canStartCrossing(cw, simTime, trafficLights, vehicleSpatialGrid, allVehicles, stalledCars) {
     const sig = trafficLights ? trafficLights.getCrosswalkPedSignal(cw, simTime) : 'unsignalized';
     if (sig !== 'unsignalized' && sig !== 'walk') {
@@ -260,7 +276,7 @@ export class PedestrianManager {
       return false;
     }
 
-    const queryR = sig === 'unsignalized' ? 32.0 : 24.0;
+    const queryR = (sig === 'unsignalized' ? 32.0 : 24.0) + Math.max(0, (vehicleSpatialGrid?.maxVehicleEnvelope ?? 0) - 2.4);
     const nearby = vehicleSpatialGrid
       ? vehicleSpatialGrid.queryRadius(cw.cx, cw.cy, queryR, this._vehBuf)
       : (allVehicles || []);
@@ -275,17 +291,19 @@ export class PedestrianManager {
       const speed = Math.max(0, v.v);
       const vDotN = Math.cos(v.theta) * cw.nx + Math.sin(v.theta) * cw.ny;
 
-      if (Math.abs(along) > cw.roadHalfWidth + 1.6) continue;
+      const longVehicle = v.hasTrailer || (v.length ?? 0) > 4.5;
+      if (!longVehicle && Math.abs(along) > cw.roadHalfWidth + 1.6) continue;
 
       const overlapMargin = Math.abs(v.v) < 0.8 ? 2.25 : 2.6;
-      if (Math.abs(roadDist) < cw.width * 0.5 + overlapMargin) {
+      const shapeGap = longVehicle ? this.getCrosswalkVehicleGap(cw, v, 0.4) : Infinity;
+      if (longVehicle ? shapeGap < 0 : Math.abs(roadDist) < cw.width * 0.5 + overlapMargin) {
         // Vehicle physically overlapping or immediately exiting/entering the crosswalk strip
         return false;
       }
 
       const approaching = roadDist * vDotN < -0.15;
       if (!approaching) continue;
-      const dToCw = Math.abs(roadDist) - 2.2 - cw.width * 0.5;
+      const dToCw = longVehicle ? shapeGap : Math.abs(roadDist) - 2.2 - cw.width * 0.5;
       const approachSpeed = Math.abs(speed * vDotN);
 
       if (sig !== 'unsignalized') {

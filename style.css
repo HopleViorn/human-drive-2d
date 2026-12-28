@@ -143,6 +143,21 @@ html, body {
   font-variant-numeric: tabular-nums;
 }
 
+.chip.clickable {
+  cursor: pointer;
+  user-select: none;
+}
+
+.chip.clickable:hover {
+  border-color: rgba(56, 189, 248, 0.65);
+  color: #7dd3fc;
+}
+
+.chip.clickable:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .chip.mode {
   background: rgba(56, 189, 248, 0.14);
   border-color: rgba(56, 189, 248, 0.45);
@@ -525,6 +540,20 @@ body.is-fullscreen .hud-fs-only {
   width: 8px;
   height: 8px;
   border-radius: 2px;
+}
+
+.vehicle-type-grid {
+  grid-template-columns: 1fr 1fr;
+}
+
+.vehicle-type-grid .seg-btn:last-child:nth-child(odd) {
+  grid-column: 1 / -1;
+}
+
+.vehicle-type-legend i {
+  width: 11px;
+  height: 8px;
+  border-radius: 3px;
 }
 
 .sliders {

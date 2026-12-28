@@ -1,9 +1,84 @@
 import { createRng } from '../core/math.js';
-import { DRIVER_PRESETS, RULE_GEOMETRY } from '../core/presets.js';
+import {
+  DRIVER_PRESETS,
+  RULE_GEOMETRY,
+  ROAD_CLASS,
+  VEHICLE_TYPES,
+  getVehicleType,
+} from '../core/presets.js';
 import { getCachedFlowField } from '../map/flowfield.js';
 import { Vehicle } from './vehicle.js';
 import { AgentController } from '../ai/agentController.js';
 import { planTbtRoute } from '../nav/tbtRouter.js';
+
+const COMPACT_VEHICLE_SCENARIOS = new Set([
+  'five_way',
+  'stalled_overtake',
+  'blind_intersection',
+  'plaza_chaos',
+]);
+const CAR_HALF_LENGTH = 2.2;
+const DEFAULT_LATERAL_PAD = 0.7;
+const ARTICULATED_MIN_LANE_WIDTH = 2.95;
+const BUS_MIN_LANE_WIDTH = 2.75;
+
+function getVehicleTypeList() {
+  if (Array.isArray(VEHICLE_TYPES)) return VEHICLE_TYPES;
+  if (VEHICLE_TYPES && typeof VEHICLE_TYPES === 'object') return Object.values(VEHICLE_TYPES);
+  return [];
+}
+
+const VEHICLE_TYPE_LIST = getVehicleTypeList();
+
+export function pickVehicleType(rng, roadClass, laneInfo, scenario) {
+  if (typeof rng !== 'function') return 'car';
+  const r = rng();
+  const types = VEHICLE_TYPE_LIST;
+  if (types.length === 0) return 'car';
+  const scenarioId = typeof scenario === 'string' ? scenario : (scenario && scenario.id) || '';
+  const compactScenario = COMPACT_VEHICLE_SCENARIOS.has(scenarioId);
+  let rc = roadClass;
+  if ((rc === undefined || rc === null || rc === 0) && laneInfo && laneInfo.roadClass) {
+    rc = laneInfo.roadClass;
+  }
+  const onRoad = laneInfo ? laneInfo.onRoad !== false : true;
+  let laneWidth = 0;
+  if (laneInfo) {
+    if (laneInfo.laneWidth > 0) {
+      laneWidth = laneInfo.laneWidth;
+    } else if (laneInfo.halfWidth > 0 && laneInfo.laneCount > 0) {
+      const fullLaneSpan = laneInfo.isOneWay ? laneInfo.halfWidth * 2 : laneInfo.halfWidth;
+      laneWidth = fullLaneSpan / Math.max(1, laneInfo.laneCount);
+    }
+  }
+  const allowArticulated =
+    !compactScenario &&
+    rc !== ROAD_CLASS.LOCAL &&
+    onRoad &&
+    (laneWidth <= 0 || laneWidth >= ARTICULATED_MIN_LANE_WIDTH);
+  const allowBus = laneWidth <= 0 || laneWidth >= BUS_MIN_LANE_WIDTH;
+
+  let total = 0;
+  const allowed = [];
+  for (let i = 0; i < types.length; i++) {
+    const spec = types[i];
+    if (!spec) continue;
+    const share = spec.fleetShare > 0 ? spec.fleetShare : 0;
+    if (share <= 0) continue;
+    if (spec.trailer && !allowArticulated) continue;
+    if (spec.key === 'bus' && !allowBus) continue;
+    allowed.push(spec);
+    total += share;
+  }
+  if (allowed.length === 0) return 'car';
+  const u = r >= 0 && r < 1 ? r : 0;
+  let ticket = u * total;
+  for (let i = 0; i < allowed.length; i++) {
+    ticket -= allowed[i].fleetShare;
+    if (ticket < 0) return allowed[i].key;
+  }
+  return allowed[allowed.length - 1].key;
+}
 
 function computeForwardGraphDistances(roadGraph, startX, startY, startTheta, startLevel) {
   const edgeCount = roadGraph.edgeCount || roadGraph.edges.length;
@@ -129,6 +204,13 @@ export class TrafficManager {
     this.costmap = costmap;
     this.seed = seed;
     this.rng = createRng(seed + 503);
+    this.typeRng = createRng(seed + 811);
+    this.heavyKeepRightEnabled =
+      options && options.heavyKeepRightEnabled !== undefined
+        ? Boolean(options.heavyKeepRightEnabled)
+        : true;
+    this.mixedFleetEnabled =
+      options && options.mixedFleetEnabled !== undefined ? Boolean(options.mixedFleetEnabled) : true;
     this.agents = [];
     this.idSeq = 1;
     this.targetCount = Math.max(0, (scenario.defaultAgentCount || 4) - 1);
@@ -177,32 +259,334 @@ export class TrafficManager {
     this.idSeq = 1;
     this.tripsCompleted = 0;
     this.rng = createRng(this.seed + 503);
+    this.typeRng = createRng(this.seed + 811);
     this.targetCount = Math.max(0, targetNpcCount);
     this.fillUpToTarget(egoController, stalledCars, 0, planInterval);
   }
 
-  canSpawnAt(x, y, egoVehicle, stalledCars, minClear = 12.0, level = 0) {
-    if (!this.costmap.isWalkableWorld(x, y, level)) return false;
-    const z = this.costmap.sampleElevation(x, y, level);
-    const sep = RULE_GEOMETRY.elevationSep;
+  _vehicleMetrics(veh, fallbackType = null) {
+    let spec = null;
+    let typeKey = null;
+    if (typeof veh === 'string') {
+      typeKey = veh;
+    } else if (typeof veh === 'number') {
+      typeKey = veh;
+    } else if (veh && typeof veh === 'object') {
+      if (veh.vehicleParams && veh.vehicleParams.totalLength) spec = veh.vehicleParams;
+      const rawType = veh.vehicleType;
+      if (rawType !== undefined && rawType !== null) {
+        if (typeof rawType === 'string' || typeof rawType === 'number') {
+          typeKey = rawType;
+        } else if (typeof rawType === 'object') {
+          spec = rawType;
+          typeKey = rawType.key !== undefined ? rawType.key : null;
+        }
+      }
+      if (typeKey === null && veh.vehicleTypeId !== undefined && veh.vehicleTypeId !== null) {
+        typeKey = veh.vehicleTypeId;
+      }
+    }
+    if (!spec && typeKey === null && fallbackType !== null && fallbackType !== undefined) {
+      typeKey = fallbackType;
+    }
+    if (!spec && typeKey !== null && typeKey !== undefined) {
+      spec = getVehicleType(typeKey);
+    }
+    let totalLength = 0;
+    let width = 0;
+    if (spec) {
+      totalLength = spec.totalLength || spec.length || 0;
+      width = spec.width || 0;
+      if (spec.trailer && spec.trailer.width > width) width = spec.trailer.width;
+    }
+    if (!totalLength && veh && typeof veh === 'object') {
+      totalLength = veh.totalLength || veh.length || 0;
+      width = Math.max(width, veh.width || 0);
+    }
+    if (!totalLength) totalLength = 4.4;
+    if (!width) width = 1.9;
+    const canonicalKey =
+      spec && spec.key !== undefined
+        ? spec.key
+        : (typeof typeKey === 'string' ? typeKey : null);
+    return {
+      spec,
+      typeKey: canonicalKey,
+      totalLength,
+      halfLength: totalLength * 0.5,
+      halfWidth: width * 0.5,
+    };
+  }
+
+  _footprintPointOk(x, y, cosT, sinT, s, latOff, level) {
+    const px = x + cosT * s;
+    const py = y + sinT * s;
+    if (!this.costmap.isWalkableWorld(px, py, level)) return false;
+    if (latOff > 0.2) {
+      const rx = -sinT * latOff;
+      const ry = cosT * latOff;
+      if (!this.costmap.isWalkableWorld(px + rx, py + ry, level)) return false;
+      if (!this.costmap.isWalkableWorld(px - rx, py - ry, level)) return false;
+    }
+    return true;
+  }
+
+  _poseFitsVehicle(pose, spec, level) {
+    const cosT = Math.cos(pose.theta);
+    const sinT = Math.sin(pose.theta);
+    const halfLen = (spec.length || 4.4) * 0.5;
+    let front = halfLen;
+    let rear = -halfLen;
+    let width = spec.width || 1.9;
+    if (spec.trailer) {
+      const trailerLen = spec.trailer.length || 0;
+      const trailerWidth = spec.trailer.width || 0;
+      if (trailerWidth > width) width = trailerWidth;
+      const hitch = spec.hitchOffset || 0;
+      const centerOff = spec.trailerCenterOffset || 0;
+      const trailerRear = hitch - centerOff - trailerLen * 0.5;
+      const trailerFront = hitch - centerOff + trailerLen * 0.5;
+      if (trailerRear < rear) rear = trailerRear;
+      if (trailerFront > front) front = trailerFront;
+    }
+    if (spec.totalLength && front - rear < spec.totalLength - 0.25) {
+      rear = Math.min(rear, front - spec.totalLength);
+    }
+    const latOff = Math.max(0, width * 0.5 - 0.25);
+    const step = 1.6;
+    for (let s = rear; s <= front + 1e-4; s += step) {
+      if (!this._footprintPointOk(pose.x, pose.y, cosT, sinT, s, latOff, level)) return false;
+    }
+    if (!this._footprintPointOk(pose.x, pose.y, cosT, sinT, front, latOff, level)) return false;
+    if (!this._footprintPointOk(pose.x, pose.y, cosT, sinT, rear, latOff, level)) return false;
+    return true;
+  }
+
+  prepareSpawn(start, heavyKeepRightEnabled = true, vehicleType = null) {
+    if (!start) return null;
+    const level = start.level || 0;
+    const baseX = start.x;
+    const baseY = start.y;
+    if (!this.costmap.isWalkableWorld(baseX, baseY, level)) return null;
+    const theta = start.theta || 0;
+    const cosT = Math.cos(theta);
+    const sinT = Math.sin(theta);
+    const laneInfo = {};
+    if (typeof this.costmap.sampleLaneInfo === 'function') {
+      this.costmap.sampleLaneInfo(baseX, baseY, theta, laneInfo, cosT, sinT, level);
+    }
+
+    let requested = vehicleType !== null && vehicleType !== undefined ? vehicleType : null;
+    if (requested === null && start.vehicleType !== undefined && start.vehicleType !== null) {
+      requested = start.vehicleType;
+    }
+    let spec;
+    let typeKey;
+    if (requested !== null) {
+      spec = getVehicleType(requested);
+      typeKey = spec && spec.key !== undefined ? spec.key : (typeof requested === 'string' ? requested : 'car');
+    } else if (this.mixedFleetEnabled) {
+      const roadClass = laneInfo.onRoad ? laneInfo.roadClass || 0 : 0;
+      typeKey = pickVehicleType(this.typeRng, roadClass, laneInfo, this.scenario);
+      spec = getVehicleType(typeKey);
+      typeKey = spec && spec.key !== undefined ? spec.key : typeKey;
+    } else {
+      typeKey = 'car';
+      spec = getVehicleType('car');
+    }
+    if (!spec) {
+      spec = getVehicleType('car');
+      typeKey = 'car';
+    }
+
+    const hasTrailer = Boolean(spec.trailer);
+    if (hasTrailer && !laneInfo.onRoad) return null;
+
+    let x = baseX;
+    let y = baseY;
+    let shifted = false;
     if (
-      egoVehicle &&
-      Math.abs((egoVehicle.z !== undefined ? egoVehicle.z : (egoVehicle.level || 0)) - z) < sep &&
-      Math.hypot(x - egoVehicle.x, y - egoVehicle.y) < minClear
+      heavyKeepRightEnabled &&
+      spec.keepRightWeight > 0 &&
+      laneInfo.onRoad &&
+      laneInfo.laneCount >= 2 &&
+      laneInfo.laneIndex < laneInfo.laneCount - 1 &&
+      laneInfo.outerOff !== undefined &&
+      laneInfo.signedOff !== undefined &&
+      laneInfo.dirX !== undefined &&
+      laneInfo.dirY !== undefined
+    ) {
+      const delta = laneInfo.outerOff - laneInfo.signedOff;
+      if (Math.abs(delta) > 0.05) {
+        const desiredSign = laneInfo.desiredSign || 1;
+        const nx = delta * desiredSign * -laneInfo.dirY;
+        const ny = delta * desiredSign * laneInfo.dirX;
+        const cx = baseX + nx;
+        const cy = baseY + ny;
+        if (this.costmap.isWalkableWorld(cx, cy, level)) {
+          x = cx;
+          y = cy;
+          shifted = true;
+        }
+      }
+    }
+
+    const needFootprint = hasTrailer || (spec.totalLength || spec.length || 0) > 5.0;
+    if (needFootprint) {
+      if (!this._poseFitsVehicle({ x, y, theta }, spec, level)) {
+        if (!shifted) return null;
+        if (!this._poseFitsVehicle({ x: baseX, y: baseY, theta }, spec, level)) return null;
+        x = baseX;
+        y = baseY;
+      }
+    }
+
+    return {
+      ...start,
+      x,
+      y,
+      theta,
+      level,
+      vehicleType: typeKey,
+    };
+  }
+
+  _clearanceBlocked(cand, pose, cosT, sinT, z, other, minClear, sep, lateralPad, ignoreVehicle, aheadMode) {
+    if (!other) return false;
+    const ov = other.vehicle ? other.vehicle : other;
+    if (!ov) return false;
+    if (
+      ignoreVehicle &&
+      (other === ignoreVehicle ||
+        ov === ignoreVehicle ||
+        (ignoreVehicle.id !== undefined && ov.id !== undefined && ignoreVehicle.id === ov.id))
     ) {
       return false;
     }
-    for (let i = 0; i < this.agents.length; i++) {
-      const v = this.agents[i].vehicle;
-      if (Math.abs((v.z !== undefined ? v.z : (v.level || 0)) - z) >= sep) continue;
-      if (Math.hypot(x - v.x, y - v.y) < minClear) return false;
+    const oz = ov.z !== undefined ? ov.z : ov.level || 0;
+    if (Math.abs(oz - z) >= sep) return false;
+    const dx = ov.x - pose.x;
+    const dy = ov.y - pose.y;
+    if (!aheadMode && dx * dx + dy * dy < minClear * minClear) return true;
+    const along = dx * cosT + dy * sinT;
+    const latSigned = -dx * sinT + dy * cosT;
+    const otherM = this._vehicleMetrics(ov, null);
+    const extraCand = Math.max(0, cand.halfLength - CAR_HALF_LENGTH);
+    const extraOther = Math.max(0, otherM.halfLength - CAR_HALF_LENGTH);
+    const dPhi = (ov.theta || 0) - (pose.theta || 0);
+    const cdp = Math.abs(Math.cos(dPhi));
+    const sdp = Math.abs(Math.sin(dPhi));
+    const otherProjHalfWidth = sdp * otherM.halfLength + cdp * otherM.halfWidth;
+    if (aheadMode) {
+      if (along <= 0) return false;
+      const aheadLimit = minClear + extraCand + extraOther;
+      if (along >= aheadLimit) return false;
+      const latLimit = Math.max(2.6, cand.halfWidth + otherProjHalfWidth + lateralPad);
+      return Math.abs(latSigned) < latLimit;
     }
-    for (let i = 0; i < stalledCars.length; i++) {
-      const sc = stalledCars[i];
-      if (Math.abs((sc.z !== undefined ? sc.z : (sc.level || 0)) - z) >= sep) continue;
-      if (Math.hypot(x - sc.x, y - sc.y) < 9.5) return false;
+    const alongLimit = minClear + extraCand + extraOther;
+    if (Math.abs(along) >= alongLimit) return false;
+    const latLimit = Math.max(2.6, cand.halfWidth + otherProjHalfWidth + lateralPad);
+    return Math.abs(latSigned) < latLimit;
+  }
+
+  spawnClearance(veh, spawnPose, minClear = 12.0, mode = null) {
+    if (!spawnPose) return false;
+    const opts = mode && typeof mode === 'object' ? mode : null;
+    const modeStr = typeof mode === 'string' ? mode : opts && opts.mode ? opts.mode : 'spawn';
+    const aheadMode = modeStr === 'ahead';
+    const level = spawnPose.level || 0;
+    const x = spawnPose.x;
+    const y = spawnPose.y;
+    const theta = spawnPose.theta || 0;
+    const cosT = Math.cos(theta);
+    const sinT = Math.sin(theta);
+    const fallbackType = spawnPose.vehicleType !== undefined ? spawnPose.vehicleType : null;
+    const cand = this._vehicleMetrics(veh !== null && veh !== undefined ? veh : fallbackType, fallbackType);
+    const sep = opts && opts.elevationSep !== undefined ? opts.elevationSep : RULE_GEOMETRY.elevationSep;
+    const lateralPad = opts && opts.lateralPad !== undefined ? opts.lateralPad : DEFAULT_LATERAL_PAD;
+    const ignoreVehicle = opts ? opts.ignoreVehicle || opts.ignore || null : null;
+    if (!aheadMode && (!opts || opts.checkWalkable !== false)) {
+      if (!this.costmap.isWalkableWorld(x, y, level)) return false;
+    }
+    const z = this.costmap.sampleElevation(x, y, level);
+    const egoVehicle = opts ? opts.egoVehicle || opts.ego || null : null;
+    if (
+      egoVehicle &&
+      this._clearanceBlocked(
+        cand,
+        spawnPose,
+        cosT,
+        sinT,
+        z,
+        egoVehicle,
+        minClear,
+        sep,
+        lateralPad,
+        ignoreVehicle,
+        aheadMode
+      )
+    ) {
+      return false;
+    }
+    const vehicles = opts && opts.vehicles !== undefined
+      ? opts.vehicles
+      : opts && opts.agents !== undefined
+        ? opts.agents
+        : this.agents;
+    if (vehicles) {
+      for (let i = 0; i < vehicles.length; i++) {
+        if (
+          this._clearanceBlocked(
+            cand,
+            spawnPose,
+            cosT,
+            sinT,
+            z,
+            vehicles[i],
+            minClear,
+            sep,
+            lateralPad,
+            ignoreVehicle,
+            aheadMode
+          )
+        ) {
+          return false;
+        }
+      }
+    }
+    if (!aheadMode && opts && opts.stalledCars) {
+      const stalledCars = opts.stalledCars;
+      const stalledClear = opts.stalledClear !== undefined ? opts.stalledClear : 9.5;
+      for (let i = 0; i < stalledCars.length; i++) {
+        if (
+          this._clearanceBlocked(
+            cand,
+            spawnPose,
+            cosT,
+            sinT,
+            z,
+            stalledCars[i],
+            stalledClear,
+            sep,
+            lateralPad,
+            ignoreVehicle,
+            false
+          )
+        ) {
+          return false;
+        }
+      }
     }
     return true;
+  }
+
+  canSpawnAt(x, y, egoVehicle, stalledCars, minClear = 12.0, level = 0, vehicleType = null) {
+    return this.spawnClearance(vehicleType || 'car', { x, y, theta: 0, level }, minClear, {
+      egoVehicle: egoVehicle || null,
+      stalledCars: stalledCars || [],
+      vehicles: this.agents,
+    });
   }
 
   pickDistantNode(fromX, fromY, excludeIdx = -1, minDist = 52) {
@@ -411,24 +795,12 @@ export class TrafficManager {
     return { index: pick, node: exits[pick] };
   }
 
-  hasVehicleAheadInLane(x, y, theta, egoVehicle, minAhead = 13.0, level = 0) {
-    const fx = Math.cos(theta);
-    const fy = Math.sin(theta);
-    const z = this.costmap.sampleElevation(x, y, level);
-    const sep = RULE_GEOMETRY.elevationSep;
-    const check = (v) => {
-      if (Math.abs((v.z !== undefined ? v.z : (v.level || 0)) - z) >= sep) return false;
-      const dx = v.x - x;
-      const dy = v.y - y;
-      const along = dx * fx + dy * fy;
-      const lat = Math.abs(-dx * fy + dy * fx);
-      return along > 0 && along < minAhead && lat < 2.6;
-    };
-    if (egoVehicle && check(egoVehicle)) return true;
-    for (let i = 0; i < this.agents.length; i++) {
-      if (check(this.agents[i].vehicle)) return true;
-    }
-    return false;
+  hasVehicleAheadInLane(x, y, theta, egoVehicle, minAhead = 13.0, level = 0, vehicleType = null) {
+    return !this.spawnClearance(vehicleType || 'car', { x, y, theta, level }, minAhead, {
+      mode: 'ahead',
+      egoVehicle: egoVehicle || null,
+      vehicles: this.agents,
+    });
   }
 
   shuffleIndices(len) {
@@ -475,6 +847,8 @@ export class TrafficManager {
       color: PERSONALITY_COLORS[presetId],
       routeIndex,
       desiredSpeed: targetSpeed,
+      vehicleType: spawn.vehicleType || 'car',
+      trailerTheta: spawn.theta,
       maxTrail: 36,
     });
 
@@ -504,6 +878,29 @@ export class TrafficManager {
     return ctrl;
   }
 
+  _spawnClearForPose(vehicleType, pose, minClear, egoVehicle, stalledCars, needAhead = false, aheadMin = 13.0) {
+    if (
+      !this.spawnClearance(vehicleType, pose, minClear, {
+        egoVehicle,
+        stalledCars,
+        vehicles: this.agents,
+      })
+    ) {
+      return false;
+    }
+    if (
+      needAhead &&
+      !this.spawnClearance(vehicleType, pose, aheadMin, {
+        mode: 'ahead',
+        egoVehicle,
+        vehicles: this.agents,
+      })
+    ) {
+      return false;
+    }
+    return true;
+  }
+
   fillUpToTarget(egoController, stalledCars, simTime, planInterval) {
     if (!egoController) return;
     const egoVeh = egoController.vehicle;
@@ -516,11 +913,13 @@ export class TrafficManager {
         const minClear = this.targetCount >= 80 ? 10.5 : 13.5;
         for (let idx = 0; idx < order.length && this.agents.length < this.targetCount; idx++) {
           const start = pool[order[idx]];
-          const sLv = start.level || 0;
-          if (!this.canSpawnAt(start.x, start.y, egoVeh, stalledCars, minClear, sLv)) continue;
-          const pick = this.pickForwardExit(start.x, start.y, start.theta, null, sLv);
+          const pose = this.prepareSpawn(start, this.heavyKeepRightEnabled, null);
+          if (!pose) continue;
+          const sLv = pose.level || 0;
+          if (!this._spawnClearForPose(pose.vehicleType, pose, minClear, egoVeh, stalledCars)) continue;
+          const pick = this.pickForwardExit(pose.x, pose.y, pose.theta, null, sLv);
           this.agents.push(
-            this.createUnifiedAgent(start, pick.node, null, egoVeh, stalledCars, -1, pick.index, simTime, planInterval, 0.72, 6.2)
+            this.createUnifiedAgent(pose, pick.node, null, egoVeh, stalledCars, -1, pick.index, simTime, planInterval, 0.72, 6.2)
           );
         }
         if (this.agents.length < this.targetCount && this.scenario.extraSpawns && this.scenario.extraSpawns.length > 0) {
@@ -529,11 +928,13 @@ export class TrafficManager {
           const extraClear = this.targetCount > 80 ? 10.5 : 12.0;
           for (let idx = 0; idx < eOrder.length && this.agents.length < this.targetCount; idx++) {
             const start = extras[eOrder[idx]];
-            const sLv = start.level || 0;
-            if (!this.canSpawnAt(start.x, start.y, egoVeh, stalledCars, extraClear, sLv)) continue;
-            const pick = this.pickForwardExit(start.x, start.y, start.theta, null, sLv);
+            const pose = this.prepareSpawn(start, this.heavyKeepRightEnabled, null);
+            if (!pose) continue;
+            const sLv = pose.level || 0;
+            if (!this._spawnClearForPose(pose.vehicleType, pose, extraClear, egoVeh, stalledCars)) continue;
+            const pick = this.pickForwardExit(pose.x, pose.y, pose.theta, null, sLv);
             this.agents.push(
-              this.createUnifiedAgent(start, pick.node, null, egoVeh, stalledCars, -1, pick.index, simTime, planInterval, 0.72, 6.2)
+              this.createUnifiedAgent(pose, pick.node, null, egoVeh, stalledCars, -1, pick.index, simTime, planInterval, 0.72, 6.2)
             );
           }
         }
@@ -544,12 +945,13 @@ export class TrafficManager {
       const order = this.shuffleIndices(entries.length);
       for (let idx = 0; idx < order.length && this.agents.length < this.targetCount; idx++) {
         const entry = entries[order[idx]];
-        const eLv = entry.level || 0;
-        if (!this.canSpawnAt(entry.x, entry.y, egoVeh, stalledCars, 15.0, eLv)) continue;
-        if (this.hasVehicleAheadInLane(entry.x, entry.y, entry.theta, egoVeh, 13.0, eLv)) continue;
-        const pick = this.pickForwardExit(entry.x, entry.y, entry.theta, null, eLv);
+        const pose = this.prepareSpawn(entry, this.heavyKeepRightEnabled, null);
+        if (!pose) continue;
+        const eLv = pose.level || 0;
+        if (!this._spawnClearForPose(pose.vehicleType, pose, 15.0, egoVeh, stalledCars, true, 13.0)) continue;
+        const pick = this.pickForwardExit(pose.x, pose.y, pose.theta, null, eLv);
         this.agents.push(
-          this.createUnifiedAgent(entry, pick.node, null, egoVeh, stalledCars, -1, pick.index, simTime, planInterval, 0.68, 5.8)
+          this.createUnifiedAgent(pose, pick.node, null, egoVeh, stalledCars, -1, pick.index, simTime, planInterval, 0.68, 5.8)
         );
       }
       if (this.targetCount - this.agents.length > 20) {
@@ -560,11 +962,13 @@ export class TrafficManager {
           const fOrder = this.shuffleIndices(fallback.length);
           for (let idx = 0; idx < fOrder.length && this.agents.length < this.targetCount; idx++) {
             const start = fallback[fOrder[idx]];
-            const sLv = start.level || 0;
-            if (!this.canSpawnAt(start.x, start.y, egoVeh, stalledCars, 12.5, sLv)) continue;
-            const pick = this.pickForwardExit(start.x, start.y, start.theta, null, sLv);
+            const pose = this.prepareSpawn(start, this.heavyKeepRightEnabled, null);
+            if (!pose) continue;
+            const sLv = pose.level || 0;
+            if (!this._spawnClearForPose(pose.vehicleType, pose, 12.5, egoVeh, stalledCars)) continue;
+            const pick = this.pickForwardExit(pose.x, pose.y, pose.theta, null, sLv);
             this.agents.push(
-              this.createUnifiedAgent(start, pick.node, null, egoVeh, stalledCars, -1, pick.index, simTime, planInterval, 0.68, 5.8)
+              this.createUnifiedAgent(pose, pick.node, null, egoVeh, stalledCars, -1, pick.index, simTime, planInterval, 0.68, 5.8)
             );
           }
         }
@@ -578,10 +982,12 @@ export class TrafficManager {
         attempts++;
         const startIdx = Math.floor(this.rng() * nodes.length);
         const start = nodes[startIdx];
-        if (!this.canSpawnAt(start.x, start.y, egoVeh, stalledCars, 12.5)) continue;
-        const pick = this.pickDistantNode(start.x, start.y, startIdx, 58);
+        const pose = this.prepareSpawn(start, this.heavyKeepRightEnabled, null);
+        if (!pose) continue;
+        if (!this._spawnClearForPose(pose.vehicleType, pose, 12.5, egoVeh, stalledCars)) continue;
+        const pick = this.pickDistantNode(pose.x, pose.y, startIdx, 58);
         const agent = this.createUnifiedAgent(
-          start,
+          pose,
           pick.node,
           null,
           egoVeh,
@@ -602,25 +1008,30 @@ export class TrafficManager {
       attempts++;
       const rIdx = this.agents.length % routes.length;
       const route = routes[rIdx];
-      if (!this.canSpawnAt(route.spawn.x, route.spawn.y, egoVeh, stalledCars, 13.0)) {
-        // Try another route index if preferred is busy
-        let found = -1;
-        for (let j = 0; j < routes.length; j++) {
-          const alt = routes[j];
-          if (this.canSpawnAt(alt.spawn.x, alt.spawn.y, egoVeh, stalledCars, 13.0)) {
-            found = j;
-            break;
-          }
-        }
-        if (found < 0) break;
-        const altRoute = routes[found];
+      const pose = this.prepareSpawn(route.spawn, this.heavyKeepRightEnabled, null);
+      if (pose && this._spawnClearForPose(pose.vehicleType, pose, 13.0, egoVeh, stalledCars)) {
         this.agents.push(
-          this.createUnifiedAgent(altRoute.spawn, altRoute.goal, altRoute.speed, egoVeh, stalledCars, found, -1, simTime, planInterval)
+          this.createUnifiedAgent(pose, route.goal, route.speed, egoVeh, stalledCars, rIdx, -1, simTime, planInterval)
         );
         continue;
       }
+      // Try another route index if preferred is busy
+      let found = -1;
+      let altPose = null;
+      for (let j = 0; j < routes.length; j++) {
+        if (j === rIdx) continue;
+        const alt = routes[j];
+        const p = this.prepareSpawn(alt.spawn, this.heavyKeepRightEnabled, null);
+        if (p && this._spawnClearForPose(p.vehicleType, p, 13.0, egoVeh, stalledCars)) {
+          found = j;
+          altPose = p;
+          break;
+        }
+      }
+      if (found < 0) break;
+      const altRoute = routes[found];
       this.agents.push(
-        this.createUnifiedAgent(route.spawn, route.goal, route.speed, egoVeh, stalledCars, rIdx, -1, simTime, planInterval)
+        this.createUnifiedAgent(altPose, altRoute.goal, altRoute.speed, egoVeh, stalledCars, found, -1, simTime, planInterval)
       );
     }
   }
@@ -660,24 +1071,39 @@ export class TrafficManager {
           for (let tries = 0; tries < 8; tries++) {
             const ni = Math.floor(this.rng() * entries.length);
             const node = entries[ni];
-            const nLv = node.level || 0;
-            if (
-              this.canSpawnAt(node.x, node.y, egoController.vehicle, stalledCars, 15.0, nLv) &&
-              !this.hasVehicleAheadInLane(node.x, node.y, node.theta, egoController.vehicle, 13.0, nLv)
-            ) {
-              v.x = node.x;
-              v.y = node.y;
-              v.theta = node.theta;
+            const pose = this.prepareSpawn(node, this.heavyKeepRightEnabled, v.vehicleType || null);
+            if (!pose) continue;
+            const nLv = pose.level || 0;
+            const clear =
+              this.spawnClearance(v, pose, 15.0, {
+                egoVehicle: egoController.vehicle,
+                stalledCars,
+                vehicles: this.agents,
+                ignoreVehicle: v,
+              }) &&
+              this.spawnClearance(v, pose, 13.0, {
+                mode: 'ahead',
+                egoVehicle: egoController.vehicle,
+                vehicles: this.agents,
+                ignoreVehicle: v,
+              });
+            if (clear) {
+              v.x = pose.x;
+              v.y = pose.y;
+              v.theta = pose.theta;
               v.level = nLv;
-              v.z = this.costmap.sampleElevation(node.x, node.y, nLv);
+              v.z = this.costmap.sampleElevation(pose.x, pose.y, nLv);
               v.v = this.costmap.hasRoadHierarchy && nLv > 0
                 ? Math.min(a.driverParams.targetSpeed * 0.9, 9.8)
                 : Math.min(a.driverParams.targetSpeed * 0.68, 5.8);
               v.delta = 0;
               v.trail = [];
+              v.trailerTheta = v.theta;
+              v.trailerYawRate = 0;
+              v.yawRate = 0;
               a.stuckTotalSec = 0;
               a.mppi.reset(a.seed + 101 + Math.floor(simTime * 10));
-              const pick = this.pickForwardExit(node.x, node.y, node.theta, null, nLv);
+              const pick = this.pickForwardExit(pose.x, pose.y, pose.theta, null, nLv);
               a.setGoal(this.costmap, pick.node.x, pick.node.y, 5.2, simTime, pick.index, true, pick.node.level || 0, this.trafficState?.edgeTravelTime || null);
               relocated = true;
               break;
@@ -699,16 +1125,27 @@ export class TrafficManager {
           for (let tries = 0; tries < 8; tries++) {
             const ni = Math.floor(this.rng() * nodes.length);
             const node = nodes[ni];
-            if (this.canSpawnAt(node.x, node.y, egoController.vehicle, stalledCars, 14.0)) {
-              v.x = node.x;
-              v.y = node.y;
-              v.theta = node.theta;
+            const pose = this.prepareSpawn(node, this.heavyKeepRightEnabled, v.vehicleType || null);
+            if (!pose) continue;
+            const clear = this.spawnClearance(v, pose, 14.0, {
+              egoVehicle: egoController.vehicle,
+              stalledCars,
+              vehicles: this.agents,
+              ignoreVehicle: v,
+            });
+            if (clear) {
+              v.x = pose.x;
+              v.y = pose.y;
+              v.theta = pose.theta;
               v.v = 2.0;
               v.delta = 0;
               v.trail = [];
+              v.trailerTheta = v.theta;
+              v.trailerYawRate = 0;
+              v.yawRate = 0;
               a.stuckTotalSec = 0;
               a.mppi.reset(a.seed + 101 + Math.floor(simTime * 10));
-              const pick = this.pickDistantNode(node.x, node.y, ni, 55);
+              const pick = this.pickDistantNode(pose.x, pose.y, ni, 55);
               a.setGoal(this.costmap, pick.node.x, pick.node.y, 5.2, simTime, pick.index, true, 0, this.trafficState?.edgeTravelTime || null);
               relocated = true;
               break;

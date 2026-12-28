@@ -1,4 +1,4 @@
-import { clamp } from '../core/math.js';
+import { clamp, MAX_VEHICLE_CIRCLES, vehicleObbIntersect, wrapAngle, writeVehicleCircles } from '../core/math.js';
 import { VEHICLE_PARAMS, RULE_GEOMETRY } from '../core/presets.js';
 
 function smoothstep(edge0, edge1, x) {
@@ -13,6 +13,110 @@ function isInOpenZone(costmap, x, y, level = 0) {
   const gy = clamp(Math.floor(y / costmap.cellSize), 0, costmap.gridH - 1);
   const ls = costmap.layerSize || costmap.gridW * costmap.gridH;
   return costmap.isOpenZone[lv * ls + gy * costmap.gridW + gx] === 1;
+}
+
+const _egoCircles = new Float64Array(MAX_VEHICLE_CIRCLES * 3);
+const _obsCircles = new Float64Array(MAX_VEHICLE_CIRCLES * 3);
+const _trailerForecast = { x: 0, y: 0, theta: 0, tractorTheta: 0, cos: 1, sin: 0, rearExtent: 0 };
+const _egoBox = { x: 0, y: 0, theta: 0, length: 0, width: 0, vehicleParams: null, hasTrailer: false, trailerTheta: 0 };
+const _obsBox = { ..._egoBox };
+
+function forecastTrailer(obs, elapsed, out) {
+  const heading = obs.theta + obs.yawRate * elapsed;
+  const gamma = clamp(wrapAngle(obs.trTheta + obs.trYawRate * elapsed - heading), -obs.maxArticulation, obs.maxArticulation);
+  const angle = heading + gamma;
+  out.theta = angle;
+  out.tractorTheta = heading;
+  out.cos = Math.cos(angle);
+  out.sin = Math.sin(angle);
+  const hx = obs.hitchOffset * Math.cos(heading);
+  const hy = obs.hitchOffset * Math.sin(heading);
+  out.x = hx - obs.trailerCenterOffset * out.cos;
+  out.y = hy - obs.trailerCenterOffset * out.sin;
+  const c = out.cos * obs.cos + out.sin * obs.sin;
+  const s = out.sin * obs.cos - out.cos * obs.sin;
+  out.rearExtent = Math.max(obs.length * 0.5,
+    -(out.x * obs.cos + out.y * obs.sin) + Math.abs(c) * obs.trLength * 0.5 + Math.abs(s) * obs.trWidth * 0.5);
+  return out;
+}
+
+export function cacheTrailerForecasts(obstacles, dt, steps) {
+  for (let i = 0; i < obstacles.length; i++) {
+    const o = obstacles[i];
+    if (!o.hasTrailer || o.isRearFollower || o.isOncomingIntruder) continue;
+    o.trailerForecasts = Array.from({ length: o.isStalled ? 1 : steps }, (_, t) =>
+      forecastTrailer(o, o.isStalled ? 0 : (t + 1) * dt, {}));
+  }
+}
+
+function twoPairDistanceSq(ax, ay, bx, by, cx, cy, dx, dy) {
+  const p = (ax - cx) ** 2 + (ay - cy) ** 2;
+  const q = (ax - dx) ** 2 + (ay - dy) ** 2;
+  const r = (bx - cx) ** 2 + (by - cy) ** 2;
+  const s = (bx - dx) ** 2 + (by - dy) ** 2;
+  return Math.min(p, q, r, s);
+}
+
+function readObstacleGeom(o) {
+  const vpRaw = o.vehicleParams || null;
+  const src = vpRaw || o;
+  const pick = (key, def) => o[key] ?? src[key] ?? def;
+  const trailer =
+    o.hasTrailer === false || src.hasTrailer === false
+      ? null
+      : (vpRaw ? vpRaw.trailer : null) || o.trailerSpec || o.trailer || null;
+  const hasTrailer = Boolean(trailer);
+  const trCircleCount = hasTrailer ? (trailer.circleCount ?? 1) : 0;
+  let bodyCount = pick('bodyCircleCount', undefined);
+  if (bodyCount === undefined) {
+    const totalCount = pick('circleCount', undefined);
+    bodyCount = totalCount !== undefined ? Math.max(1, totalCount - trCircleCount) : 2;
+  }
+  if (bodyCount < 1) bodyCount = 1;
+  if (bodyCount > 4) bodyCount = 4;
+  const bodyOffset = pick('circleOffset', VEHICLE_PARAMS.circleOffset);
+  const bodyRadius = pick('circleRadius', VEHICLE_PARAMS.circleRadius);
+  const length = pick('length', VEHICLE_PARAMS.length);
+  const width = pick('width', VEHICLE_PARAMS.width);
+  const hitchOffset = pick('hitchOffset', 0);
+  const trailerCenterOffset = pick('trailerCenterOffset', 0);
+  const maxArticulation = pick('maxArticulation', Math.PI * 0.75);
+  let trCount = 0;
+  let trOffset = 0;
+  let trRadius = 0;
+  if (hasTrailer) {
+    trCount = clamp(trailer.circleCount ?? 1, 1, MAX_VEHICLE_CIRCLES - bodyCount);
+    trOffset = trailer.circleOffset ?? VEHICLE_PARAMS.circleOffset;
+    trRadius = trailer.circleRadius ?? VEHICLE_PARAMS.circleRadius;
+  }
+  const trLength = trailer?.length ?? 0;
+  const trWidth = trailer?.width ?? 0;
+  const trTheta = hasTrailer ? o.trailerTheta ?? src.trailerTheta ?? o.theta ?? 0 : 0;
+  const gamma = trTheta - (o.theta ?? 0);
+  const rearExtent = hasTrailer ? Math.max(length * 0.5,
+    -hitchOffset + (trailerCenterOffset + trLength * 0.5) * Math.cos(gamma) + trWidth * 0.5 * Math.abs(Math.sin(gamma))) : length * 0.5;
+  const circleReach = Math.max(bodyOffset + bodyRadius, hasTrailer ? Math.abs(hitchOffset) + trailerCenterOffset + trOffset + trRadius : 0);
+  return {
+    hasTrailer,
+    bodyCount,
+    bodyOffset,
+    bodyRadius,
+    trCount,
+    trOffset,
+    trRadius,
+    trTheta,
+    trYawRate: o.trailerYawRate ?? src.trailerYawRate ?? 0,
+    yawRate: o.yawRate ?? 0,
+    trLength,
+    trWidth,
+    hitchOffset,
+    trailerCenterOffset,
+    maxArticulation,
+    length,
+    width,
+    rearExtent,
+    circleReach,
+  };
 }
 
 export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoState = null, costmap = null, ruleCtx = null, perceivedPedestrians = null) {
@@ -132,19 +236,29 @@ export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoS
       }
     }
 
+    const geom = readObstacleGeom(o);
     const mov = clamp(o.v / 1.0, 0, 1);
     const stoppedTrim = isParallelAdj ? 1.0 - clamp(o.v / 1.5, 0, 1) : 0;
     const baseFront = 2.85 + mov * (0.75 + 0.82 * o.v) - stoppedTrim * 0.65;
+    const frontExtra = Math.max(0, geom.length * 0.5 - 2.2);
+    const rearExtra = geom.hasTrailer ? 0 : Math.max(0, geom.rearExtent - 2.2);
+    const widthExtra = Math.max(0, geom.width * 0.5 - 0.95);
     result[i] = {
       id: o.id,
       x: o.x,
       y: o.y,
       theta: o.theta,
       v: o.v,
-      vx: o.vx,
-      vy: o.vy,
-      circleOffset: o.circleOffset !== undefined ? o.circleOffset : VEHICLE_PARAMS.circleOffset,
-      circleRadius: o.circleRadius !== undefined ? o.circleRadius : VEHICLE_PARAMS.circleRadius,
+      vx: o.vx ?? o.v * cos,
+      vy: o.vy ?? o.v * sin,
+      ...geom,
+      vehicleParams: o.vehicleParams ?? o,
+      circleOffset: geom.bodyOffset,
+      circleRadius: geom.bodyRadius,
+      frontExtent: geom.length * 0.5,
+      uniformRadius: !geom.hasTrailer || geom.trRadius === geom.bodyRadius,
+      trailerForecasts: null,
+      confirmWithObb: Boolean(ruleCtx?.egoInConflictBox && !ruleCtx.hasYieldStop),
       isStalled: isStationary,
       mov,
       isPhantom: o.isPhantom,
@@ -160,9 +274,9 @@ export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoS
       relief,
       priorityMul,
       headOnClosing,
-      lFront: (baseFront + extraFront) * relief,
-      lBack: (2.65 + 0.18 * o.v - stoppedTrim * 0.25) * relief,
-      wLat: (1.90 + 0.18 * mov + 0.08 * o.v) * relief * latMul,
+      lFront: (baseFront + extraFront + frontExtra) * relief,
+      lBack: (2.65 + 0.18 * o.v - stoppedTrim * 0.25 + rearExtra) * relief,
+      wLat: (1.90 + 0.18 * mov + 0.08 * o.v + widthExtra) * relief * latMul,
     };
   }
 
@@ -225,7 +339,9 @@ export function evaluateDsfAtStep(
   safetyScale = 1.0,
   out = null,
   egoCosIn = undefined,
-  egoSinIn = undefined
+  egoSinIn = undefined,
+  egoGeom = null,
+  forecastStep = -1
 ) {
   let totalCost = 0;
   let hardCollision = false;
@@ -234,12 +350,38 @@ export function evaluateDsfAtStep(
 
   const egoCos = egoCosIn === undefined ? Math.cos(egoTheta) : egoCosIn;
   const egoSin = egoSinIn === undefined ? Math.sin(egoTheta) : egoSinIn;
-  const egoOff = VEHICLE_PARAMS.circleOffset;
-  const egoRad = VEHICLE_PARAMS.circleRadius;
-  const ex1 = egoX + egoCos * egoOff;
-  const ey1 = egoY + egoSin * egoOff;
-  const ex2 = egoX - egoCos * egoOff;
-  const ey2 = egoY - egoSin * egoOff;
+  if (preparedObstacles.length === 0) {
+    if (!out) return { cost: 0, hardCollision: false, phantomHit: 0, dynamicRisk: 0 };
+    out.cost = out.phantomHit = out.dynamicRisk = 0;
+    out.hardCollision = false;
+    return out;
+  }
+  const eg = egoGeom ?? VEHICLE_PARAMS;
+  const spec = eg.vehicleParams ?? eg;
+  const trailer = eg.hasTrailer === false ? null : (spec.trailer ?? eg.trailerSpec);
+  const bodyOff = eg.circleOffset ?? spec.circleOffset ?? 1.15;
+  const egoRad0 = eg.circleRadius ?? spec.circleRadius ?? 1;
+  let egoCount;
+  if (!trailer && (eg.bodyCircleCount ?? spec.bodyCircleCount ?? eg.circleCount ?? 2) === 2) {
+    const offX = egoCos * bodyOff;
+    const offY = egoSin * bodyOff;
+    _egoCircles[0] = egoX + offX;
+    _egoCircles[1] = egoY + offY;
+    _egoCircles[2] = egoRad0;
+    _egoCircles[3] = egoX - offX;
+    _egoCircles[4] = egoY - offY;
+    _egoCircles[5] = egoRad0;
+    egoCount = 2;
+  } else {
+    egoCount = writeVehicleCircles(eg, _egoCircles, egoCos, egoSin, egoX, egoY, egoTheta);
+  }
+  const egoUniform = !trailer || (trailer.circleRadius ?? 1) === egoRad0;
+  const egoFrontExtent = (eg.length ?? spec.length ?? VEHICLE_PARAMS.length) * 0.5;
+  const egoHalfWidth = (eg.width ?? spec.width ?? VEHICLE_PARAMS.width) * 0.5;
+  const egoCircleReach = Math.max(bodyOff + egoRad0, trailer
+    ? Math.abs(spec.hitchOffset ?? 0) + (spec.trailerCenterOffset ?? 0) + (trailer.circleOffset ?? 1.15) + (trailer.circleRadius ?? 1) : 0);
+  const circleMargin = Math.max(0.68, 1.25 * safetyScale);
+  const egoPosV = Math.max(0, egoV);
 
   for (let i = 0; i < preparedObstacles.length; i++) {
     const o = preparedObstacles[i];
@@ -249,14 +391,16 @@ export function evaluateDsfAtStep(
       const pdx = egoX - pox;
       const pdy = egoY - poy;
       if (pdx * pdx + pdy * pdy > 144) continue;
-      let qx = ex1 - pox;
-      let qy = ey1 - poy;
-      let minD2 = qx * qx + qy * qy;
-      qx = ex2 - pox;
-      qy = ey2 - poy;
-      const cand2 = qx * qx + qy * qy;
-      if (cand2 < minD2) minD2 = cand2;
-      const dMin = Math.sqrt(minD2) - (egoRad + o.circleRadius);
+      let minD = Infinity;
+      const oRad = o.circleRadius;
+      for (let ci = 0; ci < egoCount; ci++) {
+        const j = ci * 3;
+        const qx = _egoCircles[j] - pox;
+        const qy = _egoCircles[j + 1] - poy;
+        const cand = Math.sqrt(qx * qx + qy * qy) - (_egoCircles[j + 2] + oRad);
+        if (cand < minD) minD = cand;
+      }
+      const dMin = minD;
       const timeWeight = Math.max(0.55, 1.35 - 0.22 * tFuture);
       const speedWeight = 1.0 + 0.18 * Math.abs(egoV);
       if (dMin < 0.45) {
@@ -302,7 +446,8 @@ export function evaluateDsfAtStep(
 
     const dx = egoX - ox;
     const dy = egoY - oy;
-    if (dx * dx + dy * dy > 324) continue;
+    const d2 = dx * dx + dy * dy;
+    if (d2 > 676) continue;
 
     const along = dx * o.cos + dy * o.sin;
     const lat = -dx * o.sin + dy * o.cos;
@@ -325,31 +470,75 @@ export function evaluateDsfAtStep(
       continue;
     }
 
-    // Inline 2-circle minimum separation (zero allocation!)
-    const oOff = o.circleOffset;
-    const oRad = o.circleRadius;
-    const bx1 = ox + o.cos * oOff;
-    const by1 = oy + o.sin * oOff;
-    const bx2 = ox - o.cos * oOff;
-    const by2 = oy - o.sin * oOff;
+    const pairReach = egoCircleReach + (o.circleReach ?? 2.15) + circleMargin;
+    const tr = o.hasTrailer
+      ? (forecastStep >= 0 ? o.trailerForecasts?.[o.isStalled ? 0 : forecastStep] : null) || forecastTrailer(o, damp * vScale, _trailerForecast)
+      : null;
+    let dMin = Infinity;
+    if (d2 <= pairReach * pairReach) {
+      const bCount = o.bodyCount ?? 2;
+      const bOffset = o.circleOffset;
+      const bRadius = o.circleRadius;
+      if (!tr && egoCount === 2 && bCount === 2) {
+        const offX = o.cos * bOffset;
+        const offY = o.sin * bOffset;
+        dMin = Math.sqrt(twoPairDistanceSq(_egoCircles[0], _egoCircles[1], _egoCircles[3], _egoCircles[4],
+          ox + offX, oy + offY, ox - offX, oy - offY)) - (egoRad0 + bRadius);
+      } else {
+        for (let k = 0; k < bCount; k++) {
+          const offset = bCount === 1 ? 0 : bOffset * (1 - 2 * k / (bCount - 1));
+          _obsCircles[k * 3] = ox + o.cos * offset;
+          _obsCircles[k * 3 + 1] = oy + o.sin * offset;
+          _obsCircles[k * 3 + 2] = bRadius;
+        }
+        if (tr) {
+          for (let k = 0; k < o.trCount; k++) {
+            const offset = o.trCount === 1 ? 0 : o.trOffset * (1 - 2 * k / (o.trCount - 1));
+            const j = (bCount + k) * 3;
+            _obsCircles[j] = ox + tr.x + tr.cos * offset;
+            _obsCircles[j + 1] = oy + tr.y + tr.sin * offset;
+            _obsCircles[j + 2] = o.trRadius;
+          }
+        }
+        const nObs = bCount + (tr ? o.trCount : 0);
+        const uniform = egoUniform && o.uniformRadius !== false;
+        let minD2 = Infinity;
+        for (let ej = 0; ej < egoCount * 3; ej += 3) {
+          const ex = _egoCircles[ej];
+          const ey = _egoCircles[ej + 1];
+          const er = _egoCircles[ej + 2];
+          for (let oj = 0; oj < nObs * 3; oj += 3) {
+            const ddx = ex - _obsCircles[oj];
+            const ddy = ey - _obsCircles[oj + 1];
+            const sq = ddx * ddx + ddy * ddy;
+            if (uniform) minD2 = Math.min(minD2, sq);
+            else dMin = Math.min(dMin, Math.sqrt(sq) - (er + _obsCircles[oj + 2]));
+          }
+        }
+        if (uniform) dMin = Math.sqrt(minD2) - (egoRad0 + bRadius);
+      }
+    }
 
-    let d1x = ex1 - bx1;
-    let d1y = ey1 - by1;
-    let minD2 = d1x * d1x + d1y * d1y;
-    d1x = ex1 - bx2;
-    d1y = ey1 - by2;
-    let cand = d1x * d1x + d1y * d1y;
-    if (cand < minD2) minD2 = cand;
-    d1x = ex2 - bx1;
-    d1y = ey2 - by1;
-    cand = d1x * d1x + d1y * d1y;
-    if (cand < minD2) minD2 = cand;
-    d1x = ex2 - bx2;
-    d1y = ey2 - by2;
-    cand = d1x * d1x + d1y * d1y;
-    if (cand < minD2) minD2 = cand;
-
-    const dMin = Math.sqrt(minD2) - (egoRad + oRad);
+    if (dMin < 0.5 && o.confirmWithObb && Math.abs(egoV) < 3.2 && !o.isOncomingIntruder &&
+        (tr || trailer || o.bodyCount > 2 || egoCount > 2)) {
+      _egoBox.x = egoX;
+      _egoBox.y = egoY;
+      _egoBox.theta = egoTheta;
+      _egoBox.length = egoFrontExtent * 2;
+      _egoBox.width = egoHalfWidth * 2;
+      _egoBox.vehicleParams = spec;
+      _egoBox.hasTrailer = Boolean(trailer);
+      _egoBox.trailerTheta = eg.trailerTheta ?? egoTheta;
+      _obsBox.x = ox;
+      _obsBox.y = oy;
+      _obsBox.theta = tr?.tractorTheta ?? o.theta;
+      _obsBox.length = o.length;
+      _obsBox.width = o.width;
+      _obsBox.vehicleParams = o.vehicleParams;
+      _obsBox.hasTrailer = o.hasTrailer;
+      _obsBox.trailerTheta = tr?.theta ?? o.theta;
+      if (!vehicleObbIntersect(_egoBox, _obsBox, 0.25)) dMin = 0.8;
+    }
     if (dMin < 0.5) {
       const timeWeight = Math.max(0.55, 1.35 - 0.22 * tFuture);
       const speedWeight = 1.0 + 0.18 * Math.abs(egoV);
@@ -359,16 +548,15 @@ export function evaluateDsfAtStep(
       dynamicRisk += pen;
       continue;
     }
-    const parSoftFactor =
-      smoothstep(0.68, 0.85, egoCos * o.cos + egoSin * o.sin) *
-      smoothstep(2.0, 2.55, Math.abs(lat));
-    const targetParSoft = (o.v < 2.0 ? 0.68 : 0.92 * safetyScale);
-    const softThresh = 1.25 * safetyScale + (targetParSoft - 1.25 * safetyScale) * parSoftFactor;
-    if (dMin < softThresh) {
-      const p = softThresh - dMin;
-      const pen = 520 * p * p * o.priorityMul;
-      totalCost += pen;
-      dynamicRisk += pen;
+    if (dMin < circleMargin) {
+      const parSoftFactor = smoothstep(0.68, 0.85, egoCos * o.cos + egoSin * o.sin) * smoothstep(2.0, 2.55, Math.abs(lat));
+      const targetParSoft = o.v < 2.0 ? 0.68 : 0.92 * safetyScale;
+      const p = 1.25 * safetyScale + (targetParSoft - 1.25 * safetyScale) * parSoftFactor - dMin;
+      if (p > 0) {
+        const pen = 520 * p * p * o.priorityMul;
+        totalCost += pen;
+        dynamicRisk += pen;
+      }
     }
 
     // Keep-right symmetry breaker on head-on closing encounters
@@ -376,39 +564,39 @@ export function evaluateDsfAtStep(
       totalCost += 34.0 * Math.exp(-0.22 * along);
     }
 
-    // Anisotropic elliptical/teardrop Driving Safety Field (stretches with closing speed)
-    const egoPosV = egoV > 0 ? egoV : 0;
-    // Same-direction longitudinal IDM-like car-following envelope (neat queues & platoons!)
+    // Same-direction longitudinal IDM-like car-following envelope.
+    const followLatHalf = o.width !== undefined ? o.width * 0.5 : 0.95;
     if (
       o.isSameDir &&
       !o.isStalled &&
       along < -1.0 &&
       along > -26.0 &&
-      Math.abs(lat) < 2.08 &&
+      Math.abs(lat) < Math.max(2.08, egoHalfWidth + followLatHalf + 0.18) &&
       egoCos * o.cos + egoSin * o.sin > 0.65
     ) {
-      const gap = -along - 4.4;
-      const latW = Math.exp(-0.65 * lat * lat);
+      const gap = -along - egoFrontExtent - (tr?.rearExtent ?? o.rearExtent ?? 2.2);
       const vSafe = Math.max(0, o.v + (gap - 2.5) / 1.25);
-      if (egoPosV > vSafe) {
-        const ex = egoPosV - vSafe;
-        const fc = 15.0 * ex * ex * latW;
-        totalCost += fc;
-        dynamicRisk += fc;
-      }
-      if (gap < 2.6) {
-        const dg = 2.6 - Math.max(0, gap);
-        const closePen = 26.0 * dg * dg * latW;
-        totalCost += closePen;
-        dynamicRisk += closePen;
+      if (egoPosV > vSafe || gap < 2.6) {
+        const ex = Math.max(0, egoPosV - vSafe);
+        const dg = Math.max(0, 2.6 - Math.max(0, gap));
+        const pen = (15.0 * ex * ex + 26.0 * dg * dg) * Math.exp(-0.65 * lat * lat);
+        totalCost += pen;
+        dynamicRisk += pen;
       }
     }
 
     const lAxis = (along >= 0 ? o.lFront + 0.24 * egoPosV : o.lBack) * safetyScale;
-    const wAxis = o.wLat * safetyScale;
-    const nx = along / (lAxis > 1.2 ? lAxis : 1.2);
-    const ny = lat / (wAxis > 1.0 ? wAxis : 1.0);
-    const r2 = nx * nx + ny * ny;
+    const wAxis = Math.max(1, o.wLat * safetyScale);
+    const nx = along / Math.max(1.2, lAxis);
+    const ny = lat / wAxis;
+    let r2 = nx * nx + ny * ny;
+    if (tr) {
+      const tx = dx - tr.x;
+      const ty = dy - tr.y;
+      const tn = (tx * tr.cos + ty * tr.sin) / Math.max(1.2, (o.trLength * 0.5 + 0.75) * safetyScale);
+      const ts = (ty * tr.cos - tx * tr.sin) / wAxis;
+      r2 = Math.min(r2, tn * tn + ts * ts);
+    }
     if (r2 < 6.8) {
       const speedFactor = 0.65 + 0.1 * egoPosV;
       const gain = (48.0 + 40.0 * (o.mov !== undefined ? o.mov : (o.isStalled ? 0 : 1))) * o.priorityMul;

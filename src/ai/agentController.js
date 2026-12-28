@@ -1,5 +1,9 @@
-import { clamp, angleDiff, createRng } from '../core/math.js';
-import { DRIVER_PRESETS, VEHICLE_PARAMS, RULE_GEOMETRY } from '../core/presets.js';
+import {
+  angleDiff, circleSetsMinDist, clamp, createRng, distSq, getVehicleEnvelopeRadius, getVehicleProjection,
+  MAX_VEHICLE_CIRCLES, vehicleObbIntersect, wrapAngle, writeVehicleCircles,
+} from '../core/math.js';
+import { DRIVER_PRESETS, isHeavyVehicle, RULE_GEOMETRY, vehicleStopLineBuffer } from '../core/presets.js';
+import { getTrailerYawRate, stepTrailerHeading } from '../sim/vehicle.js';
 import { getCachedFlowField } from '../map/flowfield.js';
 import { JunctionGuideResolver, isPointInJunctionBox } from '../map/junctionGuides.js';
 import { HumanPerception } from './perception.js';
@@ -8,6 +12,8 @@ import { planHybridAStar } from './hybridAStar.js';
 import { LaneChangeManager } from './laneChange.js';
 import { evaluateTrafficRules, createRuleScratch } from './trafficRules.js';
 import { NavSession } from '../nav/tbtRouter.js';
+
+const AEB_HORIZONS = [0.15, 0.35, 0.55, 0.75];
 
 export class AgentController {
   constructor(opts) {
@@ -85,6 +91,12 @@ export class AgentController {
     this.phantomTriggers = 0;
     this.hybridTriggers = 0;
     this._aebBuf = [];
+    this._aebPredictions = AEB_HORIZONS.map(() => new Float64Array(MAX_VEHICLE_CIRCLES * 3));
+    this._aebCircles = new Float64Array(MAX_VEHICLE_CIRCLES * 3);
+    this._aebPedCircle = new Float64Array(3);
+    this._aebPose = {};
+    this._aebObs = {};
+    this._aebProjection = {};
     this._stallBuf = [];
     this._radarBuf = [];
     this._seenIdsBuf = new Set();
@@ -96,6 +108,28 @@ export class AgentController {
       opts.stalledCars || [],
       this.driverParams
     );
+  }
+
+  setVehicleType(keyOrId) {
+    if (!this.vehicle.setVehicleType(keyOrId)) return false;
+    this.currentCmd = { accel: 0, steerRate: 0 };
+    this.allowReverse = false;
+    this.vehicle.v = Math.max(0, this.vehicle.v);
+    this.activeStopLines = [];
+    this.hybridPath = [];
+    this.hybridCursor = 0;
+    this.hybridTimer = 0;
+    this.hybridProgressAnchor = null;
+    this.stuckStartPos = null;
+    this.stuckTotalSec = 0;
+    this.progressAnchor = { x: this.vehicle.x, y: this.vehicle.y, t: this.lastPlanTime };
+    this.activeJunctionState = null;
+    this.lastLaneDirective = null;
+    this.lastRuleCtx = null;
+    this.lastStopDirective = null;
+    this.laneChanger.reset();
+    this.mppi.reset(this.seed + 101);
+    return true;
   }
 
   setGoal(costmap, x, y, radius = 4.5, simTime = 0, goalNodeIndex = -1, useCache = true, goalLevel = 0, edgeTravelTime = null) {
@@ -341,9 +375,10 @@ export class AgentController {
     const gStuck = this.flowField.sampleGradient(this.vehicle.x, this.vehicle.y, false, vLv);
     const facingAway = fx * gStuck.x + fy * gStuck.y < -0.25;
     const wallDist = costmap.sampleWallDist(this.vehicle.x, this.vehicle.y, vLv);
+    const frontExtra = Math.max(0, this.vehicle.length * 0.5 - 2.2);
     const wallAhead =
-      costmap.sampleWallDist(this.vehicle.x + fx * 3.5, this.vehicle.y + fy * 3.5, vLv) < 1.15 ||
-      costmap.sampleWallDist(this.vehicle.x + fx * 6.0, this.vehicle.y + fy * 6.0, vLv) < 1.15;
+      costmap.sampleWallDist(this.vehicle.x + fx * (3.5 + frontExtra), this.vehicle.y + fy * (3.5 + frontExtra), vLv) < 1.15 ||
+      costmap.sampleWallDist(this.vehicle.x + fx * (6.0 + frontExtra), this.vehicle.y + fy * (6.0 + frontExtra), vLv) < 1.15;
     const stuckLimit = inBoxNow
       ? facingAway || wallDist < 2.0 || wallAhead
         ? 2.8
@@ -361,21 +396,24 @@ export class AgentController {
         }
       }
     }
+    const blockedInJunction = Boolean(this.lastRuleCtx?.egoInConflictBox && this.vehicle.v < 0.7 &&
+      stuckDur > 4.8 && !this.lastRuleCtx.hasYieldStop);
     if (
-      stuckDur > stuckLimit &&
-      !waitingFastTraffic &&
-      (!boxClearingActive || wallAhead) &&
-      (hasNearbySlowObs || facingAway || wallDist < 2.2 || wallAhead || (inBoxNow && stuckDur > 5.2))
+      blockedInJunction ||
+      (stuckDur > stuckLimit &&
+        !waitingFastTraffic &&
+        (!boxClearingActive || wallAhead) &&
+        (hasNearbySlowObs || facingAway || wallDist < 2.2 || wallAhead || (inBoxNow && stuckDur > 5.2)))
     ) {
       // Perception-bounded static obstacles: slow perceived vehicles + <6m blind-spot radar
       const staticObs = [];
       const seenIds = this._seenIdsBuf;
       seenIds.clear();
-      const blindR = RULE_GEOMETRY.blindSpotRadius;
-      const blindR2 = blindR * blindR;
+      const blindR = RULE_GEOMETRY.blindSpotRadius + Math.max(0, getVehicleEnvelopeRadius(this.vehicle) - 2.4);
       for (let i = 0; i < perceived.length; i++) {
         const po = perceived[i];
-        if (po.v < 1.0 && Math.hypot(po.x - this.vehicle.x, po.y - this.vehicle.y) < 22) {
+        if (Math.abs(po.v) < 1.0 && Math.abs((po.z ?? po.level ?? 0) - vZ) < RULE_GEOMETRY.elevationSep &&
+            distSq(po.x, po.y, this.vehicle.x, this.vehicle.y) < 22 ** 2) {
           staticObs.push(po);
           seenIds.add(po.id);
         }
@@ -384,29 +422,28 @@ export class AgentController {
         const sc = stalledCars[i];
         if (seenIds.has(sc.id)) continue;
         if (Math.abs((sc.z !== undefined ? sc.z : (sc.level || 0)) - vZ) >= RULE_GEOMETRY.elevationSep) continue;
-        const dx = sc.x - this.vehicle.x;
-        const dy = sc.y - this.vehicle.y;
-        if (dx * dx + dy * dy <= blindR2) {
+        const reach = blindR + Math.max(0, getVehicleEnvelopeRadius(sc) - 2.4);
+        if (distSq(sc.x, sc.y, this.vehicle.x, this.vehicle.y) <= reach * reach) {
           staticObs.push(sc);
           seenIds.add(sc.id);
         }
       }
+      const gridR = blindR + Math.max(0, (spatialGrid?.maxVehicleEnvelope ?? 0) - 2.4);
       const candVehicles = spatialGrid
-        ? spatialGrid.queryRadius(this.vehicle.x, this.vehicle.y, blindR, this._stallBuf)
+        ? spatialGrid.queryRadius(this.vehicle.x, this.vehicle.y, gridR, this._stallBuf)
         : allVehicles;
       for (let i = 0; i < candVehicles.length; i++) {
         const other = candVehicles[i];
-        if (other.id === this.vehicle.id || seenIds.has(other.id) || other.v >= 1.0) continue;
-        if (Math.abs((other.z !== undefined ? other.z : (other.level || 0)) - vZ) >= RULE_GEOMETRY.elevationSep) continue;
-        const dx = other.x - this.vehicle.x;
-        const dy = other.y - this.vehicle.y;
-        if (dx * dx + dy * dy <= blindR2) {
+        if (other.id === this.vehicle.id || seenIds.has(other.id) || Math.abs(other.v) >= 1.0) continue;
+        if (Math.abs((other.z ?? other.level ?? 0) - vZ) >= RULE_GEOMETRY.elevationSep) continue;
+        const reach = blindR + Math.max(0, getVehicleEnvelopeRadius(other) - 2.4);
+        if (distSq(other.x, other.y, this.vehicle.x, this.vehicle.y) <= reach * reach) {
           staticObs.push(other);
           seenIds.add(other.id);
         }
       }
       const path = planHybridAStar(
-        { x: this.vehicle.x, y: this.vehicle.y, theta: this.vehicle.theta, level: vLv },
+        this.vehicle,
         { x: this.flowField.goalX, y: this.flowField.goalY, level: this.flowField.goalLevel || 0 },
         costmap,
         staticObs,
@@ -429,6 +466,8 @@ export class AgentController {
 
   planStep(simTime, planDt, costmap, allVehicles, stalledCars, opts = {}) {
     const holdAtGoal = Boolean(opts.holdAtGoal);
+    const params = this.vehicle.vehicleParams;
+    const heavyKeepRightEnabled = opts.heavyKeepRightEnabled !== false;
     const exportSamples = Boolean(opts.exportSamples);
     const trafficLights = opts.trafficLights || null;
     const spatialGrid = opts.spatialGrid || null;
@@ -456,8 +495,8 @@ export class AgentController {
       this.lastRuleCtx = null;
       this.ruleWaitSec = 0;
       this.currentCmd = {
-        accel: clamp(-this.vehicle.v * 2.2, VEHICLE_PARAMS.maxBrake, 0.2),
-        steerRate: clamp(-this.vehicle.delta * 2.0, -VEHICLE_PARAMS.maxSteerRate, VEHICLE_PARAMS.maxSteerRate),
+        accel: clamp(-this.vehicle.v * 2.2, params.maxBrake, 0.2),
+        steerRate: clamp(-this.vehicle.delta * 2.0, -params.maxSteerRate, params.maxSteerRate),
       };
       this.mode = '到达目标';
       this.lastPlanMs = 0;
@@ -503,6 +542,7 @@ export class AgentController {
         {
           committedLaneIdx: this.laneChanger.state === 'COMMITTED' ? this.laneChanger.targetLaneIdx : null,
           qOut: this._guideQ,
+          heavy: heavyKeepRightEnabled && isHeavyVehicle(this.vehicle),
         }
       );
       turnGuide = this.activeJunctionState ? this.activeJunctionState.guide : null;
@@ -642,6 +682,7 @@ export class AgentController {
 
     const laneDirective = this.laneChanger.update(this.vehicle, costmap, perceived, {
       dt: planDt,
+      heavyKeepRightEnabled,
       driverParams: this.driverParams,
       patienceRelief,
       targetLanePreference,
@@ -711,6 +752,7 @@ export class AgentController {
       this.driverParams,
       {
         allowReverse: updatedAllowReverse,
+        heavyKeepRightEnabled,
         localTarget: updatedLocalTarget,
         patienceRelief,
         hybridActive: Boolean(updatedLocalTarget),
@@ -753,80 +795,16 @@ export class AgentController {
     const trafficLights = opts && opts.trafficLights ? opts.trafficLights : null;
     const elapsed = clamp(simTime - this.lastPlanTime, 0, 0.15);
     const blindR = RULE_GEOMETRY.blindSpotRadius;
-    const blindR2 = blindR * blindR;
-    const egoZ = ego.z !== undefined ? ego.z : (ego.level || 0);
+    const params = ego.vehicleParams;
+    const maxBrake = params.maxBrake;
+    const egoExtra = Math.max(0, getVehicleEnvelopeRadius(ego) - 2.4);
+    const egoZ = ego.z ?? ego.level ?? 0;
     const elevSep = RULE_GEOMETRY.elevationSep;
+    const reversing = this.allowReverse;
+    const probingReverse = reversing && v >= -0.15;
+    if (probingReverse && (!ego.hasTrailer || accelCmd >= 0 || v > 0.3)) return accelCmd;
 
-    // Gather perception-bounded obstacle list: extrapolated lastPerception + <6m 360° blind-spot radar
-    const aebList = this._aebBuf;
-    aebList.length = 0;
-    const seenIds = this._seenIdsBuf;
-    seenIds.clear();
-    const perc = this.lastPerception ? this.lastPerception.vehicles : [];
-    for (let i = 0; i < perc.length; i++) {
-      const o = perc[i];
-      if (o.isPhantom) continue;
-      seenIds.add(o.id);
-      aebList.push({
-        id: o.id,
-        x: o.x + (o.vx || 0) * elapsed,
-        y: o.y + (o.vy || 0) * elapsed,
-        theta: o.theta,
-        v: o.v,
-        circleOffset: o.circleOffset,
-        circleRadius: o.circleRadius,
-        isStationary: o.v < RULE_GEOMETRY.stationarySpeedThresh && (o.observedStationarySec || 0) >= RULE_GEOMETRY.stationaryBlockSec,
-      });
-    }
-    const radarCands = spatialGrid
-      ? spatialGrid.queryRadius(ego.x, ego.y, blindR, this._radarBuf)
-      : allVehicles;
-    if (radarCands) {
-      for (let i = 0; i < radarCands.length; i++) {
-        const other = radarCands[i];
-        if (other.id === ego.id || seenIds.has(other.id)) continue;
-        if (Math.abs((other.z !== undefined ? other.z : (other.level || 0)) - egoZ) >= elevSep) continue;
-        const dx = other.x - ego.x;
-        const dy = other.y - ego.y;
-        if (dx * dx + dy * dy <= blindR2) {
-          seenIds.add(other.id);
-          aebList.push(other);
-        }
-      }
-    }
-    if (stalledCars) {
-      for (let i = 0; i < stalledCars.length; i++) {
-        const sc = stalledCars[i];
-        if (seenIds.has(sc.id)) continue;
-        if (Math.abs((sc.z !== undefined ? sc.z : (sc.level || 0)) - egoZ) >= elevSep) continue;
-        const dx = sc.x - ego.x;
-        const dy = sc.y - ego.y;
-        if (dx * dx + dy * dy <= blindR2) {
-          seenIds.add(sc.id);
-          aebList.push(sc);
-        }
-      }
-    }
-
-    // Reverse-gear safety guard: never back into traffic behind Ego
-    if (this.allowReverse) {
-      if (v >= -0.15) return accelCmd;
-      let outRev = accelCmd;
-      for (let i = 0; i < aebList.length; i++) {
-        const other = aebList[i];
-        const dx0 = other.x - ego.x;
-        const dy0 = other.y - ego.y;
-        if (dx0 * dx0 + dy0 * dy0 > 49.0) continue; // 7.0m
-        const along = dx0 * fx + dy0 * fy;
-        const lat = dx0 * rx + dy0 * ry;
-        if (along < -0.5 && Math.abs(lat) < 2.25) {
-          outRev = Math.max(outRev, 3.8);
-        }
-      }
-      return outRev;
-    }
-
-    if (v <= 0.25) {
+    if (!reversing && v <= 0.25) {
       const sdLow = (this.lastRuleCtx && this.lastRuleCtx.stopDirective) || this.lastStopDirective;
       if (
         this.driverParams.ruleWeight >= 0.35 &&
@@ -845,92 +823,160 @@ export class AgentController {
       return accelCmd;
     }
 
-    let outAccel = accelCmd;
-    const omega = (v / (ego.wheelbase || VEHICLE_PARAMS.wheelbase)) * Math.tan(ego.delta);
-    const eOff = ego.circleOffset !== undefined ? ego.circleOffset : VEHICLE_PARAMS.circleOffset;
-    const eRad = ego.circleRadius !== undefined ? ego.circleRadius : VEHICLE_PARAMS.circleRadius;
-    const horizons = [0.15, 0.35, 0.55, 0.75];
+    const aebList = this._aebBuf;
+    aebList.length = 0;
+    const seenIds = this._seenIdsBuf;
+    seenIds.clear();
+    const perc = this.lastPerception?.vehicles || [];
+    for (let i = 0; i < perc.length; i++) {
+      const o = perc[i];
+      if (o.isPhantom || Math.abs((o.z ?? o.level ?? 0) - egoZ) >= elevSep) continue;
+      seenIds.add(o.id);
+      aebList.push(o);
+    }
+    const delayedCount = aebList.length;
+    const radarR = blindR + egoExtra + Math.max(0, (spatialGrid?.maxVehicleEnvelope ?? 0) - 2.4);
+    const radarCands = spatialGrid ? spatialGrid.queryRadius(ego.x, ego.y, radarR, this._radarBuf) : allVehicles;
+    for (let group = 0; group < 2; group++) {
+      const candidates = (group === 0 ? radarCands : stalledCars) || [];
+      for (let i = 0; i < candidates.length; i++) {
+        const other = candidates[i];
+        if (other.id === ego.id || Math.abs((other.z ?? other.level ?? 0) - egoZ) >= elevSep) continue;
+        const extent = Math.max(0, getVehicleEnvelopeRadius(other) - 2.4);
+        const r = blindR + egoExtra + extent;
+        if (distSq(ego.x, ego.y, other.x, other.y) > r * r) continue;
+        if (seenIds.has(other.id)) {
+          if (egoExtra === 0 && extent === 0) continue;
+          const found = aebList.findIndex((o) => o?.id === other.id);
+          if (found >= 0) aebList[found] = null;
+        }
+        seenIds.add(other.id);
+        aebList.push(other);
+      }
+    }
 
+    let outAccel = accelCmd;
+    const sweepV = probingReverse ? -0.7 : v;
+    const omega = (sweepV / ego.wheelbase) * Math.tan(ego.delta);
+    const pose = this._aebPose;
+    pose.vehicleParams = params;
+    pose.length = ego.length;
+    pose.width = ego.width;
+    pose.bodyCircleCount = ego.bodyCircleCount;
+    pose.circleOffset = ego.circleOffset;
+    pose.circleRadius = ego.circleRadius;
+    pose.hasTrailer = ego.hasTrailer;
+    let circleCount = 0;
+    for (let hi = 0; hi < AEB_HORIZONS.length; hi++) {
+      const t = AEB_HORIZONS[hi];
+      const mid = ego.theta + omega * t * 0.5;
+      pose.x = ego.x + sweepV * t * Math.cos(mid);
+      pose.y = ego.y + sweepV * t * Math.sin(mid);
+      pose.theta = ego.theta + omega * t;
+      if (ego.hasTrailer) {
+        pose.trailerTheta = stepTrailerHeading(params, ego.theta, mid, pose.theta, ego.trailerTheta, sweepV, omega, t);
+      }
+      circleCount = writeVehicleCircles(pose, this._aebPredictions[hi]);
+    }
+    const egoAlong = ego.x * fx + ego.y * fy;
+    const egoLat = ego.x * rx + ego.y * ry;
+    const egoBounds = getVehicleProjection(ego, fx, fy, this._aebProjection);
+    const egoRear = egoBounds.min;
+    const egoFront = egoBounds.max;
+    const obs = this._aebObs;
     for (let i = 0; i < aebList.length; i++) {
       const other = aebList[i];
-      if (other.id === ego.id) continue;
-      const dx0 = other.x - ego.x;
-      const dy0 = other.y - ego.y;
-      const d2 = dx0 * dx0 + dy0 * dy0;
-      if (d2 > 132.25) continue; // 11.5m fast reject
-
-      const along = dx0 * fx + dy0 * fy;
-      const lat = dx0 * rx + dy0 * ry;
-      const ov = other.isStationary ? 0 : other.v;
+      if (!other) continue;
+      const delay = i < delayedCount ? elapsed : 0;
+      const reach = 11.5 + egoExtra + Math.max(0, getVehicleEnvelopeRadius(other) - 2.4);
+      if (distSq(ego.x, ego.y, other.x, other.y) > (reach + delay * Math.abs(other.v)) ** 2) continue;
+      const stationary = other.isStalled || (other.v < RULE_GEOMETRY.stationarySpeedThresh &&
+        (other.observedStationarySec || 0) >= RULE_GEOMETRY.stationaryBlockSec);
+      const ov = stationary ? 0 : other.v;
       const oCos = Math.cos(other.theta);
       const oSin = Math.sin(other.theta);
       const ovx = ov * oCos;
       const ovy = ov * oSin;
-      const oOff = other.circleOffset !== undefined ? other.circleOffset : VEHICLE_PARAMS.circleOffset;
-      const oRad = other.circleRadius !== undefined ? other.circleRadius : VEHICLE_PARAMS.circleRadius;
+      const ox = other.x + (delay > 0 ? (other.vx ?? ovx) * delay : 0);
+      const oy = other.y + (delay > 0 ? (other.vy ?? ovy) * delay : 0);
+      const along = ox * fx + oy * fy - egoAlong;
+      const lat = ox * rx + oy * ry - egoLat;
+      const articulatedPair = ego.hasTrailer || other.hasTrailer;
+      if (!reversing && along <= 0.2 && !articulatedPair) continue;
+      if (reversing && along >= 0 && !ego.hasTrailer) continue;
+      const otherYaw = other.hasTrailer && !stationary ? (other.yawRate ?? (ov / other.wheelbase) * Math.tan(other.delta || 0)) : 0;
+      const trailerTheta = other.trailerTheta ?? other.theta;
+      const trailerYaw = other.hasTrailer && !stationary
+        ? (other.trailerYawRate ?? getTrailerYawRate(other.vehicleParams, other.theta, trailerTheta, ov, otherYaw)) : 0;
+      obs.x = ox;
+      obs.y = oy;
+      obs.theta = other.theta + otherYaw * delay;
+      obs.length = other.length;
+      obs.width = other.width;
+      obs.vehicleParams = other.vehicleParams;
+      obs.hasTrailer = other.hasTrailer;
+      obs.trailerTheta = trailerTheta + trailerYaw * delay;
+      obs.bodyCircleCount = other.bodyCircleCount;
+      obs.circleOffset = other.circleOffset;
+      obs.circleRadius = other.circleRadius;
 
-      // Smooth car-following cap strictly for same-direction moving vehicles ahead
-      if (
-        !other.isStationary &&
-        along > 1.5 &&
-        along < 4.8 + v * 0.42 &&
-        Math.abs(lat) < 1.95 &&
-        fx * oCos + fy * oSin > 0.45
-      ) {
-        const vClose = v - (ovx * fx + ovy * fy);
-        if (vClose > 0.4) {
-          const cap = clamp(-2.2 - vClose * 1.4, VEHICLE_PARAMS.maxBrake, -1.8);
-          if (cap < outAccel) outAccel = cap;
+      const bothCars = ego.vehicleTypeId === 0 && (other.vehicleTypeId ?? 0) === 0;
+      const frontGap = getVehicleProjection(obs, fx, fy, this._aebProjection).min - egoFront;
+      const forwardDot = fx * oCos + fy * oSin;
+      if (reversing) {
+        if (bothCars) {
+          if (along < -0.5 && Math.abs(lat) < 2.25 && distSq(ox, oy, ego.x, ego.y) <= 49) {
+            outAccel = Math.max(outAccel, params.maxAccel);
+          }
+          continue;
         }
+        const rearGap = egoRear - this._aebProjection.max;
+        if (along < -0.5 && rearGap > -1 && rearGap < 2.6 + Math.max(0, ov * forwardDot) * 0.4) {
+          const side = getVehicleProjection(obs, rx, ry, this._aebProjection);
+          const sideCenter = ego.hasTrailer ? this._aebPredictions[0][(circleCount - 1) * 3] * rx +
+            this._aebPredictions[0][(circleCount - 1) * 3 + 1] * ry : egoLat;
+          if (side.min - 1.25 < sideCenter && side.max + 1.25 > sideCenter) {
+            outAccel = Math.max(outAccel, probingReverse ? 0 : params.maxAccel);
+          }
+        }
+      } else if (!stationary && along > 1.5 && forwardDot > 0.45 &&
+          (bothCars ? along < 4.8 + v * 0.42 && Math.abs(lat) < 1.95
+            : frontGap < 0.55 + v * 0.45 && Math.abs(lat) < (ego.width + obs.width) * 0.5 + 0.2)) {
+        const vClose = v - ov * forwardDot;
+        if (vClose > 0.4) outAccel = Math.min(outAccel, clamp(-2.2 - vClose * 1.4, maxBrake, -1.8));
       }
 
-      // Short-horizon swept 2-circle collision check (AEB)
-      const obx1 = oCos * oOff;
-      const oby1 = oSin * oOff;
-      for (let hi = 0; hi < 4; hi++) {
-        const t = horizons[hi];
-        const midT = ego.theta + omega * t * 0.5;
-        const eX = ego.x + v * t * Math.cos(midT);
-        const eY = ego.y + v * t * Math.sin(midT);
-        const eT = ego.theta + omega * t;
-        const eCos = Math.cos(eT);
-        const eSin = Math.sin(eT);
-
-        const oX = other.x + ovx * t;
-        const oY = other.y + ovy * t;
-
-        const ex1 = eX + eCos * eOff;
-        const ey1 = eY + eSin * eOff;
-        const ex2 = eX - eCos * eOff;
-        const ey2 = eY - eSin * eOff;
-        const bx1 = oX + obx1;
-        const by1 = oY + oby1;
-        const bx2 = oX - obx1;
-        const by2 = oY - oby1;
-
-        let qx = ex1 - bx1;
-        let qy = ey1 - by1;
-        let minD2 = qx * qx + qy * qy;
-        qx = ex1 - bx2;
-        qy = ey1 - by2;
-        let c = qx * qx + qy * qy;
-        if (c < minD2) minD2 = c;
-        qx = ex2 - bx1;
-        qy = ey2 - by1;
-        c = qx * qx + qy * qy;
-        if (c < minD2) minD2 = c;
-        qx = ex2 - bx2;
-        qy = ey2 - by2;
-        c = qx * qx + qy * qy;
-        if (c < minD2) minD2 = c;
-
-        const dPred = Math.sqrt(minD2) - (eRad + oRad);
-        if (dPred < 0.42 && along > 0.2) {
-          const reqBrake =
-            t <= 0.35 || dPred < 0.18
-              ? VEHICLE_PARAMS.maxBrake
-              : clamp(-(v * v) / Math.max(0.8, 2 * Math.max(0.4, along - 4.2)), VEHICLE_PARAMS.maxBrake, -4.5);
-          if (reqBrake < outAccel) outAccel = reqBrake;
+      if (!reversing && along <= 0.2 && !(ego.hasTrailer && Math.abs(omega) > 0.04)) continue;
+      const preciseSweep = !bothCars && (egoExtra > 0.15 || other.hasTrailer) &&
+        (this.lastRuleCtx?.egoInConflictBox || (reversing && along < 0));
+      for (let hi = 0; hi < AEB_HORIZONS.length; hi++) {
+        const t = AEB_HORIZONS[hi];
+        obs.x = ox + ovx * t;
+        obs.y = oy + ovy * t;
+        obs.theta = other.theta + otherYaw * (delay + t);
+        if (other.hasTrailer) {
+          const limit = other.vehicleParams.maxArticulation;
+          const gamma = clamp(wrapAngle(obs.theta - trailerTheta - trailerYaw * (delay + t)), -limit, limit);
+          obs.trailerTheta = obs.theta - gamma;
+        }
+        const otherCount = writeVehicleCircles(obs, this._aebCircles,
+          otherYaw === 0 ? oCos : Math.cos(obs.theta), otherYaw === 0 ? oSin : Math.sin(obs.theta));
+        const dPred = circleSetsMinDist(this._aebPredictions[hi], circleCount, this._aebCircles, otherCount);
+        if (dPred < 0.42) {
+          if (preciseSweep) {
+            const mid = ego.theta + omega * t * 0.5;
+            pose.x = ego.x + sweepV * t * Math.cos(mid);
+            pose.y = ego.y + sweepV * t * Math.sin(mid);
+            pose.theta = ego.theta + omega * t;
+            if (ego.hasTrailer) pose.trailerTheta = stepTrailerHeading(params, ego.theta, mid, pose.theta, ego.trailerTheta, sweepV, omega, t);
+            if (!vehicleObbIntersect(pose, obs, 0.18)) continue;
+          }
+          if (reversing) outAccel = Math.max(outAccel, probingReverse ? 0 : params.maxAccel);
+          else {
+            const reqBrake = t <= 0.35 || dPred < 0.18 ? maxBrake
+              : clamp(-(v * v) / Math.max(0.8, 2 * Math.max(0.4, bothCars ? along - 4.2 : frontGap + 0.2)), maxBrake, -4.5);
+            outAccel = Math.min(outAccel, reqBrake);
+          }
           break;
         }
       }
@@ -964,8 +1010,9 @@ export class AgentController {
           });
         }
       }
+      const pedRadarR = blindR + egoExtra;
       const radarPeds = pedGrid
-        ? pedGrid.queryRadius(ego.x, ego.y, blindR, this._radarBuf)
+        ? pedGrid.queryRadius(ego.x, ego.y, pedRadarR, this._radarBuf)
         : pedListRaw;
       if (radarPeds) {
         for (let i = 0; i < radarPeds.length; i++) {
@@ -973,7 +1020,7 @@ export class AgentController {
           if (seenIds.has(rp.id)) continue;
           const dx = rp.x - ego.x;
           const dy = rp.y - ego.y;
-          if (dx * dx + dy * dy <= blindR2) {
+          if (dx * dx + dy * dy <= pedRadarR * pedRadarR) {
             seenIds.add(rp.id);
             pedBuf.push({
               id: rp.id,
@@ -995,42 +1042,30 @@ export class AgentController {
         if (!isCrossing && !onRoad) continue;
         const dx0 = p.x - ego.x;
         const dy0 = p.y - ego.y;
-        if (dx0 * dx0 + dy0 * dy0 > 132.25) continue;
+        if (dx0 * dx0 + dy0 * dy0 > (11.5 + egoExtra) ** 2) continue;
         const along = dx0 * fx + dy0 * fy;
-        if (along <= 0.1) continue;
-        for (let hi = 0; hi < 4; hi++) {
-          const t = horizons[hi];
-          const midT = ego.theta + omega * t * 0.5;
-          const eX = ego.x + v * t * Math.cos(midT);
-          const eY = ego.y + v * t * Math.sin(midT);
-          const eT = ego.theta + omega * t;
-          const eCos = Math.cos(eT);
-          const eSin = Math.sin(eT);
-          const pX = p.x + p.vx * t;
-          const pY = p.y + p.vy * t;
-          const ex1 = eX + eCos * eOff;
-          const ey1 = eY + eSin * eOff;
-          const ex2 = eX - eCos * eOff;
-          const ey2 = eY - eSin * eOff;
-          let qx = ex1 - pX;
-          let qy = ey1 - pY;
-          let minD2 = qx * qx + qy * qy;
-          qx = ex2 - pX;
-          qy = ey2 - pY;
-          const c2 = qx * qx + qy * qy;
-          if (c2 < minD2) minD2 = c2;
-          const dPred = Math.sqrt(minD2) - (eRad + p.radius);
-          if (dPred < 0.48) {
-            const reqBrake =
-              t <= 0.35 || dPred < 0.22
-                ? VEHICLE_PARAMS.maxBrake
-                : clamp(-(v * v) / Math.max(0.7, 2 * Math.max(0.3, along - RULE_GEOMETRY.pedCrosswalkBuffer)), VEHICLE_PARAMS.maxBrake, -4.0);
+        if (!ego.hasTrailer && (reversing ? along >= 0.1 : along <= 0.1)) continue;
+        if (ego.hasTrailer && !reversing && along <= 0.1 && Math.abs(omega) < 0.04) continue;
+        const pedCircle = this._aebPedCircle;
+        pedCircle[2] = p.radius;
+        for (let hi = 0; hi < AEB_HORIZONS.length; hi++) {
+          const t = AEB_HORIZONS[hi];
+          pedCircle[0] = p.x + p.vx * t;
+          pedCircle[1] = p.y + p.vy * t;
+          const dPred = circleSetsMinDist(this._aebPredictions[hi], circleCount, pedCircle, 1);
+          if (dPred >= 0.48) continue;
+          if (reversing) {
+            outAccel = Math.max(outAccel, probingReverse ? 0 : params.maxAccel);
+          } else {
+            const buffer = Math.max(RULE_GEOMETRY.pedCrosswalkBuffer, vehicleStopLineBuffer(ego));
+            const reqBrake = t <= 0.35 || dPred < 0.22 ? maxBrake
+              : clamp(-(v * v) / Math.max(0.7, 2 * Math.max(0.3, along - buffer)), maxBrake, -4.0);
             if (reqBrake < outAccel) {
               outAccel = reqBrake;
               pedTriggered = true;
             }
-            break;
           }
+          break;
         }
       }
       if (pedTriggered) {
@@ -1063,7 +1098,7 @@ export class AgentController {
       } else if (liveDist <= 4.5 && v * v > 2 * 2.2 * Math.max(0.1, liveDist)) {
         const reqBrake = clamp(
           -(v * v) / Math.max(0.5, 2 * Math.max(0.2, liveDist - 0.15)),
-          VEHICLE_PARAMS.maxBrake,
+          maxBrake,
           -1.8
         );
         if (reqBrake < outAccel) {
@@ -1084,19 +1119,20 @@ export class AgentController {
       trafficLights && opts && opts.simTime !== undefined
         ? trafficLights.getActiveStopLinesForAgent(ego, simTime, shieldTurnType)
         : this.activeStopLines;
-    if (this.driverParams.ruleWeight >= 0.65 && liveStopLines && liveStopLines.length > 0 && !this.allowReverse && v > 0.15) {
-      const stopBuf = RULE_GEOMETRY.stopLineBuffer;
+    if (this.driverParams.ruleWeight >= 0.65 && liveStopLines?.length && !reversing && v > 0.15) {
       for (let i = 0; i < liveStopLines.length; i++) {
         const sl = liveStopLines[i];
         if (sl.color !== 'red') continue;
+        const stopBuf = sl.stopBuffer ?? vehicleStopLineBuffer(ego);
         const dx = ego.x - sl.x;
         const dy = ego.y - sl.y;
         const s0 = dx * sl.nx + dy * sl.ny;
         const lat0 = Math.abs(-dx * sl.ny + dy * sl.nx);
-        if (lat0 <= sl.halfWidth + 1.2 && s0 >= -7.5 && s0 <= -(stopBuf - 0.6)) {
+        const approachDist = Math.max(7.5, stopBuf + v * 0.14 + v * v / (2 * -maxBrake));
+        if (lat0 <= sl.halfWidth + 1.2 && s0 >= -approachDist && s0 <= 0) {
           const reqBrake = clamp(
             -(v * v) / Math.max(0.6, 2 * Math.max(0.25, -stopBuf - s0)),
-            VEHICLE_PARAMS.maxBrake,
+            maxBrake,
             -1.5
           );
           if (reqBrake < outAccel) {
@@ -1128,7 +1164,7 @@ export class AgentController {
       safeAccel,
       this.currentCmd.steerRate,
       dt,
-      VEHICLE_PARAMS,
+      this.vehicle.vehicleParams,
       maxSpeedCap,
       this.allowReverse
     );

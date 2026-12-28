@@ -1,5 +1,5 @@
-import { clamp } from '../core/math.js';
-import { RULE_GEOMETRY, ROAD_CLASS, ROAD_CLASS_META } from '../core/presets.js';
+import { clamp, getVehicleProjection } from '../core/math.js';
+import { RULE_GEOMETRY, ROAD_CLASS, ROAD_CLASS_META, vehicleStopLineBuffer } from '../core/presets.js';
 import { getLaneCenterOffset } from '../map/costmap.js';
 import { PED_STATE_WAIT, PED_STATE_CROSSING } from '../parallel/protocol.js';
 import { getSignalColorForTurn } from '../sim/trafficLights.js';
@@ -38,11 +38,16 @@ export function createRuleScratch() {
     predictedGuidePt: { x: 0, y: 0, tx: 1, ty: 0 },
     egoLane: makeLaneScratch(),
     obsLane: makeLaneScratch(),
+    bounds: { min: 0, max: 0 },
     stopPoint: { x: 0, y: 0 },
     stopDir: { x: 1, y: 0 },
     obstaclePriorities: new Map(),
     priorityPool: [],
   };
+}
+
+function vehicleTotalLength(v) {
+  return v.vehicleParams?.totalLength ?? v.length ?? 4.4;
 }
 
 function conflictsWithGuide(ego, guide, egoS, obs, obsCos, obsSin, predictedGuidePt) {
@@ -212,7 +217,7 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
   const egoApproachingJunction =
     hasGuideJ && !egoInConflictBox && !egoExitedBox && egoApproachProj >= inLeg.mouthDist - 0.5;
   const entryStopDistFromCenter = hasGuideJ
-    ? inLeg.mouthDist + RULE_GEOMETRY.stopLineBuffer + (inLeg.stopExtraBack || 0)
+    ? inLeg.mouthDist + vehicleStopLineBuffer(ego) + (inLeg.stopExtraBack || 0)
     : 0;
   const distToEntryStop = hasGuideJ
     ? Math.max(0, egoApproachProj - entryStopDistFromCenter)
@@ -466,7 +471,7 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
   // 1B. Pedestrian crosswalk & roadway yielding (pure sidewalk walkers strictly excluded)
   if (ruleWeight >= 0.35 && perceivedPeds.length > 0) {
     const cwList = costmap && costmap.crosswalks ? costmap.crosswalks : null;
-    const pedBuf = RULE_GEOMETRY.pedCrosswalkBuffer + 1.2;
+    const pedBuf = Math.max(RULE_GEOMETRY.pedCrosswalkBuffer, vehicleStopLineBuffer(ego)) + 1.2;
     const pedMaxDecel = RULE_GEOMETRY.pedYieldMaxDecel;
     let pedEgoGuideS = 0;
     if (turnGuide && turnGuide.points && turnGuide.points.length > 1) {
@@ -707,10 +712,23 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
         const alongExit = ex * exitPt.tx + ey * exitPt.ty;
         const latExit = Math.abs(-ex * exitPt.ty + ey * exitPt.tx);
         const exitProj = (o.x - guideJ.x) * outLeg.dirX + (o.y - guideJ.y) * outLeg.dirY;
-        const blocked = greenApproach
+        let inExitLane = latExit < 2.25;
+        let blocked = greenApproach
           ? exitProj >= outLeg.mouthDist && exitProj < outLeg.mouthDist + 6.5
           : alongExit >= -2.5 && alongExit <= 7.5;
-        if (blocked && latExit < 2.25) {
+        const length = vehicleTotalLength(ego);
+        if (length > 5.0 || vehicleTotalLength(o) > 5.0) {
+          const nx = -exitPt.ty;
+          const ny = exitPt.tx;
+          const center = exitPt.x * nx + exitPt.y * ny;
+          const halfWidth = (ego.width ?? 1.9) * 0.5 + 0.25;
+          const bounds = getVehicleProjection(o, nx, ny, scratch.bounds);
+          inExitLane = bounds.min < center + halfWidth && bounds.max > center - halfWidth;
+          getVehicleProjection(o, outLeg.dirX, outLeg.dirY, bounds);
+          const mouth = guideJ.x * outLeg.dirX + guideJ.y * outLeg.dirY + outLeg.mouthDist;
+          blocked = bounds.max >= mouth - 0.3 && bounds.min < mouth + length * 0.5 + 2.2;
+        }
+        if (blocked && inExitLane) {
           ctx.boxBlockedYield = true;
           hardBoxBlocked = true;
           registerHardStop(distToEntryStop, 2.8, 460.0, 'box_blocked', entryDirX, entryDirY, entryWorldPt);
@@ -733,8 +751,12 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
             cosRel < -0.55 &&
             o.turnSignal === -1 &&
             obsAheadOfCenter > 0.0;
+          const outerRightClearing = wrongRight && o.turnSignal === 1 &&
+            (o.vehicleParams?.totalLength ?? o.length ?? 4.4) > 5.0 &&
+            (cosRel > 0.45 || oCos * outLeg.dirX + oSin * outLeg.dirY > 0.55) &&
+            ((o.x - ego.x) * -fy + (o.y - ego.y) * fx) > 0.5;
           if (
-            oppLeftInBoxConflict ||
+            oppLeftInBoxConflict || outerRightClearing ||
             conflictsWithGuide(ego, turnGuide, egoGuideS, o, oCos, oSin, predictedGuidePt)
           ) {
             setObsPriority(
@@ -813,11 +835,14 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
         const lat = -dx * fy + dy * fx;
         const cosRel = fx * Math.cos(o.theta) + fy * Math.sin(o.theta);
         const crossLane = (wrongLeft && lat < -1.5 && lat > -5.5) || (wrongRight && lat > 1.5 && lat < 5.5);
-        if (crossLane && cosRel > 0.72 && along > -4.5 && along < 10.5 && (o.v > 0.5 || along > 0.5)) {
+        const longTurn = wrongRight && o.turnSignal === 1 && (o.vehicleParams?.totalLength ?? o.length ?? 4.4) > 5.0;
+        const rearClear = longTurn ? -(o.vehicleParams?.totalLength ?? o.length) * 0.5 : -4.5;
+        if (crossLane && cosRel > 0.72 && along > rearClear && along < 10.5 && (o.v > 0.5 || along > 0.5 || longTurn)) {
           const obsClearing = wrongLeft && o.turnSignal === -1 && (o.v > 1.2 || Math.abs(along) < 5.5);
           const conflict =
             !greenApproach ||
             obsClearing ||
+            longTurn ||
             conflictsWithGuide(ego, turnGuide, egoGuideS, o, Math.cos(o.theta), Math.sin(o.theta), predictedGuidePt);
           if (conflict) {
             ctx.hasCrossingConflict = true;

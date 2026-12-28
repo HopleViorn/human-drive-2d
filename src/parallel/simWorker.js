@@ -29,11 +29,16 @@ import {
   FLAG_ACTIVE,
   FLAG_BORROWED_LANE,
   FLAG_PHANTOM_ACTIVE,
+  STALL_OFF_VEHICLE_TYPE_ID,
+  STALL_OFF_CIRCLE_COUNT,
+  STALL_OFF_TRAILER_THETA,
   modeToId,
   createDynamicBuffers,
   writeVehicleToBuf,
   readVehicleFromBuf,
   readPedestrianFromBuf,
+  applyVehicleTypeSpec,
+  resolveVehicleType,
 } from './protocol.js';
 
 const idStrCache = ['ego'];
@@ -65,6 +70,7 @@ const activeStallList = [];
 const activePedList = [];
 const ownedAgents = new Map();
 let sortedOwned = [];
+let heavyKeepRightEnabled = true;
 
 function rebuildSortedOwned() {
   sortedOwned = Array.from(ownedAgents.values()).sort((a, b) => a.slotIdx - b.slotIdx);
@@ -136,6 +142,7 @@ function handleInit(msg, reply) {
   corridorCache = roadGraph && roadGraph.enabled ? new CorridorFlowFieldCache(384) : null;
   trafficLights = new TrafficLightManager({ trafficLights: msg.trafficLightsConfig || [] });
   trafficLights.setEnabled(msg.trafficLightsEnabled !== false);
+  heavyKeepRightEnabled = msg.heavyKeepRightEnabled !== false;
   flowFields = new Map();
   ownedAgents.clear();
   sortedOwned = [];
@@ -188,6 +195,12 @@ function exportAgents(slots) {
       _guideQ,
       _junctionResolver,
       _aebBuf,
+      _aebPredictions,
+      _aebCircles,
+      _aebPedCircle,
+      _aebPose,
+      _aebObs,
+      _aebProjection,
       _stallBuf,
       _radarBuf,
       _seenIdsBuf,
@@ -267,7 +280,30 @@ function importAgents(agents) {
       planner,
       perception,
     } = snapshot;
-    const vehicle = Object.assign(new Vehicle(), state.vehicle);
+    const vehState = state.vehicle || {};
+    const vehicle = new Vehicle(vehState);
+    Object.assign(vehicle, vehState);
+    const typeKey = vehState.vehicleType !== undefined ? vehState.vehicleType : vehState.vehicleTypeId;
+    if (typeKey !== undefined && typeKey !== null) {
+      const spec = resolveVehicleType(typeKey);
+      if (spec) {
+        vehicle.vehicleParams = spec;
+        vehicle.vehicleType = spec.key;
+        vehicle.vehicleTypeId = spec.typeId;
+        vehicle.hasTrailer = Boolean(spec.trailer);
+        vehicle.circleCount = spec.circleCount;
+        vehicle.bodyCircleCount = spec.bodyCircleCount;
+      } else if (vehicle.vehicleType === undefined) {
+        vehicle.vehicleType = typeKey;
+      }
+    }
+    if (vehState.trailerTheta !== undefined && Number.isFinite(vehState.trailerTheta)) {
+      vehicle.trailerTheta = vehState.trailerTheta;
+    } else if (!Number.isFinite(vehicle.trailerTheta)) {
+      vehicle.trailerTheta = vehicle.theta;
+    }
+    if (vehState.trailerYawRate !== undefined) vehicle.trailerYawRate = vehState.trailerYawRate;
+    if (vehState.yawRate !== undefined) vehicle.yawRate = vehState.yawRate;
     let navSession = null;
     let flowField = null;
     if (navSessionState && roadGraph && roadGraph.enabled && corridorCache) {
@@ -335,6 +371,22 @@ function applySyncOps(ops) {
     switch (op.kind) {
       case 'add': {
         const veh = new Vehicle(op.vehicle);
+        {
+          const typeKey = op.vehicleType !== undefined ? op.vehicleType
+            : (op.vehicle && (op.vehicle.vehicleType !== undefined ? op.vehicle.vehicleType : op.vehicle.vehicleTypeId));
+          if (typeKey !== undefined && typeKey !== null) {
+            const spec = resolveVehicleType(typeKey);
+            const canonical = spec ? spec.key : typeKey;
+            if (veh.vehicleType !== canonical && typeof veh.setVehicleType === 'function') {
+              veh.setVehicleType(canonical);
+            }
+          }
+          if (op.vehicle && op.vehicle.trailerTheta !== undefined && Number.isFinite(op.vehicle.trailerTheta)) {
+            veh.trailerTheta = op.vehicle.trailerTheta;
+          } else if (!Number.isFinite(veh.trailerTheta)) {
+            veh.trailerTheta = veh.theta;
+          }
+        }
         const useTbt = Boolean(roadGraph && roadGraph.enabled && corridorCache);
         const ff = useTbt
           ? null
@@ -420,6 +472,9 @@ function applySyncOps(ops) {
         v.x = op.x;
         v.y = op.y;
         v.theta = op.theta;
+        v.trailerTheta = op.trailerTheta !== undefined && Number.isFinite(op.trailerTheta) ? op.trailerTheta : v.theta;
+        if (v.trailerYawRate !== undefined) v.trailerYawRate = 0;
+        if (v.yawRate !== undefined) v.yawRate = 0;
         v.level = op.level || 0;
         v.z = op.z !== undefined ? op.z : v.level;
         v.v = op.v;
@@ -472,6 +527,33 @@ function applySyncOps(ops) {
         ctrl.progressAnchor = { x: v.x, y: v.y, t: op.simTime || 0 };
         break;
       }
+      case 'setVehicleType': {
+        const entry = ownedAgents.get(op.slotIdx);
+        if (!entry) break;
+        const ctrl = entry.controller;
+        const v = ctrl.vehicle;
+        const spec = resolveVehicleType(op.vehicleType);
+        const canonical = spec ? spec.key : op.vehicleType;
+        if (typeof ctrl.setVehicleType === 'function') {
+          ctrl.setVehicleType(canonical);
+        } else if (typeof v.setVehicleType === 'function') {
+          v.setVehicleType(canonical);
+        } else {
+          applyVehicleTypeSpec(v, spec ? spec.typeId : op.vehicleTypeId);
+        }
+        if (op.trailerTheta !== undefined && Number.isFinite(op.trailerTheta)) {
+          v.trailerTheta = op.trailerTheta;
+        } else if (v.trailerTheta === undefined || !Number.isFinite(v.trailerTheta)) {
+          v.trailerTheta = v.theta;
+        }
+        if (v.trailerYawRate !== undefined) v.trailerYawRate = 0;
+        if (v.yawRate !== undefined) v.yawRate = 0;
+        break;
+      }
+      case 'setHeavyKeepRightEnabled': {
+        heavyKeepRightEnabled = Boolean(op.enabled);
+        break;
+      }
       case 'setParams': {
         const entry = ownedAgents.get(op.slotIdx);
         if (!entry) break;
@@ -521,6 +603,9 @@ function handleStep(msg, reply) {
   const inspectedSlot = msg.inspectedSlot;
   const exportAllPlans = Boolean(msg.exportAllPlans);
   const exportInspectedOverlay = msg.exportInspectedOverlay !== false;
+  if (typeof msg.heavyKeepRightEnabled === 'boolean') {
+    heavyKeepRightEnabled = msg.heavyKeepRightEnabled;
+  }
 
   if (!useShared) {
     buffers.inVeh.set(msg.inVeh);
@@ -565,6 +650,7 @@ function handleStep(msg, reply) {
   for (let i = 0; i < stalledCount; i++) {
     const o = i * STALL_STRIDE;
     const sp = stalledProxies[i];
+    applyVehicleTypeSpec(sp, stalledBuf[o + STALL_OFF_VEHICLE_TYPE_ID] | 0);
     sp.x = stalledBuf[o];
     sp.y = stalledBuf[o + 1];
     sp.theta = stalledBuf[o + 2];
@@ -572,9 +658,12 @@ function handleStep(msg, reply) {
     sp.width = stalledBuf[o + 4];
     sp.circleOffset = stalledBuf[o + 5];
     sp.circleRadius = stalledBuf[o + 6];
+    sp.circleCount = stalledBuf[o + STALL_OFF_CIRCLE_COUNT] | 0;
+    sp.trailerTheta = stalledBuf[o + STALL_OFF_TRAILER_THETA];
     sp.id = `stall-${stalledBuf[o + 7] | 0}`;
     sp.z = stalledBuf[o + 8];
     sp.level = stalledBuf[o + 9] | 0;
+    sp.v = 0;
     activeStallList.push(sp);
   }
 
@@ -619,6 +708,7 @@ function handleStep(msg, reply) {
         pedSpatialGrid,
         edgeTravelTime: buffers.edgeTravelTime || null,
         edgeSpeedRatio: buffers.edgeSpeedRatio || null,
+        heavyKeepRightEnabled,
       });
       plannedThisStep = true;
       borrowedLane = Boolean(pRes.borrowedLane);
@@ -657,7 +747,7 @@ function handleStep(msg, reply) {
     }
 
     if (exportInspectedOverlay && slotIdx === inspectedSlot) {
-      const lp = ctrl.lastPerception;
+      const lp = ctrl.lastPerception || {};
       inspectedOverlay = {
         slotIdx,
         mode: ctrl.mode,
@@ -668,12 +758,13 @@ function handleStep(msg, reply) {
         trail: ctrl.vehicle.trail,
         navSummary: ctrl.getNavSummary(buffers.edgeTravelTime || null, buffers.edgeSpeedRatio || null, simTime),
         lastPerception: {
+          ...lp,
           eye: lp.eye,
-          polygon: lp.polygon,
+          polygon: lp.polygon || [],
           pedestrians: lp.pedestrians || [],
-          phantoms: lp.phantoms,
-          allObstacles: lp.allObstacles,
-          visibleIds: Array.from(lp.visibleIds),
+          phantoms: lp.phantoms || [],
+          allObstacles: lp.allObstacles || [],
+          visibleIds: Array.from(lp.visibleIds || []),
           visiblePedIds: Array.from(lp.visiblePedIds || []),
         },
       };

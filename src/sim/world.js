@@ -1,5 +1,8 @@
-import { obbIntersect, obbCircleIntersect, twoCircleMinDist } from '../core/math.js';
-import { DRIVER_PRESETS, RULE_GEOMETRY } from '../core/presets.js';
+import {
+  distSq, getVehicleEnvelopeRadius, vehicleCircleMinDist, vehicleObbCircleIntersect,
+  vehicleObbIntersect, vehicleTouchesWall,
+} from '../core/math.js';
+import { DRIVER_PRESETS, getVehicleType, RULE_GEOMETRY } from '../core/presets.js';
 import { SpatialGrid } from '../core/spatialGrid.js';
 import { createScenario } from '../map/scenarios.js';
 import { CostMap } from '../map/costmap.js';
@@ -25,6 +28,9 @@ export class SimulationWorld {
     this.requestedAgentCount = options.agentCount !== undefined ? options.agentCount : null;
     this.requestedPedestrianCount = options.pedestrianCount !== undefined ? options.pedestrianCount : null;
     this.congestionAware = options.congestionAware !== undefined ? Boolean(options.congestionAware) : true;
+    this.egoVehicleType = getVehicleType(options.egoVehicleType).key;
+    this.heavyKeepRightEnabled = options.heavyKeepRightEnabled !== false;
+    this.mixedFleetEnabled = options.mixedFleetEnabled !== false;
 
     this.fixedDt = 1 / 60;
     this.planInterval = 4;
@@ -71,8 +77,10 @@ export class SimulationWorld {
       level: c.level || 0,
       z: c.z !== undefined ? c.z : this.costmap.sampleElevation(c.x, c.y, c.level || 0),
       v: 0,
-      length: c.length || 4.4,
-      width: c.width || 1.95,
+      vehicleType: c.vehicleType ?? c.vehicleTypeId,
+      trailerTheta: c.trailerTheta,
+      length: c.length,
+      width: c.width ?? (getVehicleType(c.vehicleType ?? c.vehicleTypeId).typeId === 0 ? 1.95 : undefined),
       color: '#f59e0b',
       isStalled: true,
       maxTrail: 1,
@@ -82,6 +90,7 @@ export class SimulationWorld {
     const egoStartZ = this.costmap.sampleElevation(this.scenario.egoStart.x, this.scenario.egoStart.y, egoStartLv);
     const egoVeh = new Vehicle({
       id: 'ego',
+      vehicleType: this.egoVehicleType,
       x: this.scenario.egoStart.x,
       y: this.scenario.egoStart.y,
       theta: this.scenario.egoStart.theta,
@@ -117,6 +126,8 @@ export class SimulationWorld {
       roadGraph: this.roadGraph,
       corridorCache: this.corridorCache,
       trafficState: this.trafficState,
+      mixedFleetEnabled: this.mixedFleetEnabled,
+      heavyKeepRightEnabled: this.heavyKeepRightEnabled,
     });
     this.trafficLights = new TrafficLightManager(this.scenario);
     this.spatialGrid = new SpatialGrid(this.costmap.worldWidth, this.costmap.worldHeight, 16, Math.max(64, desiredTotal + 32));
@@ -217,6 +228,19 @@ export class SimulationWorld {
     if (this.trafficState) {
       this.trafficState.setCongestionAware(this.congestionAware);
     }
+  }
+
+  setEgoVehicleType(keyOrId) {
+    const key = getVehicleType(keyOrId).key;
+    if (this.egoController.setVehicleType(key)) this.spatialGrid.rebuild(this.getAllVehicles());
+    this.egoVehicleType = key;
+    return key;
+  }
+
+  setHeavyKeepRightEnabled(enabled) {
+    this.heavyKeepRightEnabled = Boolean(enabled);
+    this.trafficManager.heavyKeepRightEnabled = this.heavyKeepRightEnabled;
+    return this.heavyKeepRightEnabled;
   }
 
   setPedestrianCount(count) {
@@ -344,30 +368,28 @@ export class SimulationWorld {
     return true;
   }
 
-  addStalledCar(x, y, theta = this.ego.theta, level = 0) {
+  addStalledCar(x, y, theta = this.ego.theta, level = 0, vehicleType = 'car') {
     const snapped = this.costmap.getNearestWalkable(x, y, 4, level);
     if (!snapped) return null;
     const z = this.costmap.sampleElevation(snapped.x, snapped.y, level);
-    if (
-      Math.abs((this.ego.z !== undefined ? this.ego.z : (this.ego.level || 0)) - z) < RULE_GEOMETRY.elevationSep &&
-      Math.hypot(snapped.x - this.ego.x, snapped.y - this.ego.y) < 3.5
-    ) {
-      return null;
-    }
+    const spec = getVehicleType(vehicleType);
     const car = new Vehicle({
-      id: `user-stall-${this.userStallSeq++}`,
+      id: `user-stall-${this.userStallSeq}`,
       x: snapped.x,
       y: snapped.y,
       theta,
       level,
       z,
-      v: 0,
-      length: 4.4,
-      width: 1.95,
+      vehicleType: spec.key,
+      width: spec.typeId === 0 ? 1.95 : spec.width,
       color: '#f59e0b',
       isStalled: true,
       maxTrail: 1,
     });
+    if (Math.abs(this.ego.z - z) < RULE_GEOMETRY.elevationSep &&
+        (distSq(car.x, car.y, this.ego.x, this.ego.y) < 3.5 ** 2 || vehicleObbIntersect(car, this.ego))) return null;
+    if (vehicleTouchesWall(car, this.costmap)) return null;
+    this.userStallSeq++;
     this.stalledCars.push(car);
     return car;
   }
@@ -420,7 +442,7 @@ export class SimulationWorld {
       for (let i = 0; i < this.stalledCars.length; i++) {
         const sc = this.stalledCars[i];
         if (Math.abs((sc.z !== undefined ? sc.z : (sc.level || 0)) - egoZ) >= elevSep) continue;
-        if (obbIntersect(this.ego, sc)) {
+        if (vehicleObbIntersect(this.ego, sc)) {
           egoHit = true;
           this.stats.collisions++;
           this.stats.allAgentCollisions++;
@@ -428,7 +450,7 @@ export class SimulationWorld {
           break;
         }
       }
-      if (!egoHit && this.costmap.sampleWallDist(this.ego.x, this.ego.y, this.ego.level || 0) < 0.55) {
+      if (!egoHit && vehicleTouchesWall(this.ego, this.costmap)) {
         this.stats.wallContacts++;
         this.stats.collisions++;
         this.stats.allAgentCollisions++;
@@ -440,18 +462,17 @@ export class SimulationWorld {
     this.spatialGrid.rebuild(allVehicles);
     for (let i = 0; i < allVehicles.length; i++) {
       const a = allVehicles[i];
-      const aZ = a.z !== undefined ? a.z : (a.level || 0);
-      const nearby = this.spatialGrid.queryRadius(a.x, a.y, 5.5, this._queryBuf);
+      const aZ = a.z ?? a.level ?? 0;
+      const aRadius = getVehicleEnvelopeRadius(a);
+      const nearby = this.spatialGrid.queryRadius(a.x, a.y, aRadius + this.spatialGrid.maxVehicleEnvelope, this._queryBuf);
       for (let j = 0; j < nearby.length; j++) {
         const b = nearby[j];
         if (!(a.id < b.id)) continue;
-        if (Math.abs(aZ - (b.z !== undefined ? b.z : (b.level || 0))) >= elevSep) continue;
-        const dx = a.x - b.x;
-        const dy = a.y - b.y;
-        if (dx * dx + dy * dy > 26) continue;
+        if (Math.abs(aZ - (b.z ?? b.level ?? 0)) >= elevSep) continue;
+        if (distSq(a.x, a.y, b.x, b.y) > (aRadius + getVehicleEnvelopeRadius(b)) ** 2) continue;
         const key = `${a.id}|${b.id}`;
         if (this.pairCooldowns.has(key)) continue;
-        if (obbIntersect(a, b)) {
+        if (vehicleObbIntersect(a, b)) {
           this.pairCooldowns.set(key, 1.2);
           this.stats.allAgentCollisions++;
           if (a.isEgo || b.isEgo) {
@@ -468,12 +489,12 @@ export class SimulationWorld {
       for (let i = 0; i < allVehicles.length; i++) {
         const v = allVehicles[i];
         if ((v.z !== undefined ? v.z : (v.level || 0)) >= elevSep) continue;
-        const nearPeds = this.pedSpatialGrid.queryRadius(v.x, v.y, 4.0, this._pedQueryBuf);
+        const nearPeds = this.pedSpatialGrid.queryRadius(v.x, v.y, getVehicleEnvelopeRadius(v) + RULE_GEOMETRY.pedRadius, this._pedQueryBuf);
         for (let j = 0; j < nearPeds.length; j++) {
           const p = nearPeds[j];
           const key = `${v.id}|${p.id}`;
           if (this.pairCooldowns.has(key)) continue;
-          if (obbCircleIntersect(v, p.x, p.y, p.radius)) {
+          if (vehicleObbCircleIntersect(v, p.x, p.y, p.radius)) {
             this.pairCooldowns.set(key, 1.2);
             this.stats.pedestrianCollisions++;
             if (v.isEgo && this.egoCooldown <= 0) {
@@ -546,6 +567,7 @@ export class SimulationWorld {
       const isEgoHold = agent.isEgo && this.stats.goalReached && distGoal <= goalRadius + 0.8;
       const res = agent.planStep(this.simTime, planDt, this.costmap, allVehicles, this.stalledCars, {
         holdAtGoal: isEgoHold,
+        heavyKeepRightEnabled: this.heavyKeepRightEnabled,
         exportSamples: agent.vehicle.id === inspectedId,
         trafficLights: this.trafficLights,
         spatialGrid: this.spatialGrid,
@@ -695,7 +717,7 @@ export class SimulationWorld {
     let minD = Infinity;
     const all = [...this.trafficManager.npcs, ...this.stalledCars];
     for (let i = 0; i < all.length; i++) {
-      const d = twoCircleMinDist(this.ego, all[i]);
+      const d = vehicleCircleMinDist(this.ego, all[i]);
       if (d < minD) minD = d;
     }
     return minD;

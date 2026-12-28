@@ -1,3 +1,5 @@
+import { getVehicleEnvelopeRadius } from './math.js';
+
 export class SpatialGrid {
   constructor(worldWidth, worldHeight, cellSize = 16, initialCapacity = 256) {
     this.worldWidth = Math.max(1, worldWidth);
@@ -16,6 +18,7 @@ export class SpatialGrid {
     this.ys = new Float32Array(cap);
     this.items = new Array(cap);
     this.count = 0;
+    this.maxVehicleEnvelope = 0;
   }
 
   ensureCapacity(n) {
@@ -32,6 +35,7 @@ export class SpatialGrid {
   clear() {
     this.head.fill(-1);
     this.count = 0;
+    this.maxVehicleEnvelope = 0;
   }
 
   rebuild(list, length = list.length) {
@@ -63,6 +67,9 @@ export class SpatialGrid {
       xs[i] = x;
       ys[i] = y;
       items[i] = item;
+      if (item.length !== undefined) {
+        this.maxVehicleEnvelope = Math.max(this.maxVehicleEnvelope, getVehicleEnvelopeRadius(item));
+      }
       next[i] = head[cell];
       head[cell] = i;
     }

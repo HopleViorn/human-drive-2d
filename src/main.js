@@ -1,4 +1,13 @@
-import { DRIVER_PRESETS, SLIDER_META, ROAD_CLASS, getRoadClassMeta } from './core/presets.js';
+import { DRIVER_PRESETS, SLIDER_META, ROAD_CLASS, getRoadClassMeta, VEHICLE_TYPES, getVehicleType } from './core/presets.js';
+import {
+  SPEED_UNITS,
+  loadSpeedUnit,
+  saveSpeedUnit,
+  normalizeSpeedUnit,
+  cycleSpeedUnit,
+  getSliderDisplaySpec,
+  formatSpeed,
+} from './core/units.js';
 import { getScenarioMeta } from './map/scenarios.js';
 import { SimulationWorld } from './sim/world.js';
 import { MAX_MANUAL_WORKERS, ParallelSimulationWorld } from './parallel/parallelWorld.js';
@@ -12,11 +21,15 @@ const descEl = document.getElementById('scenarioDesc');
 
 const telMode = document.getElementById('telMode');
 const telTarget = document.getElementById('telTarget');
+const telVehicleType = document.getElementById('telVehicleType');
 const telRoadClass = document.getElementById('telRoadClass');
 const telEngine = document.getElementById('telEngine');
 const telAgents = document.getElementById('telAgents');
 const telPeds = document.getElementById('telPeds');
 const telSpeed = document.getElementById('telSpeed');
+const telSpeedUnit = document.getElementById('telSpeedUnit');
+const telSpeedChip = document.getElementById('telSpeedChip');
+const btnSpeedUnit = document.getElementById('btnSpeedUnit');
 const telSteer = document.getElementById('telSteer');
 const telPlanMs = document.getElementById('telPlanMs');
 const telCollisions = document.getElementById('telCollisions');
@@ -57,6 +70,17 @@ const layerTogglesEl = document.getElementById('layerToggles');
 const presetButtonsEl = document.getElementById('presetButtons');
 const presetNoteEl = document.getElementById('presetNote');
 const slidersEl = document.getElementById('sliders');
+const vehicleTypeTabsEl = document.getElementById('vehicleTypeTabs');
+const vehicleTypeLegendEl = document.getElementById('vehicleTypeLegend');
+const chkHeavyKeepRight = document.getElementById('chkHeavyKeepRight');
+
+const VEHICLE_TYPE_SWATCH = {
+  car: '#38bdf8',
+  van: '#34d399',
+  bus: '#f59e0b',
+  articulated_bus: '#c084fc',
+  semi_truck: '#fb7185',
+};
 
 let world = null;
 const renderer = new SimulationRenderer(canvas);
@@ -71,8 +95,12 @@ let resizingWorkers = false;
 let workerCountSetting = '';
 const WORKER_COUNT_KEY = 'human-drive-2d.workerCount';
 let stepping = false;
+let speedUnit = loadSpeedUnit();
+let egoVehicleType = 'car';
+let heavyKeepRightEnabled = true;
 const sliderInputs = new Map();
 const sliderValues = new Map();
+const sliderSpecs = new Map();
 
 // Unified pointer state for tap vs drag-to-pan vs 2-finger pinch-to-zoom
 const activePointers = new Map();
@@ -152,6 +180,7 @@ function buildScenarioTabs() {
       showToast(`正在并行加载：${m.name}…`);
       try {
         await world.loadScenario(m.id, world.seed);
+        applyWorldRuntimeSettings();
         renderer.resetCamera(world);
         syncFollowUi();
         syncScenarioUi();
@@ -219,6 +248,7 @@ function buildSliders() {
   slidersEl.innerHTML = '';
   sliderInputs.clear();
   sliderValues.clear();
+  sliderSpecs.clear();
   for (const meta of SLIDER_META) {
     const item = document.createElement('div');
     item.className = 'slider-item';
@@ -233,15 +263,24 @@ function buildSliders() {
 
     const input = document.createElement('input');
     input.type = 'range';
-    input.min = String(meta.min);
-    input.max = String(meta.max);
-    input.step = String(meta.step);
+    const spec = getSliderDisplaySpec(meta, speedUnit);
+    sliderSpecs.set(meta.key, spec);
+    input.min = String(spec.min);
+    input.max = String(spec.max);
+    input.step = String(spec.step);
     input.addEventListener('input', () => {
-      const v = Number(input.value);
-      world.setParam(meta.key, v);
-      valEl.textContent = `${v.toFixed(meta.step < 0.1 ? 2 : 1)}${meta.unit}`;
+      const raw = Number(input.value);
+      const activeSpec = sliderSpecs.get(meta.key) || getSliderDisplaySpec(meta, speedUnit);
+      if (activeSpec.isSpeed) {
+        const mps = activeSpec.fromDisplay(raw);
+        world.setParam(meta.key, mps);
+        valEl.textContent = activeSpec.formatDisplay(raw);
+        return;
+      }
+      world.setParam(meta.key, raw);
+      valEl.textContent = activeSpec.formatDisplay(raw);
       if (meta.key === 'ruleWeight') {
-        world.setFleetLawfulness(v);
+        world.setFleetLawfulness(raw);
       }
     });
 
@@ -249,7 +288,7 @@ function buildSliders() {
     item.appendChild(input);
     slidersEl.appendChild(item);
     sliderInputs.set(meta.key, input);
-    sliderValues.set(meta.key, { el: valEl, meta });
+    sliderValues.set(meta.key, { el: valEl, meta, spec });
   }
   syncSlidersFromWorld();
 }
@@ -259,9 +298,130 @@ function syncSlidersFromWorld() {
     const v = world.driverParams[meta.key];
     const input = sliderInputs.get(meta.key);
     const info = sliderValues.get(meta.key);
+    if (meta.valueKind === 'speed') {
+      const spec = getSliderDisplaySpec(meta, speedUnit);
+      sliderSpecs.set(meta.key, spec);
+      if (info) info.spec = spec;
+      if (input) {
+        input.min = String(spec.min);
+        input.max = String(spec.max);
+        input.step = String(spec.step);
+        input.value = String(spec.toDisplay(v));
+        input.setAttribute('data-unit-id', speedUnit);
+      }
+      if (info) info.el.textContent = spec.formatInternal(v);
+      continue;
+    }
     if (input) input.value = String(v);
     if (info) info.el.textContent = `${Number(v).toFixed(meta.step < 0.1 ? 2 : 1)}${meta.unit}`;
   }
+}
+
+// ---- Speed unit switching ----
+
+function syncSpeedUnitUi() {
+  const info = SPEED_UNITS[speedUnit] || SPEED_UNITS.kmh;
+  if (telSpeedUnit) telSpeedUnit.textContent = info.label;
+  if (btnSpeedUnit) btnSpeedUnit.textContent = info.label;
+  if (telSpeedChip) telSpeedChip.title = `点击切换速度单位（当前 ${info.label}：km/h · mph · m/s）`;
+}
+
+function applySpeedUnit(unit, { persist = true, notify = false } = {}) {
+  const next = normalizeSpeedUnit(unit);
+  speedUnit = next;
+  if (persist) saveSpeedUnit(next);
+  syncSpeedUnitUi();
+  if (world && !loadingScenario) {
+    syncSlidersFromWorld();
+    updateTelemetry();
+  }
+  if (notify) showToast(`速度单位已切换为 ${SPEED_UNITS[speedUnit].label}`);
+}
+
+function toggleSpeedUnit() {
+  applySpeedUnit(cycleSpeedUnit(speedUnit), { persist: true, notify: true });
+}
+
+if (btnSpeedUnit) btnSpeedUnit.addEventListener('click', toggleSpeedUnit);
+if (telSpeedChip) {
+  telSpeedChip.addEventListener('click', toggleSpeedUnit);
+  telSpeedChip.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      toggleSpeedUnit();
+    }
+  });
+}
+
+// ---- Ego vehicle type & heavy keep-right rule ----
+
+function buildVehicleTypeUi() {
+  const types = Object.values(VEHICLE_TYPES || {});
+  if (vehicleTypeTabsEl) {
+    vehicleTypeTabsEl.innerHTML = '';
+    for (const vt of types) {
+      const btn = document.createElement('button');
+      btn.className = `seg-btn${vt.key === egoVehicleType ? ' active' : ''}`;
+      btn.dataset.vehicleType = vt.key;
+      btn.textContent = vt.label;
+      btn.title = `${vt.label}（${vt.length.toFixed(1)}×${vt.width.toFixed(2)} m${vt.trailer ? ` + 挂车 ${vt.trailer.length.toFixed(1)} m` : ''}）`;
+      btn.addEventListener('click', () => selectEgoVehicleType(vt.key, { notify: true }));
+      vehicleTypeTabsEl.appendChild(btn);
+    }
+  }
+  if (vehicleTypeLegendEl) {
+    vehicleTypeLegendEl.innerHTML = '';
+    for (const vt of types) {
+      const span = document.createElement('span');
+      const swatch = document.createElement('i');
+      swatch.style.background = VEHICLE_TYPE_SWATCH[vt.key] || '#94a3b8';
+      span.appendChild(swatch);
+      span.appendChild(document.createTextNode(vt.trailer ? `${vt.label}（带挂）` : vt.label));
+      vehicleTypeLegendEl.appendChild(span);
+    }
+  }
+  syncVehicleTypeUi();
+}
+
+function syncVehicleTypeUi() {
+  if (vehicleTypeTabsEl) {
+    vehicleTypeTabsEl.querySelectorAll('.seg-btn').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.vehicleType === egoVehicleType);
+    });
+  }
+  if (chkHeavyKeepRight) chkHeavyKeepRight.checked = Boolean(heavyKeepRightEnabled);
+}
+
+function applyWorldRuntimeSettings() {
+  if (!world) return;
+  if (typeof world.setEgoVehicleType === 'function') {
+    world.setEgoVehicleType(egoVehicleType);
+  } else {
+    world.egoVehicleType = egoVehicleType;
+  }
+  if (typeof world.setHeavyKeepRightEnabled === 'function') {
+    world.setHeavyKeepRightEnabled(heavyKeepRightEnabled);
+  } else {
+    world.heavyKeepRightEnabled = Boolean(heavyKeepRightEnabled);
+  }
+}
+
+function selectEgoVehicleType(key, { notify = false } = {}) {
+  const vt = getVehicleType ? getVehicleType(key) : null;
+  const resolvedKey = vt ? vt.key : key;
+  egoVehicleType = resolvedKey;
+  applyWorldRuntimeSettings();
+  syncVehicleTypeUi();
+  if (world) updateTelemetry();
+  if (notify) showToast(`主车车型已切换为 ${vt ? vt.label : resolvedKey}`);
+}
+
+if (chkHeavyKeepRight) {
+  chkHeavyKeepRight.addEventListener('change', () => {
+    heavyKeepRightEnabled = chkHeavyKeepRight.checked;
+    applyWorldRuntimeSettings();
+    showToast(heavyKeepRightEnabled ? '已开启大车靠右行驶规则' : '已关闭大车靠右行驶（大型车自由选道）');
+  });
 }
 
 agentCountSlider.addEventListener('input', async () => {
@@ -422,6 +582,7 @@ btnReset.addEventListener('click', async () => {
   showToast('正在重置场景…');
   try {
     await world.loadScenario(world.scenarioId, world.seed, Number(agentCountSlider.value));
+    applyWorldRuntimeSettings();
     renderer.resetCamera(world);
     syncFollowUi();
     syncScenarioUi();
@@ -464,7 +625,13 @@ async function handleTapAction(clientX, clientY) {
     const agent = world.findAnyAgentAt(p.x, p.y, 6.0);
     if (agent) {
       world.setInspectedAgent(agent.vehicle.id);
-      const label = agent.isEgo ? '主车' : `${agent.vehicle.id} (${DRIVER_PRESETS[agent.presetId].label})`;
+      let vtLabel = '';
+      if (getVehicleType) {
+        const vKey = agent.vehicle.vehicleType || agent.vehicle.vehicleParams?.key || agent.vehicle.vehicleTypeId;
+        const vt = getVehicleType(vKey === undefined || vKey === null ? 'car' : vKey);
+        if (vt) vtLabel = ` · ${vt.label}`;
+      }
+      const label = agent.isEgo ? `主车${vtLabel}` : `${agent.vehicle.id} (${DRIVER_PRESETS[agent.presetId].label})${vtLabel}`;
       showToast(`正在观察：${label}`);
     } else {
       showToast('未点中车辆，请点击任意行驶中的车辆');
@@ -650,6 +817,12 @@ function updateTelemetry() {
   else if (inspected.mode === '到达目标') telMode.classList.add('ok');
 
   telTarget.textContent = inspected.isEgo ? '主车' : inspected.vehicle.id;
+  if (telVehicleType) {
+    const vKey = inspected.vehicle.vehicleType || inspected.vehicle.vehicleParams?.key || inspected.vehicle.vehicleTypeId;
+    const vt = getVehicleType ? getVehicleType(vKey === undefined || vKey === null ? 'car' : vKey) : null;
+    const targetTag = inspected.isEgo ? '主车' : inspected.vehicle.id;
+    telVehicleType.textContent = `${targetTag} · ${vt ? vt.label : '小轿车'}`;
+  }
   if (telRoadClass) {
     const lv = inspected.vehicle.level || 0;
     const z = inspected.vehicle.z !== undefined ? inspected.vehicle.z : lv;
@@ -660,7 +833,12 @@ function updateTelemetry() {
     const meta = getRoadClassMeta(cls);
     const lvTag = (world.scenario.numLevels || 1) > 1 ? `L${lv} ` : '';
     const rampArrow = cls === ROAD_CLASS.RAMP && z > 0.08 && z < 0.92 ? ` (${z.toFixed(1)})` : '';
-    telRoadClass.textContent = `${lvTag}${meta ? meta.label : '路口'}${rampArrow}`;
+    const unitInfo = SPEED_UNITS[speedUnit] || SPEED_UNITS.kmh;
+    const limit = world.costmap.getEffectiveSpeedLimit(inspected.vehicle.x, inspected.vehicle.y, lv);
+    const limitTag = limit > 0
+      ? ` · ${formatSpeed(limit, speedUnit, speedUnit === 'ms' ? 1 : 0)} ${unitInfo.label}`
+      : '';
+    telRoadClass.textContent = `${lvTag}${meta ? meta.label : '路口'}${rampArrow}${limitTag}`;
   }
   if (telEngine) {
     const label = s.engineLabel || '1T';
@@ -669,7 +847,9 @@ function updateTelemetry() {
   }
   telAgents.textContent = String(s.totalAgents);
   if (telPeds) telPeds.textContent = String(s.totalPedestrians || 0);
-  telSpeed.textContent = inspected.vehicle.v.toFixed(1);
+  const unitInfo = SPEED_UNITS[speedUnit] || SPEED_UNITS.kmh;
+  if (telSpeedUnit) telSpeedUnit.textContent = unitInfo.label;
+  telSpeed.textContent = formatSpeed(inspected.vehicle.v, speedUnit);
   telSteer.textContent = `${((inspected.vehicle.delta * 180) / Math.PI).toFixed(1)}°`;
   telPlanMs.textContent = inspected.lastPlanMs.toFixed(2);
   telCollisions.textContent = `${s.collisions}/${s.allAgentCollisions}`;
@@ -789,7 +969,14 @@ async function initApp() {
     // Default to automatic selection when browser storage is unavailable.
   }
 
-  const options = { scenarioId: 'metropolis_ring', presetId: 'balanced', autoRotateGoal: true, seed: 2026 };
+  const options = {
+    scenarioId: 'metropolis_ring',
+    presetId: 'balanced',
+    autoRotateGoal: true,
+    seed: 2026,
+    egoVehicleType,
+    heavyKeepRightEnabled,
+  };
   if (workerCountSetting) {
     try {
       world = await ParallelSimulationWorld.create({ ...options, workerCount: Number(workerCountSetting) });
@@ -808,10 +995,13 @@ async function initApp() {
   }
   workerCountSelect.value = workerCountSetting;
   syncWorkerCountUi();
+  applyWorldRuntimeSettings();
 
   buildScenarioTabs();
   syncScenarioUi();
   buildPresetButtons();
+  buildVehicleTypeUi();
+  applySpeedUnit(speedUnit, { persist: false });
   buildSliders();
   renderer.resize(world);
   updateTelemetry();

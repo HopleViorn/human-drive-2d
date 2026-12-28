@@ -118,31 +118,22 @@ export function getObbAxes(box) {
 }
 
 export function obbIntersect(a, b, padding = 0) {
-  const pa = padding > 0 ? { ...a, length: a.length + padding * 2, width: a.width + padding * 2 } : a;
-  const ca = getObbCorners(pa);
-  const cb = getObbCorners(b);
-  const axes = [...getObbAxes(pa), ...getObbAxes(b)];
-
-  for (let i = 0; i < axes.length; i++) {
-    const ax = axes[i][0];
-    const ay = axes[i][1];
-    let minA = Infinity;
-    let maxA = -Infinity;
-    for (let j = 0; j < 4; j++) {
-      const p = ca[j][0] * ax + ca[j][1] * ay;
-      if (p < minA) minA = p;
-      if (p > maxA) maxA = p;
-    }
-    let minB = Infinity;
-    let maxB = -Infinity;
-    for (let j = 0; j < 4; j++) {
-      const p = cb[j][0] * ax + cb[j][1] * ay;
-      if (p < minB) minB = p;
-      if (p > maxB) maxB = p;
-    }
-    if (maxA < minB || maxB < minA) return false;
-  }
-  return true;
+  const ac = Math.cos(a.theta);
+  const as = Math.sin(a.theta);
+  const bc = Math.cos(b.theta);
+  const bs = Math.sin(b.theta);
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const al = a.length * 0.5 + Math.max(0, padding);
+  const aw = a.width * 0.5 + Math.max(0, padding);
+  const bl = b.length * 0.5;
+  const bw = b.width * 0.5;
+  const c = Math.abs(ac * bc + as * bs);
+  const s = Math.abs(ac * bs - as * bc);
+  return Math.abs(dx * ac + dy * as) <= al + bl * c + bw * s &&
+    Math.abs(dy * ac - dx * as) <= aw + bl * s + bw * c &&
+    Math.abs(dx * bc + dy * bs) <= bl + al * c + aw * s &&
+    Math.abs(dy * bc - dx * bs) <= bw + al * s + aw * c;
 }
 
 export function twoCircleMinDist(a, b, offset = 1.15, radius = 1.0) {
@@ -187,6 +178,177 @@ export function obbCircleIntersect(box, cx, cy, radius) {
   const ex = lx - clampedX;
   const ey = ly - clampedY;
   return ex * ex + ey * ey <= radius * radius;
+}
+
+export const MAX_VEHICLE_CIRCLES = 6;
+
+export function getHitchPoint(veh, out = {}) {
+  const p = veh.vehicleParams;
+  if (!p?.trailer || veh.hasTrailer === false) return null;
+  out.x = veh.x + p.hitchOffset * Math.cos(veh.theta);
+  out.y = veh.y + p.hitchOffset * Math.sin(veh.theta);
+  return out;
+}
+
+export function getTrailerPose(veh, out = {}) {
+  if (!getHitchPoint(veh, out)) return null;
+  const p = veh.vehicleParams;
+  const theta = veh.trailerTheta ?? veh.theta;
+  out.x -= p.trailerCenterOffset * Math.cos(theta);
+  out.y -= p.trailerCenterOffset * Math.sin(theta);
+  out.theta = theta;
+  out.length = p.trailer.length;
+  out.width = p.trailer.width;
+  return out;
+}
+
+export function getVehicleObbParts(veh, out = []) {
+  out[0] = veh;
+  const trailer = getTrailerPose(veh, out[1]);
+  if (trailer) out[1] = trailer;
+  out.length = trailer ? 2 : 1;
+  return out;
+}
+
+export function getVehicleEnvelopeRadius(veh) {
+  const length = veh.length ?? 4.4;
+  const width = veh.width ?? 1.9;
+  const hw = width * 0.5;
+  const hl = length * 0.5;
+  const radius = Math.sqrt(hw * hw + hl * hl);
+  const p = veh.vehicleParams;
+  if (!p?.trailer || veh.hasTrailer === false) return radius;
+  const reach = p.trailerCenterOffset + p.trailer.length * 0.5;
+  return Math.max(radius, Math.abs(p.hitchOffset) + Math.sqrt(reach * reach + (p.trailer.width * 0.5) ** 2));
+}
+
+const trailerA = {};
+const trailerB = {};
+
+export function vehicleObbIntersect(a, b, padding = 0) {
+  if (obbIntersect(a, b, padding)) return true;
+  const at = getTrailerPose(a, trailerA);
+  const bt = getTrailerPose(b, trailerB);
+  return Boolean(
+    (at && obbIntersect(at, b, padding)) || (bt && obbIntersect(a, bt, padding)) ||
+    (at && bt && obbIntersect(at, bt, padding))
+  );
+}
+
+export function vehicleObbCircleIntersect(v, cx, cy, r) {
+  if (obbCircleIntersect(v, cx, cy, r)) return true;
+  const trailer = getTrailerPose(v, trailerA);
+  return trailer !== null && obbCircleIntersect(trailer, cx, cy, r);
+}
+
+export function getVehicleProjection(veh, axisX, axisY, out = {}) {
+  const center = veh.x * axisX + veh.y * axisY;
+  const c = Math.cos(veh.theta);
+  const s = Math.sin(veh.theta);
+  const extent = Math.abs(c * axisX + s * axisY) * (veh.length ?? 4.4) * 0.5 +
+    Math.abs(c * axisY - s * axisX) * (veh.width ?? 1.9) * 0.5;
+  out.min = center - extent;
+  out.max = center + extent;
+  const trailer = getTrailerPose(veh, trailerA);
+  if (trailer) {
+    const tc = Math.cos(trailer.theta);
+    const ts = Math.sin(trailer.theta);
+    const mid = trailer.x * axisX + trailer.y * axisY;
+    const span = Math.abs(tc * axisX + ts * axisY) * trailer.length * 0.5 +
+      Math.abs(tc * axisY - ts * axisX) * trailer.width * 0.5;
+    out.min = Math.min(out.min, mid - span);
+    out.max = Math.max(out.max, mid + span);
+  }
+  return out;
+}
+
+function writeBodyCircles(out, start, x, y, cos, sin, count, offset, radius) {
+  for (let i = 0; i < count; i++) {
+    const longitudinal = count === 1 ? 0 : offset * (1 - 2 * i / (count - 1));
+    const j = (start + i) * 3;
+    out[j] = x + cos * longitudinal;
+    out[j + 1] = y + sin * longitudinal;
+    out[j + 2] = radius;
+  }
+}
+
+export function writeVehicleCircles(veh, out, cos = Math.cos(veh.theta), sin = Math.sin(veh.theta), x = veh.x, y = veh.y, heading = veh.theta) {
+  const p = veh.vehicleParams ?? veh;
+  const trailer = veh.hasTrailer === false ? null : (p.trailer ?? veh.trailerSpec);
+  const trailerCount = trailer ? (trailer.circleCount ?? 1) : 0;
+  const count = veh.bodyCircleCount ?? p.bodyCircleCount ?? (veh.circleCount != null ? veh.circleCount - trailerCount : veh.isPedestrian ? 1 : 2);
+  writeBodyCircles(out, 0, x, y, cos, sin, count,
+    veh.circleOffset ?? p.circleOffset ?? 1.15, veh.circleRadius ?? p.circleRadius ?? 1);
+  if (!trailer) return count;
+  const theta = veh.trailerTheta ?? heading;
+  const tc = Math.cos(theta);
+  const ts = Math.sin(theta);
+  writeBodyCircles(out, count,
+    x + (p.hitchOffset ?? 0) * cos - (p.trailerCenterOffset ?? 0) * tc,
+    y + (p.hitchOffset ?? 0) * sin - (p.trailerCenterOffset ?? 0) * ts,
+    tc, ts, trailerCount, trailer.circleOffset ?? 1.15, trailer.circleRadius ?? 1);
+  return count + trailerCount;
+}
+
+export function circleSetsMinDist(a, countA, b, countB) {
+  let min = Infinity;
+  for (let i = 0; i < countA * 3; i += 3) {
+    for (let j = 0; j < countB * 3; j += 3) {
+      const d = Math.sqrt(distSq(a[i], a[i + 1], b[j], b[j + 1])) - a[i + 2] - b[j + 2];
+      if (d < min) min = d;
+    }
+  }
+  return min;
+}
+
+const circlesA = new Float64Array(MAX_VEHICLE_CIRCLES * 3);
+const circlesB = new Float64Array(MAX_VEHICLE_CIRCLES * 3);
+
+export function vehicleCircleMinDist(a, b, aBuf = circlesA, bBuf = circlesB) {
+  return circleSetsMinDist(aBuf, writeVehicleCircles(a, aBuf), bBuf, writeVehicleCircles(b, bBuf));
+}
+
+function sampleWallEdge(costmap, x, y, level) {
+  const distance = costmap.sampleWallDist(x, y, level);
+  return distance < (costmap.cellSize ?? 1.25) && !costmap.isWalkableWorld(x, y, level) ? -0.2 : distance;
+}
+
+export function sampleBodyWallClearance(costmap, x, y, cos, sin, halfLength, halfWidth, level, center = costmap.sampleWallDist(x, y, level)) {
+  if (center > halfLength + halfWidth + 1.1) return center - halfLength - halfWidth;
+  const fx = cos * halfLength;
+  const fy = sin * halfLength;
+  const sx = -sin * halfWidth;
+  const sy = cos * halfWidth;
+  return Math.min(center,
+    sampleWallEdge(costmap, x + fx + sx, y + fy + sy, level),
+    sampleWallEdge(costmap, x + fx - sx, y + fy - sy, level),
+    sampleWallEdge(costmap, x - fx + sx, y - fy + sy, level),
+    sampleWallEdge(costmap, x - fx - sx, y - fy - sy, level),
+    sampleWallEdge(costmap, x + sx, y + sy, level),
+    sampleWallEdge(costmap, x - sx, y - sy, level));
+}
+
+function bodyTouchesWall(box, costmap, level) {
+  const cos = Math.cos(box.theta);
+  const sin = Math.sin(box.theta);
+  const hw = box.width * 0.5;
+  const hl = box.length * 0.5;
+  const sx = -sin * hw;
+  const sy = cos * hw;
+  for (let i = -1; i <= 1; i++) {
+    const x = box.x + cos * hl * i;
+    const y = box.y + sin * hl * i;
+    if (!costmap.isWalkableWorld(x + sx, y + sy, level) || !costmap.isWalkableWorld(x - sx, y - sy, level)) return true;
+  }
+  return false;
+}
+
+export function vehicleTouchesWall(veh, costmap, level = veh.level || 0) {
+  if (costmap.sampleWallDist(veh.x, veh.y, level) < 0.55) return true;
+  if ((veh.vehicleTypeId || 0) === 0 && !veh.hasTrailer) return false;
+  if (bodyTouchesWall(veh, costmap, level)) return true;
+  const trailer = getTrailerPose(veh, trailerA);
+  return trailer !== null && bodyTouchesWall(trailer, costmap, level);
 }
 
 export function rectanglePolygon(cx, cy, length, width, theta = 0) {

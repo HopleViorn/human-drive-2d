@@ -1,13 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createRng } from '../src/core/math.js';
+import { createRng, wrapAngle } from '../src/core/math.js';
 import { SpatialGrid } from '../src/core/spatialGrid.js';
 import { CostMap } from '../src/map/costmap.js';
 import { FlowField } from '../src/map/flowfield.js';
 import { createScenario, buildParametricCityScenario } from '../src/map/scenarios.js';
+import { Vehicle } from '../src/sim/vehicle.js';
 import { SimulationWorld } from '../src/sim/world.js';
 import { ParallelSimulationWorld } from '../src/parallel/parallelWorld.js';
+import {
+  VEH_STRIDE, STALL_STRIDE,
+  VEH_OFF_VEHICLE_TYPE_ID, VEH_OFF_CIRCLE_COUNT, VEH_OFF_TRAILER_THETA,
+  STALL_OFF_VEHICLE_TYPE_ID, STALL_OFF_CIRCLE_COUNT, STALL_OFF_TRAILER_THETA,
+  FLAG_ACTIVE, FLAG_EGO, writeVehicleToBuf, readVehicleFromBuf,
+} from '../src/parallel/protocol.js';
 import { getDefaultWorkerCount } from '../src/parallel/workerBridge.js';
 import { JunctionFlowMonitor } from '../src/sim/junctionMetrics.js';
 import { addSignalsToAllFourWayJunctions } from './junctionTestHelper.mjs';
@@ -361,3 +368,206 @@ for (const useSharedBuffer of [true, false]) {
     await compareSteps(8);
   });
 }
+
+test('Protocol stride 21/13 round-trips vehicle type, circle count and trailer pose', () => {
+  assert.equal(VEH_STRIDE, 21);
+  assert.equal(STALL_STRIDE, 13);
+  assert.equal(VEH_OFF_VEHICLE_TYPE_ID, 18);
+  assert.equal(VEH_OFF_CIRCLE_COUNT, 19);
+  assert.equal(VEH_OFF_TRAILER_THETA, 20);
+  assert.equal(STALL_OFF_VEHICLE_TYPE_ID, 10);
+  assert.equal(STALL_OFF_CIRCLE_COUNT, 11);
+  assert.equal(STALL_OFF_TRAILER_THETA, 12);
+
+  const buf = new Float32Array(VEH_STRIDE * 2);
+  const truck = new Vehicle({
+    id: 'truck',
+    x: 12.5,
+    y: -3.25,
+    theta: 0.75,
+    v: 5.5,
+    delta: -0.1,
+    vehicleType: 'semi_truck',
+    trailerTheta: 0.42,
+    level: 1,
+    z: 1.2,
+    turnSignal: -1,
+  });
+  truck.a = 1.1;
+  truck.prevA = 0.4;
+  truck.jerk = 0.3;
+  truck.latAcc = 0.2;
+  writeVehicleToBuf(buf, 1, truck, FLAG_ACTIVE | FLAG_EGO);
+  const base = VEH_STRIDE;
+  assert.equal(buf[base + VEH_OFF_VEHICLE_TYPE_ID], 4);
+  assert.equal(buf[base + VEH_OFF_CIRCLE_COUNT], 5);
+  assert.ok(Math.abs(buf[base + VEH_OFF_TRAILER_THETA] - 0.42) < 1e-6);
+
+  const proxy = new Vehicle({ id: 'proxy', vehicleType: 'car' });
+  const flags = readVehicleFromBuf(buf, 1, proxy);
+  assert.equal(flags, FLAG_ACTIVE | FLAG_EGO);
+  assert.ok(Math.abs(proxy.x - 12.5) < 1e-4 && Math.abs(proxy.y + 3.25) < 1e-4);
+  assert.ok(Math.abs(proxy.theta - 0.75) < 1e-5 && Math.abs(proxy.v - 5.5) < 1e-4);
+  assert.ok(Math.abs(proxy.delta + 0.1) < 1e-5);
+  assert.equal(proxy.vehicleType, 'semi_truck');
+  assert.equal(proxy.vehicleTypeId, 4);
+  assert.equal(proxy.hasTrailer, true);
+  assert.equal(proxy.circleCount, 5);
+  assert.ok(Math.abs(proxy.length - 4.6) < 1e-5 && Math.abs(proxy.width - 2.35) < 1e-5);
+  assert.ok(Math.abs(proxy.trailerTheta - 0.42) < 1e-5);
+  const trailer = proxy.getTrailerPose();
+  const expectedTrailer = truck.getTrailerPose();
+  assert.ok(Math.abs(trailer.x - expectedTrailer.x) < 2e-3);
+  assert.ok(Math.abs(trailer.y - expectedTrailer.y) < 2e-3);
+  assert.ok(Math.abs(trailer.theta - expectedTrailer.theta) < 1e-5);
+
+  // Every type round-trips, and reusing a heavy proxy for a car clears trailer geometry.
+  for (const [idx, key] of Object.keys(VEHICLE_TYPES_FOR_TEST).entries()) {
+    const src = new Vehicle({ x: idx * 3, y: idx, theta: idx * 0.3, v: 5, vehicleType: key, trailerTheta: idx * 0.2 });
+    writeVehicleToBuf(buf, 0, src, FLAG_ACTIVE);
+    const dst = new Vehicle({ vehicleType: 'car' });
+    readVehicleFromBuf(buf, 0, dst);
+    assert.equal(dst.vehicleType, key);
+    assert.equal(dst.vehicleTypeId, VEHICLE_TYPES_FOR_TEST[key].typeId);
+    assert.equal(dst.circleCount, VEHICLE_TYPES_FOR_TEST[key].circleCount);
+    assert.equal(dst.hasTrailer, Boolean(VEHICLE_TYPES_FOR_TEST[key].trailer));
+    assert.ok(Math.abs(dst.trailerTheta - src.trailerTheta) < 1e-5);
+    if (VEHICLE_TYPES_FOR_TEST[key].trailer) {
+      assert.ok(Math.abs(dst.trailerTheta - idx * 0.2) < 1e-5);
+    }
+  }
+  const car = new Vehicle({ x: 1, y: 2, theta: 0, v: 3, vehicleType: 'car' });
+  writeVehicleToBuf(buf, 0, car, FLAG_ACTIVE);
+  readVehicleFromBuf(buf, 0, proxy);
+  assert.equal(proxy.vehicleType, 'car');
+  assert.equal(proxy.vehicleTypeId, 0);
+  assert.equal(proxy.hasTrailer, false);
+  assert.equal(proxy.circleCount, 2);
+  assert.ok(Math.abs(proxy.length - 4.4) < 1e-5);
+});
+
+const VEHICLE_TYPES_FOR_TEST = {
+  car: { typeId: 0, circleCount: 2, trailer: null },
+  van: { typeId: 1, circleCount: 3, trailer: null },
+  bus: { typeId: 2, circleCount: 4, trailer: null },
+  articulated_bus: { typeId: 3, circleCount: 6, trailer: {} },
+  semi_truck: { typeId: 4, circleCount: 5, trailer: {} },
+};
+
+test('Parallel world syncs ego type, keep-right flag, typed stalls and preserves them across worker hot-switch', async () => {
+  for (const useSharedBuffer of [true, false]) {
+    const mode = useSharedBuffer ? 'SAB' : 'Msg';
+    const world = await ParallelSimulationWorld.create({
+      scenarioId: 'urban_grid',
+      agentCount: 4,
+      workerCount: 2,
+      useSharedBuffer,
+      seed: 2026,
+      egoVehicleType: 'semi_truck',
+      heavyKeepRightEnabled: false,
+      mixedFleetEnabled: false,
+      exportAllPlans: false,
+      exportInspectedOverlay: false,
+    });
+    try {
+      assert.equal(world.ego.vehicleType, 'semi_truck', `${mode}: ego type should follow option`);
+      assert.equal(world.ego.vehicleTypeId, 4);
+      assert.equal(world.ego.hasTrailer, true);
+      assert.equal(world.ego.circleCount, 5);
+      assert.equal(world.heavyKeepRightEnabled, false);
+      assert.equal(world.mixedFleetEnabled, false);
+      for (const a of world.getAllAgents()) {
+        if (!a.isEgo) assert.equal(a.vehicle.vehicleType, 'car', `${mode}: mixedFleetEnabled=false should force cars`);
+      }
+
+      for (let i = 0; i < 12; i++) await world.step();
+      const ego = world.ego;
+      assert.equal(ego.vehicleType, 'semi_truck');
+      assert.ok(Number.isFinite(ego.x) && Number.isFinite(ego.y) && Number.isFinite(ego.v));
+      assert.ok(Number.isFinite(ego.trailerTheta));
+
+      const stallBus = world.addStalledCar(100, 125.7, 0, 0, 'bus');
+      assert.ok(stallBus, `${mode}: typed bus stall should be created`);
+      assert.equal(stallBus.vehicleType, 'bus');
+      assert.equal(stallBus.vehicleTypeId, 2);
+      assert.equal(stallBus.circleCount, 4);
+      assert.equal(stallBus.hasTrailer, false);
+      const stallSemi = world.addStalledCar(120, 125.7, 0, 0, 'semi_truck');
+      assert.ok(stallSemi, `${mode}: typed semi stall should be created`);
+      assert.equal(stallSemi.vehicleType, 'semi_truck');
+      assert.equal(stallSemi.vehicleTypeId, 4);
+      assert.equal(stallSemi.circleCount, 5);
+      assert.equal(stallSemi.hasTrailer, true);
+      stallSemi.trailerTheta = 0.37;
+      await world.step();
+      const idx = world.stalledCars.indexOf(stallSemi);
+      assert.ok(idx >= 0);
+      const sb = world.buffers.stalled;
+      const so = idx * STALL_STRIDE;
+      assert.equal(sb[so + STALL_OFF_VEHICLE_TYPE_ID], 4);
+      assert.equal(sb[so + STALL_OFF_CIRCLE_COUNT], 5);
+      assert.ok(Math.abs(sb[so + STALL_OFF_TRAILER_THETA] - 0.37) < 1e-5);
+      assert.equal(sb[so + STALL_OFF_VEHICLE_TYPE_ID - 10], stallSemi.x);
+
+      assert.equal(Boolean(world.setEgoVehicleType('articulated_bus')), true);
+      assert.equal(world.ego.vehicleType, 'articulated_bus');
+      assert.equal(world.ego.vehicleTypeId, 3);
+      assert.equal(world.ego.hasTrailer, true);
+      assert.equal(world.ego.circleCount, 6);
+      assert.ok(Math.abs(world.ego.length - 6.0) < 1e-5);
+      assert.equal(world.setHeavyKeepRightEnabled(true), true);
+      assert.equal(world.heavyKeepRightEnabled, true);
+      await world.step();
+      assert.equal(world.ego.vehicleType, 'articulated_bus');
+
+      assert.equal(Boolean(world.setEgoVehicleType('semi_truck')), true);
+      assert.equal(world.ego.vehicleType, 'semi_truck');
+      assert.equal(world.setHeavyKeepRightEnabled(false), false);
+      await world.step();
+
+      const snapshot = (w) => w.getAllAgents().map(({ slotIdx, planSlot, vehicle: v }) => [
+        v.id, slotIdx, planSlot, v.x, v.y, v.theta, v.v, v.vehicleType, v.vehicleTypeId,
+        v.hasTrailer, v.circleCount, v.trailerTheta,
+      ]);
+      const before = snapshot(world);
+      assert.equal(await world.setWorkerCount(3), 3);
+      assert.equal(world.workerCount, 3);
+      assert.deepEqual(snapshot(world), before, `${mode}: worker hot-switch must preserve type/trailer pose`);
+      assert.ok(world.stalledCars.includes(stallSemi));
+      assert.equal(stallSemi.vehicleType, 'semi_truck');
+      assert.ok(Math.abs(wrapAngle(stallSemi.trailerTheta - 0.37)) < 1e-6);
+
+      for (let i = 0; i < 6; i++) await world.step();
+      assert.equal(world.ego.vehicleType, 'semi_truck');
+      assert.equal(world.ego.hasTrailer, true);
+      for (const a of world.getAllAgents()) {
+        assert.ok(Number.isFinite(a.vehicle.x) && Number.isFinite(a.vehicle.y) && Number.isFinite(a.vehicle.trailerTheta));
+      }
+    } finally {
+      await world.destroy();
+    }
+  }
+});
+
+test('Single-thread world typed stalls and vehicle switches keep trailer geometry consistent', () => {
+  const world = new SimulationWorld({
+    scenarioId: 'urban_grid',
+    agentCount: 4,
+    seed: 2026,
+    egoVehicleType: 'car',
+    mixedFleetEnabled: false,
+  });
+  assert.equal(world.ego.vehicleType, 'car');
+  assert.equal(world.setEgoVehicleType('articulated_bus'), 'articulated_bus');
+  assert.equal(world.ego.vehicleTypeId, 3);
+  assert.equal(world.ego.hasTrailer, true);
+  assert.equal(world.ego.circleCount, 6);
+  assert.ok(Math.abs(world.ego.length - 6.0) < 1e-6);
+  assert.equal(world.setHeavyKeepRightEnabled(false), false);
+  assert.equal(world.heavyKeepRightEnabled, false);
+  const stall = world.addStalledCar(100, 121.9, 0, 0, 'semi_truck');
+  assert.ok(stall);
+  assert.equal(stall.vehicleType, 'semi_truck');
+  assert.equal(stall.circleCount, 5);
+  assert.equal(stall.hasTrailer, true);
+});

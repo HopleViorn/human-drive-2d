@@ -1,4 +1,4 @@
-import { RULE_GEOMETRY } from '../core/presets.js';
+import { RULE_GEOMETRY, vehicleStopLineBuffer } from '../core/presets.js';
 
 export const SIGNAL_CYCLE_SEC = 18.0;
 
@@ -340,6 +340,7 @@ export class TrafficLightManager {
           color,
           turnType: resolvedTurn,
           dirColors: app.axis === 'ew' ? state.ewDir : state.nsDir,
+          stopBuffer: vehicleStopLineBuffer(vehicle),
           s0,
         });
       }
@@ -358,7 +359,7 @@ export class TrafficLightManager {
       if (lat > sl.halfWidth + 1.4) continue;
 
       const s = dx * sl.nx + dy * sl.ny;
-      const stopBuf = RULE_GEOMETRY.stopLineBuffer;
+      const stopBuf = sl.stopBuffer ?? RULE_GEOMETRY.stopLineBuffer;
       if (s > -(stopBuf - 0.2)) {
         const base = sl.color === 'red' ? 1100.0 : 420.0;
         total += ruleWeight * base * (1.0 + Math.max(0, s + (stopBuf - 0.2)) * 0.5);

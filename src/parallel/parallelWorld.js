@@ -1,5 +1,11 @@
-import { obbIntersect, obbCircleIntersect, twoCircleMinDist } from '../core/math.js';
-import { DRIVER_PRESETS, RULE_GEOMETRY } from '../core/presets.js';
+import {
+  getVehicleEnvelopeRadius,
+  vehicleObbIntersect,
+  vehicleObbCircleIntersect,
+  vehicleCircleMinDist,
+  vehicleTouchesWall,
+} from '../core/math.js';
+import { DRIVER_PRESETS, RULE_GEOMETRY, getVehicleType } from '../core/presets.js';
 import { SpatialGrid } from '../core/spatialGrid.js';
 import { createScenario } from '../map/scenarios.js';
 import { CostMap } from '../map/costmap.js';
@@ -35,6 +41,14 @@ import {
   FLAG_ACTIVE,
   FLAG_BORROWED_LANE,
   FLAG_PHANTOM_ACTIVE,
+  VEH_OFF_VEHICLE_TYPE_ID,
+  VEH_OFF_CIRCLE_COUNT,
+  VEH_OFF_TRAILER_THETA,
+  STALL_OFF_VEHICLE_TYPE_ID,
+  STALL_OFF_CIRCLE_COUNT,
+  STALL_OFF_TRAILER_THETA,
+  getVehicleTypeId,
+  getVehicleCircleCount,
   idToMode,
   createDynamicBuffers,
   parseAgentIdNum,
@@ -43,6 +57,45 @@ import {
 } from './protocol.js';
 
 export const MAX_MANUAL_WORKERS = 32;
+
+const FALLBACK_CAR_SPEC = getVehicleType('car');
+
+function getTypeSpec(keyOrId) {
+  return getVehicleType(keyOrId);
+}
+
+function vehicleEnvelopeRadius(v) {
+  return getVehicleEnvelopeRadius(v);
+}
+
+function vehObbIntersect(a, b, padding = 0) {
+  return vehicleObbIntersect(a, b, padding);
+}
+
+function vehObbCircleIntersect(v, cx, cy, r) {
+  return vehicleObbCircleIntersect(v, cx, cy, r);
+}
+
+function vehCircleMinDist(a, b) {
+  return vehicleCircleMinDist(a, b);
+}
+
+function vehTouchesWall(veh, costmap, level) {
+  return vehicleTouchesWall(veh, costmap, level);
+}
+
+function isTrailerType(spec) {
+  return Boolean(spec && spec.trailer);
+}
+
+function specTotalLength(spec) {
+  if (!spec) return 4.4;
+  if (Number.isFinite(spec.totalLength)) return spec.totalLength;
+  const base = Number.isFinite(spec.length) ? spec.length : 4.4;
+  const tr = spec.trailer;
+  if (isTrailerType(spec) && tr) return base + (Number.isFinite(tr.length) ? tr.length : 0);
+  return base;
+}
 
 const PERSONALITY_CYCLE = ['balanced', 'cautious', 'balanced', 'aggressive'];
 const PERSONALITY_COLORS = {
@@ -181,6 +234,15 @@ export class ParallelSimulationWorld {
     this.exportInspectedOverlay =
       options.exportInspectedOverlay !== undefined ? Boolean(options.exportInspectedOverlay) : true;
 
+    const egoTypeSpec = getTypeSpec(options.egoVehicleType || 'car') || FALLBACK_CAR_SPEC;
+    this.egoVehicleType = egoTypeSpec.key || 'car';
+    this.heavyKeepRightEnabled =
+      options.heavyKeepRightEnabled !== undefined ? Boolean(options.heavyKeepRightEnabled) : true;
+    this.mixedFleetEnabled =
+      options.mixedFleetEnabled !== undefined ? Boolean(options.mixedFleetEnabled) : true;
+    this._egoTypeSyncSeq = 0;
+    this._egoTypeDispatchSeq = 0;
+
     this.egoCooldown = 0;
     this.pairCooldowns = new Map();
     this._prevRedStopIds = new Set();
@@ -216,6 +278,70 @@ export class ParallelSimulationWorld {
   setCongestionAware(enabled) {
     this.congestionAware = Boolean(enabled);
     if (this.trafficState) this.trafficState.setCongestionAware(this.congestionAware);
+  }
+
+  setEgoVehicleType(key) {
+    const spec = getTypeSpec(key);
+    if (!spec) return false;
+    const canonical = spec.key || 'car';
+    this.egoVehicleType = canonical;
+    this._egoTypeSyncSeq++;
+    const ctrl = this.egoController;
+    if (!ctrl) return canonical;
+    const v = ctrl.vehicle;
+    const prevKey = v.vehicleType;
+    const prevChanged = prevKey !== undefined && prevKey !== canonical;
+    let changed = false;
+    if (typeof v.setVehicleType === 'function') {
+      changed = Boolean(v.setVehicleType(canonical));
+    } else {
+      v.vehicleType = canonical;
+      v.vehicleTypeId = spec.typeId;
+      v.length = spec.length;
+      v.width = spec.width;
+      v.wheelbase = spec.wheelbase;
+      v.vehicleParams = spec;
+      v.hasTrailer = isTrailerType(spec);
+      v.circleCount = spec.circleCount || 2;
+      changed = prevChanged;
+    }
+    if (changed || prevChanged || v.vehicleType !== canonical) {
+      v.vehicleType = canonical;
+      v.vehicleTypeId = spec.typeId;
+      if (v.vehicleParams === undefined) v.vehicleParams = spec;
+      if (v.hasTrailer === undefined) v.hasTrailer = isTrailerType(spec);
+      if (v.circleCount === undefined) v.circleCount = spec.circleCount || 2;
+      // Re-align the trailer with the heading after a geometry swap.
+      v.trailerTheta = v.theta;
+      v.v = Math.max(0, v.v);
+      if (v.trailerYawRate !== undefined) v.trailerYawRate = 0;
+      if (v.yawRate !== undefined) v.yawRate = 0;
+      changed = true;
+    }
+    if (this.buffers) {
+      writeVehicleToBuf(this.buffers.inVeh, ctrl.slotIdx, v, FLAG_ACTIVE | FLAG_EGO);
+    }
+    const wId = ctrl.workerId;
+    if (this._pendingOps && this._pendingOps[wId]) {
+      this._pendingOps[wId].push({
+        kind: 'setVehicleType',
+        slotIdx: ctrl.slotIdx,
+        vehicleType: canonical,
+      });
+    }
+    return canonical;
+  }
+
+  setHeavyKeepRightEnabled(enabled) {
+    this.heavyKeepRightEnabled = Boolean(enabled);
+    if (this.trafficManager) this.trafficManager.heavyKeepRightEnabled = this.heavyKeepRightEnabled;
+    return this.heavyKeepRightEnabled;
+  }
+
+  setMixedFleetEnabled(enabled) {
+    this.mixedFleetEnabled = Boolean(enabled);
+    if (this.trafficManager) this.trafficManager.mixedFleetEnabled = this.mixedFleetEnabled;
+    return this.mixedFleetEnabled;
   }
 
   static async create(options = {}) {
@@ -254,6 +380,7 @@ export class ParallelSimulationWorld {
       roadGraphData,
       trafficLightsConfig: this.trafficLights.lights,
       trafficLightsEnabled: this.trafficLights.enabled,
+      heavyKeepRightEnabled: this.heavyKeepRightEnabled,
       buffers: this.useSharedBuffer ? this.buffers : null,
     }, 'initDone')));
   }
@@ -527,39 +654,52 @@ export class ParallelSimulationWorld {
     return { key, ff };
   }
 
-  _canSpawnAt(x, y, minClear = 12.0, level = 0) {
-    if (!this.costmap.isWalkableWorld(x, y, level)) return false;
-    const z = this.costmap.sampleElevation(x, y, level);
-    const sep = RULE_GEOMETRY.elevationSep;
-    const nearby = this.spatialGrid.queryRadius(x, y, minClear, this._queryBuf);
-    for (let i = 0; i < nearby.length; i++) {
-      const v = nearby[i];
-      if (Math.abs((v.z !== undefined ? v.z : (v.level || 0)) - z) < sep) return false;
-    }
-    for (let i = 0; i < this.stalledCars.length; i++) {
-      const sc = this.stalledCars[i];
-      if (Math.abs((sc.z !== undefined ? sc.z : (sc.level || 0)) - z) >= sep) continue;
-      if ((x - sc.x) ** 2 + (y - sc.y) ** 2 < 90.25) return false;
-    }
-    return true;
+  _vehicleClearanceExtra(vehicleType) {
+    if (!vehicleType) return 0;
+    const spec = getTypeSpec(vehicleType);
+    if (!spec) return 0;
+    const total = specTotalLength(spec);
+    return Math.max(0, (total - 4.4) * 0.5);
   }
 
-  _hasVehicleAheadInLane(x, y, theta, minAhead = 13.0, level = 0) {
-    const fx = Math.cos(theta);
-    const fy = Math.sin(theta);
-    const z = this.costmap.sampleElevation(x, y, level);
-    const sep = RULE_GEOMETRY.elevationSep;
-    const nearby = this.spatialGrid.queryRadius(x, y, minAhead + 1.0, this._queryBuf);
-    for (let i = 0; i < nearby.length; i++) {
-      const v = nearby[i];
-      if (Math.abs((v.z !== undefined ? v.z : (v.level || 0)) - z) >= sep) continue;
-      const dx = v.x - x;
-      const dy = v.y - y;
-      const along = dx * fx + dy * fy;
-      const lat = Math.abs(-dx * fy + dy * fx);
-      if (along > 0 && along < minAhead && lat < 2.6) return true;
-    }
-    return false;
+  _spawnClearance(vehOrType, x, y, theta, minClear, level, mode = 'spawn', opts = null) {
+    const tm = this.trafficManager;
+    const typeKey = typeof vehOrType === 'string'
+      ? vehOrType
+      : (vehOrType && (vehOrType.vehicleType || vehOrType.vehicleTypeId));
+    const extra = this._vehicleClearanceExtra(typeKey);
+    const queryR = minClear + extra + 4.5;
+    const nearby = this.spatialGrid.queryRadius(x, y, queryR, this._queryBuf);
+    const baseOpts = opts && typeof opts === 'object' ? opts : {};
+    return tm.spawnClearance(vehOrType, { x, y, theta, level }, minClear, {
+      mode,
+      egoVehicle: null,
+      vehicles: nearby,
+      stalledCars: this.stalledCars,
+      ...baseOpts,
+    });
+  }
+
+  _canSpawnAt(x, y, minClear = 12.0, level = 0, vehicleType = null, opts = null) {
+    const theta = opts && opts.theta !== undefined ? opts.theta : 0;
+    return this._spawnClearance(vehicleType || 'car', x, y, theta, minClear, level, 'spawn', opts);
+  }
+
+  _canSpawnAtPose(pose, minClear = 12.0, vehicleType = null, opts = null) {
+    return this._spawnClearance(
+      vehicleType || pose.vehicleType || 'car',
+      pose.x,
+      pose.y,
+      pose.theta || 0,
+      minClear,
+      pose.level || 0,
+      'spawn',
+      opts
+    );
+  }
+
+  _hasVehicleAheadInLane(x, y, theta, minAhead = 13.0, level = 0, vehicleType = null, opts = null) {
+    return !this._spawnClearance(vehicleType || 'car', x, y, theta, minAhead, level, 'ahead', opts);
   }
 
   _insertVehicleIntoSpatialGrid(veh) {
@@ -571,6 +711,17 @@ export class ParallelSimulationWorld {
 
   _createMirrorAgent(opts) {
     const veh = new Vehicle(opts.vehicle);
+    if (typeof veh.setVehicleType === 'function') {
+      const spec = getTypeSpec(opts.vehicle.vehicleType || 'car') || FALLBACK_CAR_SPEC;
+      if (veh.vehicleType !== spec.key) veh.setVehicleType(spec.key);
+    } else if (opts.vehicle.vehicleType !== undefined && veh.vehicleType === undefined) {
+      veh.vehicleType = opts.vehicle.vehicleType;
+    }
+    if (opts.vehicle.trailerTheta !== undefined && Number.isFinite(opts.vehicle.trailerTheta)) {
+      veh.trailerTheta = opts.vehicle.trailerTheta;
+    } else if (!Number.isFinite(veh.trailerTheta)) {
+      veh.trailerTheta = veh.theta;
+    }
     const agent = {
       vehicle: veh,
       isEgo: Boolean(opts.isEgo),
@@ -608,6 +759,36 @@ export class ParallelSimulationWorld {
     return agent;
   }
 
+  _prepareSpawnPose(start, vehicleType = null) {
+    const tm = this.trafficManager;
+    const reqType = vehicleType !== null && vehicleType !== undefined
+      ? vehicleType
+      : (this.mixedFleetEnabled ? null : 'car');
+    if (tm && typeof tm.prepareSpawn === 'function') {
+      const pose = tm.prepareSpawn(start, this.heavyKeepRightEnabled, reqType);
+      if (!pose) return null;
+      const rawType = pose.vehicleType !== undefined && pose.vehicleType !== null
+        ? pose.vehicleType
+        : (reqType || 'car');
+      const spec = getTypeSpec(rawType) || getTypeSpec('car');
+      return {
+        x: pose.x,
+        y: pose.y,
+        theta: pose.theta,
+        level: pose.level || 0,
+        vehicleType: spec.key || 'car',
+      };
+    }
+    const spec = getTypeSpec(reqType || 'car') || getTypeSpec('car');
+    return {
+      x: start.x,
+      y: start.y,
+      theta: start.theta,
+      level: start.level || 0,
+      vehicleType: spec.key || 'car',
+    };
+  }
+
   _spawnBackgroundAgents(targetTotal, simTime, isInitial = false) {
     const tm = this.trafficManager;
     const desiredNpc = Math.max(0, targetTotal - 1);
@@ -639,6 +820,7 @@ export class ParallelSimulationWorld {
       const initV = this.costmap.hasRoadHierarchy
         ? Math.min((this.costmap.getEffectiveSpeedLimit(spawn.x, spawn.y, spawnLv) || targetSpeed) * 0.72, spawnLv > 0 ? 10.2 : 6.2)
         : Math.min(targetSpeed * initSpeedRatio, initSpeedCap);
+      const spawnType = spawn.vehicleType || 'car';
       const vehOpts = {
         id: `agent-${idx}`,
         x: spawn.x,
@@ -650,6 +832,8 @@ export class ParallelSimulationWorld {
         color: PERSONALITY_COLORS[presetId],
         routeIndex,
         desiredSpeed: targetSpeed,
+        vehicleType: spawnType,
+        trailerTheta: spawn.theta,
         maxTrail: 36,
       };
       const goalRadius = tm.isPortalMode || tm.isNetworkMode ? 5.2 : 4.8;
@@ -706,22 +890,24 @@ export class ParallelSimulationWorld {
         const order = tm.shuffleIndices(pool.length);
         const minClear = targetTotal > 80 ? 10.5 : 13.5;
         for (let i = 0; i < order.length && needed > 0; i++) {
-          const start = pool[order[i]];
-          const sLv = start.level || 0;
-          if (!this._canSpawnAt(start.x, start.y, minClear, sLv)) continue;
-          const pick = tm.pickForwardExit(start.x, start.y, start.theta, null, sLv);
-          addOne(start, pick.node, null, -1, pick.index, 0.72, 6.2);
+          const prep = this._prepareSpawnPose(pool[order[i]], null);
+          if (!prep) continue;
+          const sLv = prep.level || 0;
+          if (!this._canSpawnAtPose(prep, minClear, prep.vehicleType)) continue;
+          const pick = tm.pickForwardExit(prep.x, prep.y, prep.theta, null, sLv);
+          addOne(prep, pick.node, null, -1, pick.index, 0.72, 6.2);
         }
         if (needed > 0 && this.scenario.extraSpawns && this.scenario.extraSpawns.length > 0) {
           const extras = this.scenario.extraSpawns;
           const eOrder = tm.shuffleIndices(extras.length);
           const extraClear = targetTotal > 80 ? 10.5 : 12.0;
           for (let i = 0; i < eOrder.length && needed > 0; i++) {
-            const start = extras[eOrder[i]];
-            const sLv = start.level || 0;
-            if (!this._canSpawnAt(start.x, start.y, extraClear, sLv)) continue;
-            const pick = tm.pickForwardExit(start.x, start.y, start.theta, null, sLv);
-            addOne(start, pick.node, null, -1, pick.index, 0.72, 6.2);
+            const prep = this._prepareSpawnPose(extras[eOrder[i]], null);
+            if (!prep) continue;
+            const sLv = prep.level || 0;
+            if (!this._canSpawnAtPose(prep, extraClear, prep.vehicleType)) continue;
+            const pick = tm.pickForwardExit(prep.x, prep.y, prep.theta, null, sLv);
+            addOne(prep, pick.node, null, -1, pick.index, 0.72, 6.2);
           }
         }
         return;
@@ -730,12 +916,13 @@ export class ParallelSimulationWorld {
       const entries = this.scenario.entryPortals;
       const order = tm.shuffleIndices(entries.length);
       for (let i = 0; i < order.length && needed > 0; i++) {
-        const entry = entries[order[i]];
-        const eLv = entry.level || 0;
-        if (!this._canSpawnAt(entry.x, entry.y, 15.0, eLv)) continue;
-        if (this._hasVehicleAheadInLane(entry.x, entry.y, entry.theta, 13.0, eLv)) continue;
-        const pick = tm.pickForwardExit(entry.x, entry.y, entry.theta, null, eLv);
-        addOne(entry, pick.node, null, -1, pick.index, 0.68, 5.8);
+        const prep = this._prepareSpawnPose(entries[order[i]], null);
+        if (!prep) continue;
+        const eLv = prep.level || 0;
+        if (!this._canSpawnAtPose(prep, 15.0, prep.vehicleType)) continue;
+        if (this._hasVehicleAheadInLane(prep.x, prep.y, prep.theta, 13.0, eLv, prep.vehicleType)) continue;
+        const pick = tm.pickForwardExit(prep.x, prep.y, prep.theta, null, eLv);
+        addOne(prep, pick.node, null, -1, pick.index, 0.68, 5.8);
       }
       if (needed > 20) {
         const fallback =
@@ -745,11 +932,12 @@ export class ParallelSimulationWorld {
         if (fallback.length > 0) {
           const fOrder = tm.shuffleIndices(fallback.length);
           for (let i = 0; i < fOrder.length && needed > 0; i++) {
-            const start = fallback[fOrder[i]];
-            const sLv = start.level || 0;
-            if (!this._canSpawnAt(start.x, start.y, 11.5, sLv)) continue;
-            const pick = tm.pickForwardExit(start.x, start.y, start.theta, null, sLv);
-            addOne(start, pick.node, null, -1, pick.index, 0.68, 5.8);
+            const prep = this._prepareSpawnPose(fallback[fOrder[i]], null);
+            if (!prep) continue;
+            const sLv = prep.level || 0;
+            if (!this._canSpawnAtPose(prep, 11.5, prep.vehicleType)) continue;
+            const pick = tm.pickForwardExit(prep.x, prep.y, prep.theta, null, sLv);
+            addOne(prep, pick.node, null, -1, pick.index, 0.68, 5.8);
           }
         }
       }
@@ -762,10 +950,11 @@ export class ParallelSimulationWorld {
       while (needed > 0 && attempts < nodes.length * 3) {
         attempts++;
         const startIdx = Math.floor(tm.rng() * nodes.length);
-        const start = nodes[startIdx];
-        if (!this._canSpawnAt(start.x, start.y, 12.5)) continue;
-        const pick = tm.pickDistantNode(start.x, start.y, startIdx, 58);
-        addOne(start, pick.node, null, -1, pick.index, 0.5, 4.0);
+        const prep = this._prepareSpawnPose(nodes[startIdx], null);
+        if (!prep) continue;
+        if (!this._canSpawnAtPose(prep, 12.5, prep.vehicleType)) continue;
+        const pick = tm.pickDistantNode(prep.x, prep.y, startIdx, 58);
+        addOne(prep, pick.node, null, -1, pick.index, 0.5, 4.0);
       }
       return;
     }
@@ -777,20 +966,24 @@ export class ParallelSimulationWorld {
       attempts++;
       const rIdx = (this._mirrorBySlot.size - 1) % routes.length;
       const route = routes[rIdx];
-      if (!this._canSpawnAt(route.spawn.x, route.spawn.y, 13.0)) {
-        let found = -1;
-        for (let j = 0; j < routes.length; j++) {
-          if (this._canSpawnAt(routes[j].spawn.x, routes[j].spawn.y, 13.0)) {
-            found = j;
-            break;
-          }
-        }
-        if (found < 0) break;
-        const alt = routes[found];
-        addOne(alt.spawn, alt.goal, alt.speed, found, -1, 0.5, 4.0);
+      const prep = this._prepareSpawnPose(route.spawn, null);
+      if (prep && this._canSpawnAtPose(prep, 13.0, prep.vehicleType)) {
+        addOne(prep, route.goal, route.speed, rIdx, -1, 0.5, 4.0);
         continue;
       }
-      addOne(route.spawn, route.goal, route.speed, rIdx, -1, 0.5, 4.0);
+      let found = -1;
+      let altPrep = null;
+      for (let j = 0; j < routes.length; j++) {
+        const candidate = this._prepareSpawnPose(routes[j].spawn, null);
+        if (candidate && this._canSpawnAtPose(candidate, 13.0, candidate.vehicleType)) {
+          found = j;
+          altPrep = candidate;
+          break;
+        }
+      }
+      if (found < 0) break;
+      const alt = routes[found];
+      addOne(altPrep, alt.goal, alt.speed, found, -1, 0.5, 4.0);
     }
   }
 
@@ -833,22 +1026,31 @@ export class ParallelSimulationWorld {
     this.pedestrianManager = new PedestrianManager(this.scenario, this.seed, pedCountOverride);
     this.pedSpatialGrid.rebuild(this.pedestrianManager.pedestrians, this.pedestrianManager.pedestrians.length);
 
-    this.stalledCars = (this.scenario.stalledCars || []).map((c) => new Vehicle({
-      id: c.id,
-      x: c.x,
-      y: c.y,
-      theta: c.theta || 0,
-      level: c.level || 0,
-      z: c.z !== undefined ? c.z : this.costmap.sampleElevation(c.x, c.y, c.level || 0),
-      v: 0,
-      length: c.length || 4.4,
-      width: c.width || 1.95,
-      color: '#f59e0b',
-      isStalled: true,
-      maxTrail: 1,
-    }));
+    this.stalledCars = (this.scenario.stalledCars || []).map((c) => {
+      const hasExplicitType = c.vehicleType !== undefined && c.vehicleType !== null;
+      const spec = getTypeSpec(hasExplicitType ? c.vehicleType : 'car') || FALLBACK_CAR_SPEC;
+      const opts = {
+        id: c.id,
+        x: c.x,
+        y: c.y,
+        theta: c.theta || 0,
+        level: c.level || 0,
+        z: c.z !== undefined ? c.z : this.costmap.sampleElevation(c.x, c.y, c.level || 0),
+        v: 0,
+        vehicleType: spec.key || 'car',
+        trailerTheta: c.trailerTheta !== undefined ? c.trailerTheta : (c.theta || 0),
+        color: '#f59e0b',
+        isStalled: true,
+        maxTrail: 1,
+      };
+      if (c.length !== undefined || !hasExplicitType) opts.length = c.length || 4.4;
+      if (c.width !== undefined || !hasExplicitType) opts.width = c.width || 1.95;
+      return new Vehicle(opts);
+    });
     this._stalledDirty = true;
 
+    this._egoTypeSyncSeq = 0;
+    this._egoTypeDispatchSeq = 0;
     this._mirrorBySlot.clear();
     this._sortedSlots = [];
     this._allAgentsCache = [];
@@ -875,6 +1077,8 @@ export class ParallelSimulationWorld {
       roadGraph: this.roadGraph,
       corridorCache: this.corridorCache,
       trafficState: this.trafficState,
+      heavyKeepRightEnabled: this.heavyKeepRightEnabled,
+      mixedFleetEnabled: this.mixedFleetEnabled,
     });
     this.trafficManager.targetCount = Math.max(0, desiredTotal - 1);
 
@@ -898,6 +1102,8 @@ export class ParallelSimulationWorld {
       v: this.costmap.hasRoadHierarchy && egoStartLv > 0 ? 8.5 : 2.2,
       color: '#38bdf8',
       isEgo: true,
+      vehicleType: this.egoVehicleType,
+      trailerTheta: this.scenario.egoStart.theta || 0,
       maxTrail: 260,
     };
     const egoSlot = this._allocateSlot(true);
@@ -1232,31 +1438,41 @@ export class ParallelSimulationWorld {
     });
   }
 
-  addStalledCar(x, y, theta = this.ego.theta, level = 0) {
+  addStalledCar(x, y, theta = this.ego.theta, level = 0, vehicleType = 'car') {
+    return this.addStalledCarAt(x, y, theta, level, vehicleType);
+  }
+
+  addStalledCarAt(x, y, theta = this.ego.theta, level = 0, vehicleType = 'car') {
+    const spec = getTypeSpec(vehicleType);
+    if (!spec) return null;
     const snapped = this.costmap.getNearestWalkable(x, y, 4, level);
     if (!snapped) return null;
     const z = this.costmap.sampleElevation(snapped.x, snapped.y, level);
-    if (
-      Math.abs((this.ego.z !== undefined ? this.ego.z : (this.ego.level || 0)) - z) < RULE_GEOMETRY.elevationSep &&
-      Math.hypot(snapped.x - this.ego.x, snapped.y - this.ego.y) < 3.5
-    ) {
-      return null;
-    }
     if (this.stalledCars.length >= MAX_STALLED) return null;
     const car = new Vehicle({
-      id: `user-stall-${this.userStallSeq++}`,
+      id: `user-stall-${this.userStallSeq}`,
       x: snapped.x,
       y: snapped.y,
       theta,
       level,
       z,
       v: 0,
-      length: 4.4,
-      width: 1.95,
+      vehicleType: spec.key || 'car',
+      width: spec.typeId === 0 ? 1.95 : spec.width,
+      trailerTheta: theta,
       color: '#f59e0b',
       isStalled: true,
       maxTrail: 1,
     });
+    const egoZ = this.ego.z !== undefined ? this.ego.z : (this.ego.level || 0);
+    if (
+      Math.abs(egoZ - z) < RULE_GEOMETRY.elevationSep &&
+      (Math.hypot(car.x - this.ego.x, car.y - this.ego.y) < 3.5 || vehObbIntersect(car, this.ego))
+    ) {
+      return null;
+    }
+    if (vehTouchesWall(car, this.costmap)) return null;
+    this.userStallSeq++;
     this.stalledCars.push(car);
     this._stalledDirty = true;
     return car;
@@ -1320,6 +1536,10 @@ export class ParallelSimulationWorld {
       buf[o + 7] = i + 1;
       buf[o + 8] = c.z !== undefined ? c.z : (c.level || 0);
       buf[o + 9] = c.level || 0;
+      buf[o + STALL_OFF_VEHICLE_TYPE_ID] = getVehicleTypeId(c);
+      buf[o + STALL_OFF_CIRCLE_COUNT] = getVehicleCircleCount(c);
+      buf[o + STALL_OFF_TRAILER_THETA] =
+        c.trailerTheta !== undefined && Number.isFinite(c.trailerTheta) ? c.trailerTheta : (c.theta || 0);
     }
     this._stalledDirty = false;
   }
@@ -1377,24 +1597,31 @@ export class ParallelSimulationWorld {
           for (let tries = 0; tries < 8; tries++) {
             const ni = Math.floor(tm.rng() * entries.length);
             const node = entries[ni];
-            const nLv = node.level || 0;
+            const vType = v.vehicleType || v.vehicleTypeId || 'car';
+            const prep = this._prepareSpawnPose(node, vType);
+            if (!prep) continue;
+            const nLv = prep.level || 0;
+            const relocOpts = { ignoreVehicle: v };
             if (
-              this._canSpawnAt(node.x, node.y, 15.0, nLv) &&
-              !this._hasVehicleAheadInLane(node.x, node.y, node.theta, 13.0, nLv)
+              this._canSpawnAtPose(prep, 15.0, vType, relocOpts) &&
+              !this._hasVehicleAheadInLane(prep.x, prep.y, prep.theta, 13.0, nLv, vType, relocOpts)
             ) {
-              const pick = tm.pickForwardExit(node.x, node.y, node.theta, null, nLv);
+              const pick = tm.pickForwardExit(prep.x, prep.y, prep.theta, null, nLv);
               const gLv = pick.node.level || 0;
               const ffKey = useTbt ? null : flowFieldCacheKey(pick.node.x, pick.node.y, 5.2, gLv);
               const ff = useTbt ? makeGoalProxy(pick.node.x, pick.node.y, 5.2, gLv) : this.costmap.flowFieldCache.get(ffKey);
-              v.x = node.x;
-              v.y = node.y;
-              v.theta = node.theta;
+              v.x = prep.x;
+              v.y = prep.y;
+              v.theta = prep.theta;
               v.level = nLv;
-              v.z = this.costmap.sampleElevation(node.x, node.y, nLv);
+              v.z = this.costmap.sampleElevation(prep.x, prep.y, nLv);
               v.v = this.costmap.hasRoadHierarchy && nLv > 0
                 ? Math.min(m.driverParams.targetSpeed * 0.9, 9.8)
                 : Math.min(m.driverParams.targetSpeed * 0.68, 5.8);
               v.delta = 0;
+              v.trailerTheta = v.theta;
+              if (v.trailerYawRate !== undefined) v.trailerYawRate = 0;
+              if (v.yawRate !== undefined) v.yawRate = 0;
               v.trail = [];
               m.stuckTotalSec = 0;
               m.goal = { x: pick.node.x, y: pick.node.y, radius: 5.2, level: gLv };
@@ -1405,9 +1632,10 @@ export class ParallelSimulationWorld {
               this._pendingOps[m.workerId].push({
                 kind: 'relocate',
                 slotIdx: m.slotIdx,
-                x: node.x,
-                y: node.y,
-                theta: node.theta,
+                x: prep.x,
+                y: prep.y,
+                theta: prep.theta,
+                trailerTheta: v.theta,
                 level: nLv,
                 z: v.z,
                 v: v.v,
@@ -1449,15 +1677,24 @@ export class ParallelSimulationWorld {
           for (let tries = 0; tries < 8; tries++) {
             const ni = Math.floor(tm.rng() * nodes.length);
             const node = nodes[ni];
-            if (this._canSpawnAt(node.x, node.y, 14.0)) {
-              const pick = tm.pickDistantNode(node.x, node.y, ni, 55);
+            const vType = v.vehicleType || v.vehicleTypeId || 'car';
+            const prep = this._prepareSpawnPose(node, vType);
+            if (!prep) continue;
+            const relocOpts = { ignoreVehicle: v };
+            if (this._canSpawnAtPose(prep, 14.0, vType, relocOpts)) {
+              const pick = tm.pickDistantNode(prep.x, prep.y, ni, 55);
               const ffKey = useTbt ? null : flowFieldCacheKey(pick.node.x, pick.node.y, 5.2);
               const ff = useTbt ? makeGoalProxy(pick.node.x, pick.node.y, 5.2, 0) : this.costmap.flowFieldCache.get(ffKey);
-              v.x = node.x;
-              v.y = node.y;
-              v.theta = node.theta;
+              v.x = prep.x;
+              v.y = prep.y;
+              v.theta = prep.theta;
+              v.level = prep.level || 0;
+              v.z = this.costmap.sampleElevation(prep.x, prep.y, v.level);
               v.v = 2.0;
               v.delta = 0;
+              v.trailerTheta = v.theta;
+              if (v.trailerYawRate !== undefined) v.trailerYawRate = 0;
+              if (v.yawRate !== undefined) v.yawRate = 0;
               v.trail = [];
               m.stuckTotalSec = 0;
               m.goal = { x: pick.node.x, y: pick.node.y, radius: 5.2 };
@@ -1468,9 +1705,12 @@ export class ParallelSimulationWorld {
               this._pendingOps[m.workerId].push({
                 kind: 'relocate',
                 slotIdx: m.slotIdx,
-                x: node.x,
-                y: node.y,
-                theta: node.theta,
+                x: prep.x,
+                y: prep.y,
+                theta: prep.theta,
+                trailerTheta: v.theta,
+                level: prep.level || 0,
+                z: v.z,
                 v: 2.0,
                 mppiSeed: m.seed + 101 + Math.floor(this.simTime * 10),
                 goal: m.goal,
@@ -1519,7 +1759,7 @@ export class ParallelSimulationWorld {
       for (let i = 0; i < this.stalledCars.length; i++) {
         const sc = this.stalledCars[i];
         if (Math.abs((sc.z !== undefined ? sc.z : (sc.level || 0)) - egoZ) >= elevSep) continue;
-        if (obbIntersect(this.ego, sc)) {
+        if (vehObbIntersect(this.ego, sc)) {
           egoHit = true;
           this.stats.collisions++;
           this.stats.allAgentCollisions++;
@@ -1527,7 +1767,7 @@ export class ParallelSimulationWorld {
           break;
         }
       }
-      if (!egoHit && this.costmap.sampleWallDist(this.ego.x, this.ego.y, this.ego.level || 0) < 0.55) {
+      if (!egoHit && vehTouchesWall(this.ego, this.costmap, this.ego.level || 0)) {
         this.stats.wallContacts++;
         this.stats.collisions++;
         this.stats.allAgentCollisions++;
@@ -1537,20 +1777,27 @@ export class ParallelSimulationWorld {
 
     this.spatialGrid.rebuild(allVehicles, allVehicles.length);
     this._spatialGridValid = true;
+    let maxEnv = 0;
+    for (let i = 0; i < allVehicles.length; i++) {
+      const r = vehicleEnvelopeRadius(allVehicles[i]);
+      if (r > maxEnv) maxEnv = r;
+    }
     for (let i = 0; i < allVehicles.length; i++) {
       const a = allVehicles[i];
       const aZ = a.z !== undefined ? a.z : (a.level || 0);
-      const nearby = this.spatialGrid.queryRadius(a.x, a.y, 5.5, this._queryBuf);
+      const envA = vehicleEnvelopeRadius(a);
+      const nearby = this.spatialGrid.queryRadius(a.x, a.y, envA + maxEnv + 1.0, this._queryBuf);
       for (let j = 0; j < nearby.length; j++) {
         const b = nearby[j];
         if (!(a.id < b.id)) continue;
         if (Math.abs(aZ - (b.z !== undefined ? b.z : (b.level || 0))) >= elevSep) continue;
         const dx = a.x - b.x;
         const dy = a.y - b.y;
-        if (dx * dx + dy * dy > 26) continue;
+        const prune = envA + vehicleEnvelopeRadius(b) + 0.25;
+        if (dx * dx + dy * dy > prune * prune) continue;
         const key = `${a.id}|${b.id}`;
         if (this.pairCooldowns.has(key)) continue;
-        if (obbIntersect(a, b)) {
+        if (vehObbIntersect(a, b)) {
           this.pairCooldowns.set(key, 1.2);
           this.stats.allAgentCollisions++;
           if (a.isEgo || b.isEgo) {
@@ -1566,12 +1813,12 @@ export class ParallelSimulationWorld {
       for (let i = 0; i < allVehicles.length; i++) {
         const v = allVehicles[i];
         if ((v.z !== undefined ? v.z : (v.level || 0)) >= elevSep) continue;
-        const nearPeds = this.pedSpatialGrid.queryRadius(v.x, v.y, 4.0, this._pedQueryBuf);
+        const nearPeds = this.pedSpatialGrid.queryRadius(v.x, v.y, vehicleEnvelopeRadius(v) + 0.6, this._pedQueryBuf);
         for (let j = 0; j < nearPeds.length; j++) {
           const p = nearPeds[j];
           const key = `${v.id}|${p.id}`;
           if (this.pairCooldowns.has(key)) continue;
-          if (obbCircleIntersect(v, p.x, p.y, p.radius)) {
+          if (vehObbCircleIntersect(v, p.x, p.y, p.radius)) {
             this.pairCooldowns.set(key, 1.2);
             this.stats.pedestrianCollisions++;
             if (v.isEgo && this.egoCooldown <= 0) {
@@ -1762,6 +2009,8 @@ export class ParallelSimulationWorld {
       this._lastSentTrafficVersion = this.trafficState.version;
     }
 
+    this._egoTypeDispatchSeq = this._egoTypeSyncSeq;
+    const heavyKeepRightEnabled = this.heavyKeepRightEnabled;
     const stepReplies = await Promise.all(
       this.workers.map((w, wId) => {
         const ops = this._pendingOps[wId];
@@ -1779,6 +2028,7 @@ export class ParallelSimulationWorld {
             pedCount,
             egoHoldAtGoal,
             inspectedSlot,
+            heavyKeepRightEnabled,
             exportAllPlans: this.exportAllPlans,
             exportInspectedOverlay: this.exportInspectedOverlay,
             inVeh: inVehSlice,
@@ -1843,6 +2093,24 @@ export class ParallelSimulationWorld {
       const sIdx = sortedSlots[i];
       const m = allAgentsArr[i];
       const flags = readVehicleFromBuf(outVeh, sIdx, m.vehicle);
+      if (m.isEgo && (m.vehicle.vehicleType !== this.egoVehicleType ||
+          m.vehicle.vehicleTypeId !== (getTypeSpec(this.egoVehicleType) || FALLBACK_CAR_SPEC).typeId)) {
+        // A synchronous UI switch can race with an already in-flight step; the stale
+        // result must never overwrite the freshly selected ego geometry.
+        const spec = getTypeSpec(this.egoVehicleType) || FALLBACK_CAR_SPEC;
+        if (typeof m.vehicle.setVehicleType === 'function') m.vehicle.setVehicleType(this.egoVehicleType);
+        m.vehicle.vehicleType = spec.key || 'car';
+        m.vehicle.vehicleTypeId = spec.typeId;
+        m.vehicle.length = spec.length;
+        m.vehicle.width = spec.width;
+        m.vehicle.wheelbase = spec.wheelbase;
+        m.vehicle.vehicleParams = spec;
+        m.vehicle.hasTrailer = isTrailerType(spec);
+        m.vehicle.circleCount = spec.circleCount || 2;
+        m.vehicle.trailerTheta = m.vehicle.theta;
+        writeVehicleToBuf(outVeh, sIdx, m.vehicle, flags);
+        writeVehicleToBuf(this.buffers.inVeh, sIdx, m.vehicle, flags);
+      }
       const rOff = sIdx * RES_STRIDE;
       m.mode = idToMode(resBuf[rOff] | 0);
       m.lastPlanMs = resBuf[rOff + 1];
@@ -1935,14 +2203,15 @@ export class ParallelSimulationWorld {
             m.flowField = this.corridorCache.getForRouteWindow(this.costmap, this.roadGraph, pseudoRoute, nav.edgeCursor);
           }
         }
-        const lp = inspectedOverlay.lastPerception;
+        const lp = inspectedOverlay.lastPerception || {};
         m.lastPerception = {
+          ...lp,
           eye: lp.eye,
-          polygon: lp.polygon,
+          polygon: lp.polygon || [],
           pedestrians: lp.pedestrians || [],
-          phantoms: lp.phantoms,
-          allObstacles: lp.allObstacles,
-          visibleIds: new Set(lp.visibleIds),
+          phantoms: lp.phantoms || [],
+          allObstacles: lp.allObstacles || [],
+          visibleIds: new Set(lp.visibleIds || []),
           visiblePedIds: new Set(lp.visiblePedIds || []),
         };
       }
@@ -1977,11 +2246,11 @@ export class ParallelSimulationWorld {
     let minD = Infinity;
     for (const m of this._mirrorBySlot.values()) {
       if (m.isEgo) continue;
-      const d = twoCircleMinDist(this.ego, m.vehicle);
+      const d = vehCircleMinDist(this.ego, m.vehicle);
       if (d < minD) minD = d;
     }
     for (let i = 0; i < this.stalledCars.length; i++) {
-      const d = twoCircleMinDist(this.ego, this.stalledCars[i]);
+      const d = vehCircleMinDist(this.ego, this.stalledCars[i]);
       if (d < minD) minD = d;
     }
     return minD;

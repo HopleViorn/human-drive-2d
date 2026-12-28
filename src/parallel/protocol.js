@@ -1,11 +1,50 @@
-export const VEH_STRIDE = 18;
+import { getVehicleType } from '../core/presets.js';
+
+export const VEH_STRIDE = 21;
 export const RES_STRIDE = 16;
 export const TRAJ_MAX_PTS = 10;
 export const TRAJ_STRIDE = TRAJ_MAX_PTS * 2;
-export const STALL_STRIDE = 10;
+export const STALL_STRIDE = 13;
 export const MAX_STALLED = 64;
 export const PED_STRIDE = 8;
 export const MAX_PEDESTRIANS = 256;
+export const VEH_OFF_VEHICLE_TYPE_ID = 18;
+export const VEH_OFF_CIRCLE_COUNT = 19;
+export const VEH_OFF_TRAILER_THETA = 20;
+export const STALL_OFF_VEHICLE_TYPE_ID = 10;
+export const STALL_OFF_CIRCLE_COUNT = 11;
+export const STALL_OFF_TRAILER_THETA = 12;
+
+export function resolveVehicleType(keyOrId) {
+  return getVehicleType(keyOrId);
+}
+
+// Apply a packed vehicle-type id to a Vehicle/proxy instance in place. Keeps vehicle
+// geometry metadata (params, hasTrailer, circleCount) consistent on both sides of the
+// shared buffer without allocating per frame.
+export function applyVehicleTypeSpec(veh, typeId) {
+  const spec = getVehicleType(typeId);
+  const changed = veh.vehicleType !== undefined && veh.vehicleType !== spec.key;
+  if (changed && typeof veh.setVehicleType === 'function') {
+    veh.setVehicleType(spec.key);
+  }
+  if (veh.vehicleType === undefined || changed) veh.vehicleType = spec.key;
+  if (veh.vehicleTypeId !== spec.typeId) veh.vehicleTypeId = spec.typeId;
+  if (changed || veh.vehicleParams === undefined) veh.vehicleParams = spec;
+  if (changed || veh.hasTrailer === undefined) veh.hasTrailer = Boolean(spec.trailer);
+  if (changed || veh.circleCount === undefined) veh.circleCount = spec.circleCount || 2;
+  return true;
+}
+
+export function getVehicleTypeId(veh) {
+  if (veh.vehicleTypeId !== undefined && Number.isFinite(veh.vehicleTypeId)) return veh.vehicleTypeId | 0;
+  return getVehicleType(veh.vehicleType).typeId | 0;
+}
+
+export function getVehicleCircleCount(veh) {
+  if (veh.circleCount !== undefined && Number.isFinite(veh.circleCount)) return veh.circleCount | 0;
+  return getVehicleType(veh.vehicleType).circleCount || 2;
+}
 
 export const PED_STATE_SIDEWALK = 0;
 export const PED_STATE_WAIT = 1;
@@ -111,10 +150,16 @@ export function writeVehicleToBuf(buf, slotIdx, veh, flags = 0) {
   buf[o + 15] = flags;
   buf[o + 16] = veh.z !== undefined ? veh.z : (veh.level || 0);
   buf[o + 17] = veh.level || 0;
+  buf[o + VEH_OFF_VEHICLE_TYPE_ID] = getVehicleTypeId(veh);
+  buf[o + VEH_OFF_CIRCLE_COUNT] = getVehicleCircleCount(veh);
+  buf[o + VEH_OFF_TRAILER_THETA] =
+    veh.trailerTheta !== undefined && Number.isFinite(veh.trailerTheta) ? veh.trailerTheta : (veh.theta || 0);
 }
 
 export function readVehicleFromBuf(buf, slotIdx, outObj) {
   const o = slotIdx * VEH_STRIDE;
+  const typeId = buf[o + VEH_OFF_VEHICLE_TYPE_ID] | 0;
+  applyVehicleTypeSpec(outObj, typeId);
   outObj.x = buf[o];
   outObj.y = buf[o + 1];
   outObj.theta = buf[o + 2];
@@ -132,6 +177,8 @@ export function readVehicleFromBuf(buf, slotIdx, outObj) {
   outObj.turnSignal = buf[o + 14];
   outObj.z = buf[o + 16];
   outObj.level = buf[o + 17] | 0;
+  outObj.circleCount = buf[o + VEH_OFF_CIRCLE_COUNT] | 0;
+  outObj.trailerTheta = buf[o + VEH_OFF_TRAILER_THETA];
   return buf[o + 15];
 }
 

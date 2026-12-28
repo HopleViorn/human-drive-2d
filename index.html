@@ -17,6 +17,7 @@
         </div>
       </div>
       <div class="top-actions">
+        <button id="btnSpeedUnit" class="btn" title="切换速度单位 (km/h · mph · m/s)">km/h</button>
         <button id="btnFullscreen" class="btn">全屏</button>
         <button id="btnFocusEgo" class="btn">回到主车</button>
         <button id="btnPlayPause" class="btn primary">暂停</button>
@@ -30,11 +31,12 @@
         <div class="telemetry-bar">
           <span class="chip mode" id="telMode">MPPI 巡航</span>
           <span class="chip">观察 <b id="telTarget">主车</b></span>
+          <span class="chip">车型 <b id="telVehicleType">主车 · 小轿车</b></span>
           <span class="chip">路级 <b id="telRoadClass">L0 主干道</b></span>
           <span class="chip">引擎 <b id="telEngine">init</b></span>
           <span class="chip">车数 <b id="telAgents">22</b></span>
           <span class="chip">行人 <b id="telPeds">0</b></span>
-          <span class="chip">车速 <b id="telSpeed">0.0</b> m/s</span>
+          <span class="chip clickable" id="telSpeedChip" role="button" tabindex="0" title="点击切换速度单位 (km/h · mph · m/s)">车速 <b id="telSpeed">0.0</b> <span id="telSpeedUnit">km/h</span></span>
           <span class="chip">前轮 <b id="telSteer">0.0°</b></span>
           <span class="chip">单车 <b id="telPlanMs">0.0</b> ms</span>
           <span class="chip">碰撞(主/全) <b id="telCollisions">0/0</b></span>
@@ -155,6 +157,16 @@
             <span><i style="background:#ef4444"></i>拥堵</span>
             <span><i style="background:#b91c1c"></i>严重</span>
           </div>
+        </div>
+
+        <div class="panel-group">
+          <div class="group-title">主车车型（实时切换）</div>
+          <div class="seg-grid vehicle-type-grid" id="vehicleTypeTabs"></div>
+          <div class="legend-row vehicle-type-legend" id="vehicleTypeLegend"></div>
+          <label class="toggle">
+            <input type="checkbox" id="chkHeavyKeepRight" checked />
+            <span>大车靠右行驶规则</span>
+          </label>
         </div>
 
         <div class="panel-group">

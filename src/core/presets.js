@@ -14,6 +14,64 @@ export const VEHICLE_PARAMS = Object.freeze({
   circleRadius: 1.0,
 });
 
+function vehicleType(key, label, typeId, spec) {
+  const p = { ...VEHICLE_PARAMS, ...spec };
+  const trailer = spec.trailer ? Object.freeze(spec.trailer) : null;
+  const bodyCircleCount = spec.bodyCircleCount ?? 2;
+  return Object.freeze({
+    key, label, typeId,
+    length: p.length, width: p.width, wheelbase: p.wheelbase,
+    maxSteer: p.maxSteer, maxSteerRate: p.maxSteerRate, maxAccel: p.maxAccel, maxBrake: p.maxBrake,
+    maxSpeed: p.maxSpeed, maxReverseSpeed: p.maxReverseSpeed, accelLagTau: p.accelLagTau, steerLagTau: p.steerLagTau,
+    circleOffset: p.circleOffset, circleRadius: p.circleRadius, bodyCircleCount,
+    circleCount: bodyCircleCount + (trailer?.circleCount || 0),
+    totalLength: spec.totalLength ?? p.length,
+    keepRightWeight: spec.keepRightWeight, fleetShare: spec.fleetShare,
+    trailer, hitchOffset: spec.hitchOffset, hitchRearOffset: spec.hitchRearOffset,
+    trailerCenterOffset: spec.trailerCenterOffset, maxArticulation: spec.maxArticulation,
+  });
+}
+
+export const VEHICLE_TYPES = Object.freeze({
+  car: vehicleType('car', '小轿车', 0, { keepRightWeight: 0, fleetShare: 0.56 }),
+  van: vehicleType('van', '轻型货车', 1, {
+    length: 5.6, width: 2.05, wheelbase: 3.4, maxAccel: 2.5, maxBrake: -6.2, maxSpeed: 14.5,
+    bodyCircleCount: 3, circleOffset: 1.73, circleRadius: 1.07, keepRightWeight: 0.25, fleetShare: 0.16,
+  }),
+  bus: vehicleType('bus', '城市客车', 2, {
+    length: 8.8, width: 2.35, wheelbase: 4.6, maxSteer: 0.68, maxSteerRate: 0.95,
+    maxAccel: 1.8, maxBrake: -5.2, maxSpeed: 12.5,
+    bodyCircleCount: 4, circleOffset: 3.2, circleRadius: 1.2, keepRightWeight: 0.85, fleetShare: 0.11,
+  }),
+  articulated_bus: vehicleType('articulated_bus', '铰接公交', 3, {
+    length: 6.0, width: 2.35, wheelbase: 3.7, maxSteer: 0.64, maxSteerRate: 0.95,
+    maxAccel: 1.6, maxBrake: -5.0, maxSpeed: 11.8, maxReverseSpeed: -2.0,
+    bodyCircleCount: 3, circleOffset: 1.8, circleRadius: 1.2, keepRightWeight: 0.95, fleetShare: 0.07,
+    totalLength: 11.1, hitchOffset: -3.15, hitchRearOffset: -1.7, trailerCenterOffset: 2.55,
+    maxArticulation: 48 * Math.PI / 180,
+    trailer: { length: 4.8, width: 2.35, wheelbase: 3.6, circleCount: 3, circleOffset: 1.2, circleRadius: 1.2 },
+  }),
+  semi_truck: vehicleType('semi_truck', '半挂牵引车', 4, {
+    length: 4.6, width: 2.35, wheelbase: 3.0, maxSteer: 0.63, maxSteerRate: 0.95,
+    maxAccel: 1.4, maxBrake: -4.6, maxSpeed: 11.5, maxReverseSpeed: -2.0,
+    bodyCircleCount: 2, circleOffset: 1.1, circleRadius: 1.2, keepRightWeight: 1, fleetShare: 0.10,
+    totalLength: 11.0, hitchOffset: -1.1, hitchRearOffset: 0, trailerCenterOffset: 4.1,
+    maxArticulation: 65 * Math.PI / 180,
+    trailer: { length: 7.0, width: 2.4, wheelbase: 5.0, circleCount: 3, circleOffset: 2.3, circleRadius: 1.2 },
+  }),
+});
+
+const VEHICLE_TYPES_BY_ID = Object.values(VEHICLE_TYPES);
+
+export function getVehicleType(keyOrId) {
+  if (typeof keyOrId === 'number') return VEHICLE_TYPES_BY_ID[keyOrId] || VEHICLE_TYPES.car;
+  return Object.hasOwn(VEHICLE_TYPES, keyOrId) ? VEHICLE_TYPES[keyOrId] : VEHICLE_TYPES.car;
+}
+
+export function isHeavyVehicle(vehicle) {
+  return (vehicle.vehicleParams?.keepRightWeight ?? 0) >= 0.85;
+}
+
 export const RULE_GEOMETRY = Object.freeze({
   stopLineBuffer: 2.2,
   blindSpotRadius: 6.0,
@@ -25,6 +83,10 @@ export const RULE_GEOMETRY = Object.freeze({
   pedYieldMaxDecel: 2.6,
   elevationSep: 0.5,
 });
+
+export function vehicleStopLineBuffer(vehicle) {
+  return Math.max(RULE_GEOMETRY.stopLineBuffer, (vehicle.length ?? VEHICLE_PARAMS.length) * 0.5 + 0.35);
+}
 
 export const ROAD_CLASS = Object.freeze({
   NONE: 0,
@@ -93,7 +155,7 @@ export const DRIVER_PRESETS = Object.freeze({
 });
 
 export const SLIDER_META = [
-  { key: 'targetSpeed', label: '期望车速', unit: 'm/s', min: 5.0, max: 13.0, step: 0.2 },
+  { key: 'targetSpeed', label: '期望车速', unit: 'm/s', valueKind: 'speed', min: 5.0, max: 13.0, step: 0.2 },
   { key: 'reactionDelay', label: '反应延迟 τ', unit: 's', min: 0.0, max: 0.65, step: 0.02 },
   { key: 'safetyScale', label: '安全场缩放', unit: '×', min: 0.65, max: 1.6, step: 0.05 },
   { key: 'comfortWeight', label: '舒适度权重', unit: '×', min: 0.3, max: 2.2, step: 0.05 },
