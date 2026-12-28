@@ -9,16 +9,21 @@ export class HumanPerception {
     this.fovRad = (220 * Math.PI) / 180;
     this.rayCount = 56;
     this.maxRange = 46;
+    this.pedMaxRange = 38;
     this.rearRange = 12;
-    this.history = []; // ring buffer of { t, vehicles: Map<id, snapshot> }
+    this.pedRearRange = 9;
+    this.history = []; // ring buffer of { t, vehicles: Map<id, snapshot>, pedestrians: Map<id, snapshot> }
     this.noiseState = new Map(); // id -> { dx, dy, dv } OU noise state
     this.stationaryMemory = new Map(); // id -> { anchorX, anchorY, dur, lastSeenT }
     this.lastPolygon = [];
     this.lastPhantoms = [];
     this.lastPerceived = [];
+    this.lastPerceivedPeds = [];
     this.lastVisibleIds = new Set();
+    this.lastVisiblePedIds = new Set();
     this._culledSegs = [];
     this._nearbyBuf = [];
+    this._nearbyPedBuf = [];
   }
 
   reset(seed = 42) {
@@ -29,7 +34,9 @@ export class HumanPerception {
     this.lastPolygon = [];
     this.lastPhantoms = [];
     this.lastPerceived = [];
+    this.lastPerceivedPeds = [];
     this.lastVisibleIds.clear();
+    this.lastVisiblePedIds.clear();
   }
 
   getEyePosition(ego) {
@@ -107,7 +114,7 @@ export class HumanPerception {
     return segs;
   }
 
-  update(simTime, dt, ego, npcs, stalledCars, driverParams, trafficLights = null, spatialGrid = null) {
+  update(simTime, dt, ego, npcs, stalledCars, driverParams, trafficLights = null, spatialGrid = null, pedestrians = null, pedSpatialGrid = null) {
     const eye = this.getEyePosition(ego);
     const buildingSegs = this.collectLocalBuildingSegments(eye.x, eye.y, this.maxRange);
     const halfFov = this.fovRad * 0.5;
@@ -181,8 +188,58 @@ export class HumanPerception {
     }
     this.lastVisibleIds = visibleIds;
 
+    // 2b. Determine currently visible pedestrians (same FOV + building occlusion, kept strictly out of stationaryMemory)
+    const nowVisiblePeds = new Map();
+    const visiblePedIds = new Set();
+    const hasPeds = Boolean((pedestrians && pedestrians.length > 0) || pedSpatialGrid);
+    if (hasPeds) {
+      const pedList = pedSpatialGrid
+        ? pedSpatialGrid.queryRadius(eye.x, eye.y, this.pedMaxRange + 0.5, this._nearbyPedBuf)
+        : pedestrians;
+      const pedRangeSq = this.pedMaxRange * this.pedMaxRange;
+      for (let i = 0; i < pedList.length; i++) {
+        const p = pedList[i];
+        const dx = p.x - eye.x;
+        const dy = p.y - eye.y;
+        const distSq = dx * dx + dy * dy;
+        if (distSq > pedRangeSq) continue;
+        const dist = Math.sqrt(distSq);
+        const angTo = Math.atan2(dy, dx);
+        const rel = Math.abs(angleDiff(angTo, ego.theta));
+        if (rel > halfFov && dist > this.pedRearRange) continue;
+        if (dist < 4.5 || this.hasLineOfSight(eye.x, eye.y, p.x, p.y, buildingSegs)) {
+          const pvx = p.vx !== undefined ? p.vx : 0;
+          const pvy = p.vy !== undefined ? p.vy : 0;
+          const pv = p.v !== undefined ? p.v : Math.hypot(pvx, pvy);
+          const pTheta = pv > 0.08 ? Math.atan2(pvy, pvx) : (p.theta || 0);
+          const pRad = p.radius !== undefined ? p.radius : RULE_GEOMETRY.pedRadius;
+          visiblePedIds.add(p.id);
+          nowVisiblePeds.set(p.id, {
+            id: p.id,
+            kind: 'pedestrian',
+            isPedestrian: true,
+            x: p.x,
+            y: p.y,
+            theta: pTheta,
+            v: pv,
+            vx: pvx,
+            vy: pvy,
+            length: pRad * 2,
+            width: pRad * 2,
+            circleOffset: 0,
+            circleRadius: pRad,
+            isPhantom: false,
+            pedState: p.state !== undefined ? p.state : 0,
+            crosswalkId: p.activeCrosswalkId !== undefined ? p.activeCrosswalkId : -1,
+            dist,
+          });
+        }
+      }
+    }
+    this.lastVisiblePedIds = visiblePedIds;
+
     // Push snapshot to reaction-delay ring buffer
-    this.history.push({ t: simTime, vehicles: nowVisible });
+    this.history.push({ t: simTime, vehicles: nowVisible, pedestrians: nowVisiblePeds });
     const keepFrom = simTime - 1.2;
     while (this.history.length > 2 && this.history[0].t < keepFrom) {
       this.history.shift();
@@ -191,13 +248,15 @@ export class HumanPerception {
     // 3. Read delayed observation at t - reactionDelay (with close-range peripheral reflex override)
     const delay = clamp(driverParams.reactionDelay || 0, 0, 0.7);
     const targetTime = simTime - delay;
-    let delayedSnap = this.history[0].vehicles;
+    let delayedEntry = this.history[0];
     for (let i = this.history.length - 1; i >= 0; i--) {
       if (this.history[i].t <= targetTime) {
-        delayedSnap = this.history[i].vehicles;
+        delayedEntry = this.history[i];
         break;
       }
     }
+    const delayedSnap = delayedEntry.vehicles;
+    const delayedPedSnap = delayedEntry.pedestrians || new Map();
 
     // OU noise update
     const noiseLevel = clamp(driverParams.noiseLevel || 0, 0, 0.8);
@@ -246,6 +305,50 @@ export class HumanPerception {
     for (const [_id, snap] of delayedSnap) {
       addWithNoise(snap, true);
     }
+
+    // 3a. Delayed + OU-noised pedestrian perception (separate from vehicle array & stationaryMemory)
+    const perceivedPeds = [];
+    const seenPedIds = new Set();
+    const addPedWithNoise = (snap, applyNoise) => {
+      if (seenPedIds.has(snap.id)) return;
+      seenPedIds.add(snap.id);
+      if (!applyNoise || noiseLevel <= 0.005 || snap.v < 0.08) {
+        perceivedPeds.push({ ...snap });
+        return;
+      }
+      let ns = this.noiseState.get(snap.id);
+      if (!ns) {
+        ns = { dx: 0, dy: 0, dv: 0 };
+        this.noiseState.set(snap.id, ns);
+      }
+      ns.dx = ns.dx * ouDecay + randn(this.rng) * ouSigma;
+      ns.dy = ns.dy * ouDecay + randn(this.rng) * ouSigma;
+      ns.dv = ns.dv * ouDecay + randn(this.rng) * ouSigma;
+
+      const distFactor = clamp(snap.dist / 22.0, 0.15, 1.4);
+      const posErr = noiseLevel * 0.28 * distFactor;
+      const velErr = noiseLevel * 0.35 * distFactor;
+      const vNoisy = Math.max(0, snap.v + ns.dv * velErr);
+      perceivedPeds.push({
+        ...snap,
+        x: snap.x + ns.dx * posErr,
+        y: snap.y + ns.dy * posErr,
+        v: vNoisy,
+        vx: vNoisy * Math.cos(snap.theta),
+        vy: vNoisy * Math.sin(snap.theta),
+      });
+    };
+    if (hasPeds) {
+      for (const [_id, snap] of nowVisiblePeds) {
+        if (snap.dist < 10.0 || delay < 0.03) {
+          addPedWithNoise(snap, false);
+        }
+      }
+      for (const [_id, snap] of delayedPedSnap) {
+        addPedWithNoise(snap, true);
+      }
+    }
+    this.lastPerceivedPeds = perceivedPeds;
 
     // 3b. Update per-agent private stationary observation memory (no simulator isStalled oracle!)
     const statSpeed = RULE_GEOMETRY.stationarySpeedThresh;
@@ -381,9 +484,11 @@ export class HumanPerception {
       eye,
       polygon,
       vehicles: perceived,
+      pedestrians: perceivedPeds,
       phantoms,
       allObstacles: this.lastPerceived,
       visibleIds,
+      visiblePedIds,
     };
   }
 }

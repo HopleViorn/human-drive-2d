@@ -1,4 +1,4 @@
-import { obbIntersect, twoCircleMinDist } from '../core/math.js';
+import { obbIntersect, obbCircleIntersect, twoCircleMinDist } from '../core/math.js';
 import { DRIVER_PRESETS } from '../core/presets.js';
 import { SpatialGrid } from '../core/spatialGrid.js';
 import { createScenario } from '../map/scenarios.js';
@@ -8,6 +8,7 @@ import {
   flowFieldCacheKey,
   registerCachedFlowField,
 } from '../map/flowfield.js';
+import { PedestrianManager } from '../ped/pedestrianManager.js';
 import { Vehicle } from '../sim/vehicle.js';
 import { TrafficManager } from '../sim/traffic.js';
 import { TrafficLightManager } from '../sim/trafficLights.js';
@@ -21,7 +22,9 @@ import {
   RES_STRIDE,
   TRAJ_STRIDE,
   STALL_STRIDE,
+  PED_STRIDE,
   MAX_STALLED,
+  MAX_PEDESTRIANS,
   FLAG_EGO,
   FLAG_WAITING_RED,
   FLAG_WRONG_WAY,
@@ -48,9 +51,11 @@ function createEmptyPerception() {
   return {
     eye: { x: 0, y: 0 },
     polygon: [],
+    pedestrians: [],
     phantoms: [],
     allObstacles: [],
     visibleIds: new Set(),
+    visiblePedIds: new Set(),
   };
 }
 
@@ -130,6 +135,7 @@ export class ParallelSimulationWorld {
     this.scenarioId = options.scenarioId || 'urban_grid';
     this.customScenario = options.scenario || null;
     this.requestedAgentCount = options.agentCount !== undefined ? options.agentCount : null;
+    this.requestedPedestrianCount = options.pedestrianCount !== undefined ? options.pedestrianCount : null;
     this.useSharedBuffer =
       options.useSharedBuffer !== undefined
         ? Boolean(options.useSharedBuffer && typeof SharedArrayBuffer !== 'undefined')
@@ -159,6 +165,7 @@ export class ParallelSimulationWorld {
     this.stalledCars = [];
     this._stalledDirty = true;
     this._queryBuf = [];
+    this._pedQueryBuf = [];
     this._pendingOps = [];
     this._mirrorBySlot = new Map();
     this._sortedSlots = [];
@@ -195,7 +202,7 @@ export class ParallelSimulationWorld {
     this.workerPlanSlotCounts = Array.from({ length: this.workerCount }, () => new Int32Array(8));
     this._pendingOps = Array.from({ length: this.workerCount }, () => []);
 
-    await this._loadScenarioImpl(this.scenarioId, this.seed, this.requestedAgentCount, this.customScenario);
+    await this._loadScenarioImpl(this.scenarioId, this.seed, this.requestedAgentCount, this.customScenario, this.requestedPedestrianCount);
   }
 
   _initWorkers(workers) {
@@ -721,7 +728,7 @@ export class ParallelSimulationWorld {
     }
   }
 
-  async _loadScenarioImpl(scenarioId, seed = this.seed, agentCountOverride = null, customScenario = null) {
+  async _loadScenarioImpl(scenarioId, seed = this.seed, agentCountOverride = null, customScenario = null, pedCountOverride = null) {
     const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
     this.scenarioId = customScenario ? customScenario.id : scenarioId;
     this.seed = seed;
@@ -738,6 +745,9 @@ export class ParallelSimulationWorld {
 
     this.buffers = createDynamicBuffers(this._maxCapacity, this.useSharedBuffer);
     this.spatialGrid = new SpatialGrid(this.costmap.worldWidth, this.costmap.worldHeight, 16, this._maxCapacity);
+    this.pedSpatialGrid = new SpatialGrid(this.costmap.worldWidth, this.costmap.worldHeight, 16, MAX_PEDESTRIANS);
+    this.pedestrianManager = new PedestrianManager(this.scenario, this.seed, pedCountOverride);
+    this.pedSpatialGrid.rebuild(this.pedestrianManager.pedestrians, this.pedestrianManager.pedestrians.length);
 
     this.stalledCars = (this.scenario.stalledCars || []).map((c) => new Vehicle({
       id: c.id,
@@ -850,6 +860,9 @@ export class ParallelSimulationWorld {
       movingFrames: 0,
       fleetWrongWayPct: 0,
       totalAgents: this._mirrorBySlot.size,
+      totalPedestrians: this.pedestrianManager.pedestrians.length,
+      pedestrianCollisions: 0,
+      pedCrossingsCompleted: 0,
       maxJerk: 0,
       planCount: 0,
       totalPlanMs: 0,
@@ -873,8 +886,20 @@ export class ParallelSimulationWorld {
     };
   }
 
-  loadScenario(scenarioId, seed = this.seed, agentCountOverride = null, customScenario = null) {
-    return this._enqueue(() => this._loadScenarioImpl(scenarioId, seed, agentCountOverride, customScenario));
+  loadScenario(scenarioId, seed = this.seed, agentCountOverride = null, customScenario = null, pedCountOverride = null) {
+    return this._enqueue(() => this._loadScenarioImpl(scenarioId, seed, agentCountOverride, customScenario, pedCountOverride));
+  }
+
+  get pedestrians() {
+    return this.pedestrianManager ? this.pedestrianManager.pedestrians : [];
+  }
+
+  setPedestrianCount(count) {
+    if (!this.pedestrianManager) return 0;
+    const n = this.pedestrianManager.setTargetCount(count);
+    this.pedSpatialGrid.rebuild(this.pedestrianManager.pedestrians, n);
+    this.stats.totalPedestrians = n;
+    return n;
   }
 
   async _flushSyncOps() {
@@ -1356,6 +1381,27 @@ export class ParallelSimulationWorld {
         }
       }
     }
+
+    const peds = this.pedestrianManager ? this.pedestrianManager.pedestrians : [];
+    if (peds.length > 0) {
+      for (let i = 0; i < allVehicles.length; i++) {
+        const v = allVehicles[i];
+        const nearPeds = this.pedSpatialGrid.queryRadius(v.x, v.y, 4.0, this._pedQueryBuf);
+        for (let j = 0; j < nearPeds.length; j++) {
+          const p = nearPeds[j];
+          const key = `${v.id}|${p.id}`;
+          if (this.pairCooldowns.has(key)) continue;
+          if (obbCircleIntersect(v, p.x, p.y, p.radius)) {
+            this.pairCooldowns.set(key, 1.2);
+            this.stats.pedestrianCollisions++;
+            if (v.isEgo && this.egoCooldown <= 0) {
+              this.stats.collisions++;
+              this.egoCooldown = 1.0;
+            }
+          }
+        }
+      }
+    }
   }
 
   async _pickNextExitGoalAsync() {
@@ -1429,7 +1475,13 @@ export class ParallelSimulationWorld {
       this.spatialGrid.rebuild(allVehicles, allVehicles.length);
       this._spatialGridValid = true;
     }
+    this.pedestrianManager.step(dt, this.simTime, allVehicles, this.stalledCars, this.trafficLights, this.spatialGrid);
+    const allPeds = this.pedestrianManager.pedestrians;
+    this.pedSpatialGrid.rebuild(allPeds, allPeds.length);
+    const pedCount = this.pedestrianManager.packToBuffer(this.buffers.inPed, MAX_PEDESTRIANS);
     this.stats.totalAgents = allAgents.length;
+    this.stats.totalPedestrians = allPeds.length;
+    this.stats.pedCrossingsCompleted = this.pedestrianManager.crossingsCompleted;
 
     // 2. Ego goal arrival & optional auto-rotation
     const distGoal = Math.hypot(this.ego.x - this.egoFlowField.goalX, this.ego.y - this.egoFlowField.goalY);
@@ -1464,6 +1516,9 @@ export class ParallelSimulationWorld {
     const stalledSlice = this.useSharedBuffer || stalledCount === 0
       ? null
       : this.buffers.stalled.slice(0, stalledCount * STALL_STRIDE);
+    const inPedSlice = this.useSharedBuffer || pedCount === 0
+      ? null
+      : this.buffers.inPed.slice(0, pedCount * PED_STRIDE);
 
     const stepReplies = await Promise.all(
       this.workers.map((w, wId) => {
@@ -1479,6 +1534,7 @@ export class ParallelSimulationWorld {
             slot,
             vehicleCount: highWater,
             stalledCount,
+            pedCount,
             egoHoldAtGoal,
             inspectedSlot,
             exportAllPlans: this.exportAllPlans,
@@ -1486,6 +1542,7 @@ export class ParallelSimulationWorld {
             inVeh: inVehSlice,
             idNums: idNumsSlice,
             stalled: stalledSlice,
+            inPed: inPedSlice,
           },
           'stepDone'
         );
@@ -1612,9 +1669,11 @@ export class ParallelSimulationWorld {
         m.lastPerception = {
           eye: lp.eye,
           polygon: lp.polygon,
+          pedestrians: lp.pedestrians || [],
           phantoms: lp.phantoms,
           allObstacles: lp.allObstacles,
           visibleIds: new Set(lp.visibleIds),
+          visiblePedIds: new Set(lp.visiblePedIds || []),
         };
       }
     }

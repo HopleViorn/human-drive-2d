@@ -173,6 +173,22 @@ export function twoCircleMinDist(a, b, offset = 1.15, radius = 1.0) {
   return minCenterDist - (aRad + bRad);
 }
 
+export function obbCircleIntersect(box, cx, cy, radius) {
+  const cos = Math.cos(box.theta);
+  const sin = Math.sin(box.theta);
+  const dx = cx - box.x;
+  const dy = cy - box.y;
+  const lx = dx * cos + dy * sin;
+  const ly = -dx * sin + dy * cos;
+  const hl = box.length * 0.5;
+  const hw = box.width * 0.5;
+  const clampedX = clamp(lx, -hl, hl);
+  const clampedY = clamp(ly, -hw, hw);
+  const ex = lx - clampedX;
+  const ey = ly - clampedY;
+  return ex * ex + ey * ey <= radius * radius;
+}
+
 export function rectanglePolygon(cx, cy, length, width, theta = 0) {
   return getObbCorners({ x: cx, y: cy, length, width, theta });
 }

@@ -13,7 +13,7 @@ function isInOpenZone(costmap, x, y) {
   return costmap.isOpenZone[gy * costmap.gridW + gx] === 1;
 }
 
-export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoState = null, costmap = null, ruleCtx = null) {
+export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoState = null, costmap = null, ruleCtx = null, perceivedPedestrians = null) {
   const egoFx = egoState ? Math.cos(egoState.theta) : 1;
   const egoFy = egoState ? Math.sin(egoState.theta) : 0;
   let candidates = allObstacles;
@@ -158,6 +158,53 @@ export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoS
       wLat: (1.90 + 0.18 * mov + 0.08 * o.v) * relief * latMul,
     };
   }
+
+  // Separate top-8 quota for active/crossing roadway pedestrians (pure sidewalk walkers excluded)
+  if (perceivedPedestrians && perceivedPedestrians.length > 0 && egoState) {
+    const peds = [];
+    for (let i = 0; i < perceivedPedestrians.length; i++) {
+      const p = perceivedPedestrians[i];
+      const isCrossing = p.pedState === 2;
+      const onRoad = Boolean(costmap && costmap.isWalkableWorld(p.x, p.y));
+      if (!isCrossing && !onRoad) continue;
+      const dx = p.x - egoState.x;
+      const dy = p.y - egoState.y;
+      const d2 = dx * dx + dy * dy;
+      if (d2 > 28 * 28) continue;
+      const along = dx * egoFx + dy * egoFy;
+      if (along < -2.5) continue;
+      peds.push({ p, d2 });
+    }
+    if (peds.length > 8) {
+      peds.sort((a, b) => a.d2 - b.d2);
+      peds.length = 8;
+    }
+    for (let i = 0; i < peds.length; i++) {
+      const p = peds[i].p;
+      const th = p.theta !== undefined ? p.theta : Math.atan2(p.vy || 0, p.vx || 0);
+      const pv = p.v !== undefined ? p.v : Math.hypot(p.vx || 0, p.vy || 0);
+      result.push({
+        id: p.id,
+        x: p.x,
+        y: p.y,
+        theta: th,
+        v: pv,
+        vx: p.vx || 0,
+        vy: p.vy || 0,
+        circleOffset: 0,
+        circleRadius: p.circleRadius !== undefined ? p.circleRadius : 0.32,
+        isStalled: false,
+        isPedestrian: true,
+        isPhantom: false,
+        priorityMul: 1.85,
+        cos: Math.cos(th),
+        sin: Math.sin(th),
+        lFront: 1.3 + 0.55 * pv,
+        lBack: 0.85,
+        wLat: 1.0,
+      });
+    }
+  }
   return result;
 }
 
@@ -189,6 +236,51 @@ export function evaluateDsfAtStep(
 
   for (let i = 0; i < preparedObstacles.length; i++) {
     const o = preparedObstacles[i];
+    if (o.isPedestrian) {
+      const pox = o.x + o.vx * tFuture;
+      const poy = o.y + o.vy * tFuture;
+      const pdx = egoX - pox;
+      const pdy = egoY - poy;
+      if (pdx * pdx + pdy * pdy > 144) continue;
+      let qx = ex1 - pox;
+      let qy = ey1 - poy;
+      let minD2 = qx * qx + qy * qy;
+      qx = ex2 - pox;
+      qy = ey2 - poy;
+      const cand2 = qx * qx + qy * qy;
+      if (cand2 < minD2) minD2 = cand2;
+      const dMin = Math.sqrt(minD2) - (egoRad + o.circleRadius);
+      const timeWeight = Math.max(0.55, 1.35 - 0.22 * tFuture);
+      const speedWeight = 1.0 + 0.18 * Math.abs(egoV);
+      if (dMin < 0.45) {
+        const pen = (5400 + (0.45 - dMin) * 2600) * timeWeight * speedWeight;
+        totalCost += pen;
+        hardCollision = true;
+        dynamicRisk += pen;
+        continue;
+      }
+      const softThresh = 1.35 * safetyScale;
+      if (dMin < softThresh) {
+        const p = softThresh - dMin;
+        const pen = 560 * p * p * o.priorityMul;
+        totalCost += pen;
+        dynamicRisk += pen;
+      }
+      const pAlong = pdx * o.cos + pdy * o.sin;
+      const pLat = -pdx * o.sin + pdy * o.cos;
+      const pLAxis = (pAlong >= 0 ? o.lFront : o.lBack) * safetyScale;
+      const pWAxis = o.wLat * safetyScale;
+      const pnx = pAlong / (pLAxis > 0.7 ? pLAxis : 0.7);
+      const pny = pLat / (pWAxis > 0.7 ? pWAxis : 0.7);
+      const pr2 = pnx * pnx + pny * pny;
+      if (pr2 < 6.0) {
+        const risk = 85.0 * o.priorityMul * (0.65 + 0.1 * (egoV > 0 ? egoV : 0)) * Math.exp(-1.1 * pr2);
+        totalCost += risk;
+        dynamicRisk += risk;
+      }
+      continue;
+    }
+
     let damp = o.isPhantom ? (tFuture < 1.55 ? tFuture : 1.55) : o.isStalled ? 0 : tFuture;
     if (o.isOncomingIntruder && egoV < 2.4 && tFuture > 1.05) {
       const vFrac = clamp(Math.max(0, egoV) / 2.4, 0, 1);

@@ -20,6 +20,9 @@ export const RULE_GEOMETRY = Object.freeze({
   stationaryBlockSec: 1.2,
   stationarySpeedThresh: 0.25,
   stationaryMoveThresh: 0.35,
+  pedRadius: 0.32,
+  pedCrosswalkBuffer: 2.6,
+  pedYieldMaxDecel: 2.6,
 });
 
 export const DRIVER_PRESETS = Object.freeze({

@@ -39,6 +39,48 @@ export class TrafficLightManager {
     return { ew, ns, phaseSec };
   }
 
+  getPedLightState(light, walkAxis, roadLength, simTime) {
+    if (!this.enabled || !light) return 'unsignalized';
+    const raw = (simTime + (light.phaseOffset || 0)) % SIGNAL_CYCLE_SEC;
+    const phaseSec = raw < 0 ? raw + SIGNAL_CYCLE_SEC : raw;
+    let localT = -1;
+    if (walkAxis === 'ew') {
+      localT = phaseSec < 9.0 ? phaseSec : -1;
+    } else if (walkAxis === 'ns') {
+      localT = phaseSec >= 9.0 ? phaseSec - 9.0 : -1;
+    } else {
+      return 'dont_walk';
+    }
+    if (localT < 0) return 'dont_walk';
+    const clearSec = (roadLength || 11.4) / 2.1 + 0.45;
+    const walkEnd = Math.max(1.8, Math.min(4.2, 9.0 - clearSec));
+    if (localT < walkEnd) return 'walk';
+    if (localT < 7.3) return 'clear';
+    return 'dont_walk';
+  }
+
+  getCrosswalkPedSignal(crosswalk, simTime) {
+    if (!this.enabled || !crosswalk) return 'unsignalized';
+    let light = null;
+    if (crosswalk.lightIdx >= 0 && crosswalk.lightIdx < this.lights.length) {
+      const cand = this.lights[crosswalk.lightIdx];
+      if (Math.hypot(cand.x - crosswalk.junctionX, cand.y - crosswalk.junctionY) <= 3.5) {
+        light = cand;
+      }
+    }
+    if (!light) {
+      for (let i = 0; i < this.lights.length; i++) {
+        const cand = this.lights[i];
+        if (Math.hypot(cand.x - crosswalk.junctionX, cand.y - crosswalk.junctionY) <= 3.5) {
+          light = cand;
+          break;
+        }
+      }
+    }
+    if (!light) return 'unsignalized';
+    return this.getPedLightState(light, crosswalk.walkAxis, crosswalk.roadLength || crosswalk.length, simTime);
+  }
+
   getActiveStopLinesForAgent(vehicle, simTime) {
     if (!this.enabled || this.lights.length === 0) return [];
     const active = [];

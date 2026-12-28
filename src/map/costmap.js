@@ -45,6 +45,7 @@ export class CostMap {
       this.islands = d.islands || [];
       this.roundabouts = d.roundabouts || [];
       this.junctions = d.junctions || [];
+      this.crosswalks = d.crosswalks || [];
 
       this.occlusionSegments = d.occlusionSegments || [];
       this.buildingBodies = d.buildingBodies || [];
@@ -84,6 +85,7 @@ export class CostMap {
     this.islands = scenario.islands || [];
     this.roundabouts = scenario.roundabouts || [];
     this.junctions = scenario.junctions || [];
+    this.crosswalks = scenario.crosswalks || [];
 
     this.occlusionSegments = [];
     this.buildingBodies = [];
@@ -119,6 +121,7 @@ export class CostMap {
       islands: this.islands,
       roundabouts: this.roundabouts,
       junctions: this.junctions,
+      crosswalks: this.crosswalks,
       occlusionSegments: this.occlusionSegments,
       buildingBodies: this.buildingBodies,
       buildingPolygons: this.buildingPolygons,

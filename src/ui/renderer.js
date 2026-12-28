@@ -26,6 +26,7 @@ export class SimulationRenderer {
       mppi: true,
       allPlans: true,
       trail: true,
+      pedestrians: true,
     };
     this.bgCanvas = null;
     this.cachedScenarioId = null;
@@ -210,7 +211,18 @@ export class SimulationRenderer {
       ctx.stroke();
     }
 
-    const { roadPolygons, openZones, lanes, buildings } = world.scenario;
+    const { roadPolygons, sidewalkPolygons, openZones, lanes, buildings, crosswalks } = world.scenario;
+
+    // 0. Sidewalk concrete aprons (drawn under roads & buildings to carve clean 3.2m walkways)
+    if (sidewalkPolygons && sidewalkPolygons.length > 0) {
+      ctx.fillStyle = '#263447';
+      ctx.strokeStyle = '#3b4b63';
+      ctx.lineWidth = 0.35;
+      for (let i = 0; i < sidewalkPolygons.length; i++) {
+        this.fillPolygon(ctx, sidewalkPolygons[i]);
+        ctx.stroke();
+      }
+    }
 
     // 1. Curbs / outer road borders
     ctx.fillStyle = '#334155';
@@ -395,7 +407,26 @@ export class SimulationRenderer {
       }
     }
 
-    // 3b. Crosswalk zebra stripes & white stop lines at signalized intersections
+    // 3b. Crosswalk zebra stripes (from structured crosswalks when available) & white stop lines
+    const hasStructuredCrosswalks = Boolean(crosswalks && crosswalks.length > 0);
+    if (hasStructuredCrosswalks) {
+      for (let i = 0; i < crosswalks.length; i++) {
+        const cw = crosswalks[i];
+        const stripeHalf = (cw.width || 2.2) * 0.5 - 0.18;
+        ctx.strokeStyle = cw.signalized ? 'rgba(226, 232, 240, 0.52)' : 'rgba(226, 232, 240, 0.38)';
+        ctx.lineWidth = 0.52;
+        const span = cw.roadHalfWidth - 0.55;
+        for (let off = -span; off <= span + 1e-3; off += 1.35) {
+          const sx = cw.cx + cw.ux * off;
+          const sy = cw.cy + cw.uy * off;
+          ctx.beginPath();
+          ctx.moveTo(sx - cw.nx * stripeHalf, sy - cw.ny * stripeHalf);
+          ctx.lineTo(sx + cw.nx * stripeHalf, sy + cw.ny * stripeHalf);
+          ctx.stroke();
+        }
+      }
+    }
+
     const lights = world.scenario.trafficLights || [];
     for (let i = 0; i < lights.length; i++) {
       const light = lights[i];
@@ -412,16 +443,18 @@ export class SimulationRenderer {
         ctx.lineTo(app.x + rx * (hw - 0.2), app.y + ry * (hw - 0.2));
         ctx.stroke();
 
-        // Subtle zebra stripes just ahead of the stop line
-        ctx.strokeStyle = 'rgba(226, 232, 240, 0.32)';
-        ctx.lineWidth = 0.55;
-        const zx = app.x + app.nx * 1.1;
-        const zy = app.y + app.ny * 1.1;
-        for (let off = -hw + 0.8; off <= hw - 0.6; off += 1.45) {
-          ctx.beginPath();
-          ctx.moveTo(zx + rx * off - app.nx * 0.5, zy + ry * off - app.ny * 0.5);
-          ctx.lineTo(zx + rx * off + app.nx * 0.5, zy + ry * off + app.ny * 0.5);
-          ctx.stroke();
+        // Legacy zebra stripes for non-city scenarios without structured crosswalks
+        if (!hasStructuredCrosswalks) {
+          ctx.strokeStyle = 'rgba(226, 232, 240, 0.32)';
+          ctx.lineWidth = 0.55;
+          const zx = app.x + app.nx * 1.1;
+          const zy = app.y + app.ny * 1.1;
+          for (let off = -hw + 0.8; off <= hw - 0.6; off += 1.45) {
+            ctx.beginPath();
+            ctx.moveTo(zx + rx * off - app.nx * 0.5, zy + ry * off - app.ny * 0.5);
+            ctx.lineTo(zx + rx * off + app.nx * 0.5, zy + ry * off + app.ny * 0.5);
+            ctx.stroke();
+          }
         }
       }
     }
@@ -531,6 +564,9 @@ export class SimulationRenderer {
     // 4b. Live Traffic Lights & glowing stop-line status bars
     if (world.trafficLights && world.trafficLights.enabled) {
       this.drawTrafficLights(ctx, world.trafficLights, world.simTime);
+      if (world.scenario.crosswalks && world.scenario.crosswalks.length > 0) {
+        this.drawPedSignals(ctx, world.scenario.crosswalks, world.trafficLights, world.simTime, vb);
+      }
     }
 
     // 5. Optional historical trail of inspected agent
@@ -560,7 +596,7 @@ export class SimulationRenderer {
       ctx.restore();
     }
 
-    // 9. Vehicles: Stalled -> Background Agents -> Ego (always crisp on top)
+    // 9. Vehicles & Pedestrians: Stalled -> Background Agents -> Pedestrians -> Ego (always crisp on top)
     for (let i = 0; i < world.stalledCars.length; i++) {
       this.drawVehicle(ctx, world.stalledCars[i], world.simTime, true, 1.0, fastMode);
     }
@@ -573,6 +609,9 @@ export class SimulationRenderer {
       const isSelf = v.id === inspected.vehicle.id;
       const alpha = !this.layers.perception || isSelf || visIds.has(v.id) ? 1.0 : 0.46;
       this.drawVehicle(ctx, v, world.simTime, false, alpha, fastMode);
+    }
+    if (this.layers.pedestrians && world.pedestrians && world.pedestrians.length > 0) {
+      this.drawPedestrians(ctx, world.pedestrians, inspected.lastPerception.visiblePedIds, vb);
     }
     const egoAlpha = !this.layers.perception || inspected.isEgo || visIds.has('ego') ? 1.0 : 0.55;
     this.drawVehicle(ctx, world.ego, world.simTime, false, egoAlpha, fastMode);
@@ -875,6 +914,66 @@ export class SimulationRenderer {
         ctx.lineTo(best[i][0], best[i][1]);
       }
       ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  drawPedSignals(ctx, crosswalks, trafficLights, simTime, vb) {
+    const blinkOn = Math.floor(simTime * 3.5) % 2 === 0;
+    for (let i = 0; i < crosswalks.length; i++) {
+      const cw = crosswalks[i];
+      if (cw.cx < vb.minX - 16 || cw.cx > vb.maxX + 16 || cw.cy < vb.minY - 16 || cw.cy > vb.maxY + 16) continue;
+      const sig = trafficLights.getCrosswalkPedSignal(cw, simTime);
+      if (sig === 'unsignalized') continue;
+      const hex = sig === 'walk' ? '#22c55e' : sig === 'clear' ? (blinkOn ? '#f97316' : '#7c2d12') : '#ef4444';
+      ctx.fillStyle = hex;
+      for (const end of [cw.waitA, cw.waitB]) {
+        const px = end.x + cw.nx * (cw.width * 0.5 + 0.55);
+        const py = end.y + cw.ny * (cw.width * 0.5 + 0.55);
+        ctx.beginPath();
+        ctx.arc(px, py, 0.46, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  drawPedestrians(ctx, pedestrians, visiblePedIds, vb) {
+    const showVis = this.layers.perception && visiblePedIds;
+    for (let i = 0; i < pedestrians.length; i++) {
+      const p = pedestrians[i];
+      if (p.x < vb.minX || p.x > vb.maxX || p.y < vb.minY || p.y > vb.maxY) continue;
+      const seen = !showVis || visiblePedIds.has(p.id);
+      const r = 0.48;
+      ctx.save();
+      ctx.globalAlpha = seen ? 1.0 : 0.4;
+      ctx.translate(p.x, p.y);
+
+      if (p.state === 2 && seen) {
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.65)';
+        ctx.lineWidth = 0.16;
+        ctx.beginPath();
+        ctx.arc(0, 0, r + 0.36, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      ctx.fillStyle = 'rgba(2, 6, 23, 0.45)';
+      ctx.beginPath();
+      ctx.arc(0.12, 0.14, r, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = p.color || '#f472b6';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 0.14;
+      ctx.beginPath();
+      ctx.arc(0, 0, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      const th = p.theta !== undefined ? p.theta : Math.atan2(p.vy || 0, p.vx || 0);
+      ctx.fillStyle = '#f8fafc';
+      ctx.beginPath();
+      ctx.arc(Math.cos(th) * r * 0.42, Math.sin(th) * r * 0.42, 0.16, 0, Math.PI * 2);
+      ctx.fill();
       ctx.restore();
     }
   }

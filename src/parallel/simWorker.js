@@ -18,6 +18,8 @@ import {
   TRAJ_STRIDE,
   STALL_STRIDE,
   MAX_STALLED,
+  PED_STRIDE,
+  MAX_PEDESTRIANS,
   FLAG_EGO,
   FLAG_WAITING_RED,
   FLAG_WRONG_WAY,
@@ -28,6 +30,7 @@ import {
   createDynamicBuffers,
   writeVehicleToBuf,
   readVehicleFromBuf,
+  readPedestrianFromBuf,
 } from './protocol.js';
 
 const idStrCache = ['ego'];
@@ -48,10 +51,13 @@ let trafficLights = null;
 let flowFields = new Map();
 let buffers = null;
 let spatialGrid = null;
+let pedSpatialGrid = null;
 let vehicleProxies = [];
 let stalledProxies = [];
+let pedProxies = [];
 const activeVehList = [];
 const activeStallList = [];
+const activePedList = [];
 const ownedAgents = new Map();
 let sortedOwned = [];
 
@@ -67,6 +73,10 @@ function allocProxies(count) {
   stalledProxies = new Array(MAX_STALLED);
   for (let i = 0; i < MAX_STALLED; i++) {
     stalledProxies[i] = new Vehicle({ id: `stall-${i}`, isStalled: true, maxTrail: 1 });
+  }
+  pedProxies = new Array(MAX_PEDESTRIANS);
+  for (let i = 0; i < MAX_PEDESTRIANS; i++) {
+    pedProxies[i] = { id: 'ped-0', idNum: 0, x: 0, y: 0, vx: 0, vy: 0, radius: 0.32, state: 0, activeCrosswalkId: -1 };
   }
 }
 
@@ -124,6 +134,7 @@ function handleInit(msg, reply) {
   sortedOwned = [];
   buffers = useShared ? msg.buffers : createDynamicBuffers(maxAgents, false);
   spatialGrid = new SpatialGrid(costmap.worldWidth, costmap.worldHeight, 16, maxAgents);
+  pedSpatialGrid = new SpatialGrid(costmap.worldWidth, costmap.worldHeight, 16, MAX_PEDESTRIANS);
   allocProxies(maxAgents);
   reply({ type: 'initDone', workerId });
 }
@@ -421,6 +432,7 @@ function handleStep(msg, reply) {
 
   const highWater = msg.vehicleCount;
   const stalledCount = msg.stalledCount;
+  const pedCount = msg.pedCount || 0;
   const simTime = msg.simTime;
   const dt = msg.dt;
   const planDt = msg.planDt;
@@ -436,12 +448,16 @@ function handleStep(msg, reply) {
     if (stalledCount > 0 && msg.stalled) {
       buffers.stalled.set(msg.stalled);
     }
+    if (pedCount > 0 && msg.inPed) {
+      buffers.inPed.set(msg.inPed);
+    }
   }
 
   const inVeh = buffers.inVeh;
   const outVeh = buffers.outVeh;
   const idNums = buffers.idNums;
   const stalledBuf = buffers.stalled;
+  const inPedBuf = buffers.inPed;
   const resBuf = buffers.res;
   const trajBuf = buffers.traj;
   const trajLenBuf = buffers.trajLen;
@@ -474,13 +490,27 @@ function handleStep(msg, reply) {
     activeStallList.push(sp);
   }
 
+  activePedList.length = 0;
+  for (let i = 0; i < pedCount; i++) {
+    const pp = pedProxies[i];
+    readPedestrianFromBuf(inPedBuf, i, pp);
+    activePedList.push(pp);
+  }
+
   spatialGrid.rebuild(activeVehList, activeVehList.length);
+  pedSpatialGrid.rebuild(activePedList, activePedList.length);
 
   let planCount = 0;
   let planMsSum = 0;
   let inspectedOverlay = null;
 
-  const shieldOpts = { trafficLights, simTime };
+  const shieldOpts = {
+    trafficLights,
+    simTime,
+    costmap,
+    pedestrians: activePedList,
+    pedSpatialGrid,
+  };
   for (let i = 0; i < sortedOwned.length; i++) {
     const entry = sortedOwned[i];
     const slotIdx = entry.slotIdx;
@@ -497,6 +527,8 @@ function handleStep(msg, reply) {
         exportSamples: slotIdx === inspectedSlot,
         trafficLights,
         spatialGrid,
+        pedestrians: activePedList,
+        pedSpatialGrid,
       });
       plannedThisStep = true;
       borrowedLane = Boolean(pRes.borrowedLane);
@@ -545,9 +577,11 @@ function handleStep(msg, reply) {
         lastPerception: {
           eye: lp.eye,
           polygon: lp.polygon,
+          pedestrians: lp.pedestrians || [],
           phantoms: lp.phantoms,
           allObstacles: lp.allObstacles,
           visibleIds: Array.from(lp.visibleIds),
+          visiblePedIds: Array.from(lp.visiblePedIds || []),
         },
       };
     }

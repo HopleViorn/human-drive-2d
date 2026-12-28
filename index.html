@@ -32,10 +32,12 @@
           <span class="chip">观察 <b id="telTarget">主车</b></span>
           <span class="chip">引擎 <b id="telEngine">init</b></span>
           <span class="chip">车数 <b id="telAgents">22</b></span>
+          <span class="chip">行人 <b id="telPeds">0</b></span>
           <span class="chip">车速 <b id="telSpeed">0.0</b> m/s</span>
           <span class="chip">前轮 <b id="telSteer">0.0°</b></span>
           <span class="chip">单车 <b id="telPlanMs">0.0</b> ms</span>
           <span class="chip">碰撞(主/全) <b id="telCollisions">0/0</b></span>
+          <span class="chip">撞人 <b id="telPedCol">0</b></span>
           <span class="chip">逆行率 <b id="telWrongWay">0.0%</b></span>
           <span class="chip">红灯停 <b id="telRedStops">0</b></span>
           <span class="chip">行程 <b id="telGoals">0</b></span>
@@ -81,12 +83,20 @@
             </div>
             <input type="range" id="agentCountSlider" min="1" max="250" step="1" value="22" />
           </div>
+          <div class="slider-item">
+            <div class="slider-head">
+              <span>守规矩行人数量</span>
+              <b id="pedCountVal">28</b>
+            </div>
+            <input type="range" id="pedCountSlider" min="0" max="120" step="1" value="28" />
+          </div>
           <div class="legend-row">
             <span><i style="background:#0ea5e9"></i>主车</span>
             <span><i style="background:#60a5fa"></i>老司机</span>
             <span><i style="background:#34d399"></i>谨慎派</span>
             <span><i style="background:#fb923c"></i>激进派</span>
             <span><i style="background:#d97706"></i>故障车</span>
+            <span><i style="background:#f472b6"></i>行人</span>
           </div>
         </div>
 
@@ -109,6 +119,7 @@
             <label class="toggle"><input type="checkbox" data-layer="perception" checked /> <span>视野与盲区幽灵</span></label>
             <label class="toggle"><input type="checkbox" data-layer="flowField" /> <span>2D 导航流场</span></label>
             <label class="toggle"><input type="checkbox" data-layer="trail" checked /> <span>历史轨迹</span></label>
+            <label class="toggle"><input type="checkbox" data-layer="pedestrians" checked /> <span>行人显示</span></label>
             <label class="toggle"><input type="checkbox" id="chkTrafficLights" checked /> <span>路口红绿灯</span></label>
           </div>
         </div>

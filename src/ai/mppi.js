@@ -346,7 +346,12 @@ export class MPPIPlanner {
             const dy = oy - s.y;
             const along = dx * cosT + dy * sinT;
             const lat = -dx * sinT + dy * cosT;
-            if (o.isSameDir) {
+            if (o.isPedestrian) {
+              if (along > 0.3 && along < 18.0 && Math.abs(lat) < 2.2) {
+                const vPedSafe = Math.max(0, (along - 3.6) / 1.15);
+                if (vPedSafe < vRef) vRef = vPedSafe;
+              }
+            } else if (o.isSameDir) {
               if (along > 0.5 && along < 24.0 && Math.abs(lat) < 2.02) {
                 if (headingToDiffLane && along > 5.0) continue;
                 const vLeadSafe = Math.max(0, o.v + (along - 4.4 - 2.6) / 1.25);
@@ -940,9 +945,10 @@ export class MPPIPlanner {
     const turnGuide = opts.turnGuide || null;
     const ruleCtx = opts.ruleCtx || null;
     const laneDirective = opts.laneDirective || null;
+    const perceivedPedestrians = opts.perceivedPedestrians || null;
 
     this.shiftWarmStart(planDt);
-    const preparedObs = preparePredictedObstacles(allObstacles, patienceRelief, ego, costmap, ruleCtx);
+    const preparedObs = preparePredictedObstacles(allObstacles, patienceRelief, ego, costmap, ruleCtx, perceivedPedestrians);
     this.seedStructuredCandidates(
       ego,
       flowField,
@@ -1123,7 +1129,8 @@ export class MPPIPlanner {
       ruleCtx.hasYieldStop &&
       (ego.v < driverParams.targetSpeed * 0.72 || this.uAccel[0] < -0.5)
     ) {
-      if (ruleCtx.yieldReason === 'oncoming_intruder') mode = '对向礼让';
+      if (ruleCtx.yieldReason === 'pedestrian_yield') mode = '礼让行人';
+      else if (ruleCtx.yieldReason === 'oncoming_intruder') mode = '对向礼让';
       else if (ruleCtx.yieldReason === 'borrow_wait') mode = '借道等待';
       else if (ruleCtx.yieldReason === 'roundabout') mode = '环岛让行';
       else if (ruleCtx.yieldReason === 'left_turn') mode = '转弯让直';

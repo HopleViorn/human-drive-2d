@@ -1,4 +1,5 @@
 import { rectanglePolygon } from '../core/math.js';
+import { buildGridPedestrianMap, buildUrbanGridPedestrianMap } from './pedestrianMap.js';
 
 export const WORLD_WIDTH = 120;
 export const WORLD_HEIGHT = 80;
@@ -171,7 +172,7 @@ function generateLaneSpawns(lanes, stalledCars = [], egoStart = null, spacing = 
 }
 
 function makeSignal(cx, cy, ewHalfRoad, nsHalfRoad, ewLanesPerDir, nsLanesPerDir, phaseOffset = 0, label = '') {
-  const stopBack = 1.8;
+  const stopBack = 3.2;
   return {
     x: cx,
     y: cy,
@@ -392,6 +393,22 @@ function buildUrbanGridScenario() {
     makeSignal(246, 204, H_SIDE_W * 0.5, V_MAIN_W * 0.5, 1, 2, 4.0, '南东二街口'),
   ];
 
+  // Align hub (246,120) WB & SB stop lines upstream of crosswalks shifted outside the diagonal mouth
+  {
+    const hub = trafficLights[1];
+    const diagOff = DW * 0.5 + 1.65;
+    const nwDiagX = 246 + diagDy * diagOff;
+    const nwDiagY = 120 - diagDx * diagOff;
+    const seDiagX = 246 - diagDy * diagOff;
+    const seDiagY = 120 + diagDx * diagOff;
+    const v2EastSw = 246 + V_MAIN_W * 0.5 + 1.65;
+    const h1NorthSw = 120 - H_MAIN_W * 0.5 - 1.65;
+    const diagNwMeetV2Y = nwDiagY + ((v2EastSw - nwDiagX) / diagDx) * diagDy;
+    const diagSeMeetH1X = seDiagX + ((h1NorthSw - seDiagY) / diagDy) * diagDx;
+    hub.approaches[1].x = Math.max(hub.approaches[1].x, diagSeMeetH1X + 1.55); // Westbound
+    hub.approaches[2].y = Math.min(hub.approaches[2].y, diagNwMeetV2Y - 1.55); // Southbound
+  }
+
   // Split lane metadata strictly between intersections & outside the roundabout (soft cost ONLY, never rails!)
   const lanes = [
     // H0 (y = 36, 2-lane)
@@ -442,16 +459,16 @@ function buildUrbanGridScenario() {
     [
       [55, 45],
       [134, 45],
-      [137, 97],
-      [124, 109],
+      [136.5, 95.5],
+      [122.5, 109],
       [55, 109],
     ],
     [
       [152, 45],
       [235, 45],
       [235, 109],
-      [172, 109],
-      [155, 96],
+      [173.5, 109],
+      [156, 95],
     ],
     // Triangular blocks flanking diagonal bypass
     [
@@ -467,17 +484,17 @@ function buildUrbanGridScenario() {
     // Inner row M-S
     [
       [55, 131],
-      [124, 131],
-      [140, 144],
+      [122.5, 131],
+      [139, 145.5],
       [144, 195],
       [55, 195],
     ],
     [
-      [172, 131],
+      [173.5, 131],
       [235, 131],
       [235, 195],
       [162, 195],
-      [158, 144],
+      [159, 145.5],
     ],
     rectPolyFromBounds(257, 131, 309, 195),
     // Outer north strip (y: 3 .. 27)
@@ -627,16 +644,35 @@ function buildUrbanGridScenario() {
   const egoStart = { x: 14, y: 125.7, theta: 0 };
   const goal = { x: 251.7, y: 78.0, radius: 5.5 };
 
+  const pedMap = buildUrbanGridPedestrianMap({
+    worldWidth: W,
+    worldHeight: H,
+    hYs: [36, 120, 204],
+    hWidths: [H_SIDE_W, H_MAIN_W, H_SIDE_W],
+    v1X,
+    vXs: [46, 148, 246, 318],
+    vWidths: [V_SIDE_W, V_SIDE_W, V_MAIN_W, V_SIDE_W],
+    roundabout: { x: rbX, y: rbY, outerRadius: rbOuterR },
+    diagonal: { x1: 246, y1: 120, x2: 318, y2: 36, width: DW },
+    trafficLights,
+    junctions,
+  });
+
   return {
     id: 'urban_grid',
     name: '城市互联路网',
     shortName: '城市路网',
-    description: '360×240m 真实比例尺城市路网：5 处主干道绿波红绿灯 + 双向四车道主干道（允许同向变道与并排排队）+ 中心逆时针双车道标准环岛（含实体中心岛）。全车共享统一非轨道算法栈。',
+    description: '360×240m 真实比例尺城市路网：5 处主干道绿波红绿灯 + 双向四车道主干道（允许同向变道与并排排队）+ 中心逆时针双车道标准环岛（含实体中心岛）+ 人行道与斑马线守规矩行人。',
     worldWidth: W,
     worldHeight: H,
     cellSize: CELL_SIZE,
     defaultAgentCount: 22,
     maxAgentCount: 200,
+    defaultPedestrianCount: 28,
+    maxPedestrianCount: 120,
+    sidewalkPolygons: pedMap.sidewalkPolygons,
+    sidewalkGraph: pedMap.sidewalkGraph,
+    crosswalks: pedMap.crosswalks,
     roadPolygons,
     openZones,
     islands,
@@ -884,16 +920,32 @@ export function buildParametricCityScenario(opts = {}) {
     }
   }
 
+  const pedMap = buildGridPedestrianMap({
+    worldWidth: W,
+    worldHeight: H,
+    xs,
+    ys,
+    vWidths,
+    hWidths,
+    trafficLights,
+    junctions,
+  });
+
   return {
     id,
     name,
     shortName,
-    description: `${W}×${H}m 参数化网格城市（${cols}×${rows} 路口、${trafficLights.length} 处红绿灯、${entryPortals.length} 入口/${exitPortals.length} 出口）：支持 200+ 辆全栈统一算法车并行运行，并可按行列数扩展至更大规模。`,
+    description: `${W}×${H}m 参数化网格城市（${cols}×${rows} 路口、${trafficLights.length} 处红绿灯、${entryPortals.length} 入口/${exitPortals.length} 出口）：支持 200+ 辆全栈统一算法车与守规矩行人并行运行。`,
     worldWidth: W,
     worldHeight: H,
     cellSize,
     defaultAgentCount,
     maxAgentCount,
+    defaultPedestrianCount: opts.defaultPedestrianCount !== undefined ? opts.defaultPedestrianCount : 80,
+    maxPedestrianCount: opts.maxPedestrianCount !== undefined ? opts.maxPedestrianCount : 250,
+    sidewalkPolygons: pedMap.sidewalkPolygons,
+    sidewalkGraph: pedMap.sidewalkGraph,
+    crosswalks: pedMap.crosswalks,
     roadPolygons,
     openZones,
     islands: [],
@@ -1249,21 +1301,34 @@ export const SCENARIO_LIST = [
 ];
 
 export function createScenario(id = 'five_way') {
+  let s;
   switch (id) {
     case 'urban_grid':
-      return buildUrbanGridScenario();
+      s = buildUrbanGridScenario();
+      break;
     case 'mega_city':
-      return buildParametricCityScenario();
+      s = buildParametricCityScenario();
+      break;
     case 'stalled_overtake':
-      return buildStalledOvertakeScenario();
+      s = buildStalledOvertakeScenario();
+      break;
     case 'blind_intersection':
-      return buildBlindIntersectionScenario();
+      s = buildBlindIntersectionScenario();
+      break;
     case 'plaza_chaos':
-      return buildPlazaChaosScenario();
+      s = buildPlazaChaosScenario();
+      break;
     case 'five_way':
     default:
-      return buildFiveWayScenario();
+      s = buildFiveWayScenario();
+      break;
   }
+  if (s.defaultPedestrianCount === undefined) s.defaultPedestrianCount = 0;
+  if (s.maxPedestrianCount === undefined) s.maxPedestrianCount = 0;
+  if (!s.crosswalks) s.crosswalks = [];
+  if (!s.sidewalkPolygons) s.sidewalkPolygons = [];
+  if (s.sidewalkGraph === undefined) s.sidewalkGraph = null;
+  return s;
 }
 
 export function getScenarioMeta() {

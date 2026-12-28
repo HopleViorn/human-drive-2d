@@ -1,6 +1,7 @@
 import { clamp } from '../core/math.js';
 import { RULE_GEOMETRY } from '../core/presets.js';
 import { getLaneCenterOffset } from '../map/costmap.js';
+import { PED_STATE_WAIT, PED_STATE_CROSSING } from '../parallel/protocol.js';
 import {
   isPointInJunctionBox,
   classifyVehicleAtJunction,
@@ -280,6 +281,7 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
     turnType: turnGuide ? turnGuide.turnType : null,
     hasCrossingConflict: false,
     boxBlockedYield: false,
+    pedestrianYield: false,
     slowLeadInLane: laneDirective ? Boolean(laneDirective.slowLeadInLane) : false,
     adjLaneUnsafe: false,
     allowSameDirLaneChange,
@@ -340,6 +342,7 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
   }
 
   const list = perceivedVehicles || [];
+  const perceivedPeds = opts.perceivedPedestrians || [];
   const statSpeed = RULE_GEOMETRY.stationarySpeedThresh;
   const statDur = RULE_GEOMETRY.stationaryBlockSec;
 
@@ -394,6 +397,146 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
         ctx.yieldForOncomingIntruder = true;
         setObsPriority(o.id, 1.50, 1.5, 'oncoming_intruder');
         registerHardStop(Math.max(0, along - (8.0 + o.v * 1.1)), 3.2, 520.0, 'oncoming_intruder', fx, fy, null);
+      }
+    }
+  }
+
+  // 1B. Pedestrian crosswalk & roadway yielding (pure sidewalk walkers strictly excluded)
+  if (ruleWeight >= 0.35 && perceivedPeds.length > 0) {
+    const cwList = costmap && costmap.crosswalks ? costmap.crosswalks : null;
+    const pedBuf = RULE_GEOMETRY.pedCrosswalkBuffer + 1.2;
+    const pedMaxDecel = RULE_GEOMETRY.pedYieldMaxDecel;
+    let pedEgoGuideS = 0;
+    if (turnGuide && turnGuide.points && turnGuide.points.length > 1) {
+      const g0 = turnGuide.points[0];
+      const ep = (ego.x - g0.x) * g0.tx + (ego.y - g0.y) * g0.ty;
+      queryTurnGuide(turnGuide, ego.x, ego.y, egoGuideQ);
+      pedEgoGuideS = ep < 0 ? ep : egoGuideQ.s;
+    }
+
+    for (let i = 0; i < perceivedPeds.length; i++) {
+      const p = perceivedPeds[i];
+      const dx = p.x - ego.x;
+      const dy = p.y - ego.y;
+      if (dx * dx + dy * dy > 36 * 36) continue;
+
+      const onRoadway = Boolean(costmap && costmap.isWalkableWorld(p.x, p.y));
+      const pState = p.pedState !== undefined ? p.pedState : 0;
+      const isCrossing = pState === PED_STATE_CROSSING;
+      let isUnsigWait = false;
+      if (pState === PED_STATE_WAIT && cwList && p.crosswalkId >= 0 && p.crosswalkId < cwList.length) {
+        const cw = cwList[p.crosswalkId];
+        const sig = trafficLights ? trafficLights.getCrosswalkPedSignal(cw, simTime) : 'unsignalized';
+        if (sig === 'unsignalized' && !egoInConflictBox && ruleWaitSec < 2.2) {
+          let cwBlockedByVeh = false;
+          for (let j = 0; j < list.length; j++) {
+            const ov = list[j];
+            if (ov.isPhantom) continue;
+            const odx = ov.x - cw.cx;
+            const ody = ov.y - cw.cy;
+            if (Math.abs(odx * cw.ux + ody * cw.uy) <= cw.roadHalfWidth + 1.2 &&
+                Math.abs(odx * cw.nx + ody * cw.ny) < cw.width * 0.5 + 2.25) {
+              cwBlockedByVeh = true;
+              break;
+            }
+          }
+          isUnsigWait = !cwBlockedByVeh;
+        }
+      }
+      if (!isCrossing && !onRoadway && !isUnsigWait) continue;
+
+      const pvx = p.vx || 0;
+      const pvy = p.vy || 0;
+
+      // Path A: vehicle has an active junction turnGuide (covers straight/left/right exit crosswalks)
+      let matchedGuide = false;
+      if (turnGuide && turnGuide.points && turnGuide.points.length > 1) {
+        const q0 = queryTurnGuide(turnGuide, p.x, p.y, obsGuideQ);
+        const s0Ahead = q0.s - pedEgoGuideS;
+        if (s0Ahead > 0.4 && s0Ahead < 26.0 && q0.dist < 8.0) {
+          let hit = false;
+          let hitSAhead = s0Ahead;
+          if (q0.dist < 2.35 && (isCrossing || onRoadway)) {
+            if (q0.dist > 2.0 && isCrossing) {
+              const qNext = queryTurnGuide(turnGuide, p.x + pvx * 0.6, p.y + pvy * 0.6, obsGuideQ);
+              if (qNext.dist <= q0.dist + 0.15) hit = true;
+            } else {
+              hit = true;
+            }
+          } else if (isUnsigWait && q0.dist < 4.5 && s0Ahead - 3.2 >= (ego.v * ego.v) / (2 * pedMaxDecel)) {
+            hit = true;
+          } else if (isCrossing || onRoadway) {
+            const qPrevDist = q0.dist;
+            for (let t = 0.6; t <= 2.4; t += 0.6) {
+              const qt = queryTurnGuide(turnGuide, p.x + pvx * t, p.y + pvy * t, obsGuideQ);
+              if (qt.s - pedEgoGuideS > 0.4 && qt.dist < 2.35 && qt.dist <= qPrevDist + 0.05) {
+                const candSAhead = qt.s - pedEgoGuideS;
+                const candStopDist = candSAhead - pedBuf;
+                const dBrake = (ego.v * ego.v) / (2 * 3.8);
+                const willClearBeforePed =
+                  ego.v > 1.8 && candStopDist < dBrake - 0.3 && (candSAhead + 3.2) / ego.v < t - 0.55;
+                if (!willClearBeforePed) {
+                  hit = true;
+                  hitSAhead = candSAhead;
+                  break;
+                }
+              }
+            }
+          }
+          if (hit) {
+            matchedGuide = true;
+            const stopDist = Math.max(0, hitSAhead - pedBuf);
+            const sPt = clamp(pedEgoGuideS + stopDist, 0, turnGuide.totalLen);
+            sampleTurnGuideAtS(turnGuide, sPt, predictedGuidePt);
+            ctx.pedestrianYield = true;
+            setObsPriority(p.id, 1.9, 0.8, 'pedestrian_yield');
+            registerHardStop(
+              stopDist,
+              2.2,
+              560.0,
+              'pedestrian_yield',
+              predictedGuidePt.tx,
+              predictedGuidePt.ty,
+              { x: predictedGuidePt.x, y: predictedGuidePt.y }
+            );
+            continue;
+          }
+        }
+      }
+
+      if (matchedGuide) continue;
+
+      // Path B: straight/corridor check
+      const along = dx * fx + dy * fy;
+      if (along <= 0.4 || along >= 30.0) continue;
+      const lat = -dx * fy + dy * fx;
+      const vLat = -pvx * fy + pvy * fx;
+      const absLat = Math.abs(lat);
+
+      // Already passed our half-road and moving away
+      if (absLat > 2.2 && lat * vLat > 0.15) continue;
+
+      const inCorridor = absLat < 2.25 && (isCrossing || onRoadway);
+      let enteringCorridor = false;
+      if (!inCorridor && (isCrossing || onRoadway) && absLat < 7.5 && lat * vLat < -0.1) {
+        const tEdge = (absLat - 2.15) / Math.abs(vLat);
+        if (tEdge >= 0 && tEdge <= 3.0) {
+          enteringCorridor = true;
+          const candStopDist = along - pedBuf;
+          const dBrake = (ego.v * ego.v) / (2 * 3.8);
+          if (ego.v > 1.8 && candStopDist < dBrake - 0.3 && (along + 3.2) / ego.v < tEdge - 0.55) {
+            enteringCorridor = false;
+          }
+        }
+      }
+      const unsigCurbYield =
+        isUnsigWait && absLat < 5.5 && along - 3.4 >= (ego.v * ego.v) / (2 * pedMaxDecel);
+
+      if (inCorridor || enteringCorridor || unsigCurbYield) {
+        const stopDist = Math.max(0, along - pedBuf);
+        ctx.pedestrianYield = true;
+        setObsPriority(p.id, 1.9, 0.8, 'pedestrian_yield');
+        registerHardStop(stopDist, 2.2, 560.0, 'pedestrian_yield', fx, fy, null);
       }
     }
   }
@@ -935,7 +1078,9 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
   }
 
   // Unified yieldSpeedNotLane: NEVER fights an active/committed lane change from LaneChangeManager!
-  if (laneDirective) {
+  if (ctx.pedestrianYield && ruleWeight >= 0.35) {
+    ctx.yieldSpeedNotLane = true;
+  } else if (laneDirective) {
     ctx.yieldSpeedNotLane = Boolean(laneDirective.holdLaneWeight > 0 && ruleWeight >= 0.45);
   } else {
     ctx.yieldSpeedNotLane = Boolean(

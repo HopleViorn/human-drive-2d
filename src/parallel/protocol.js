@@ -4,6 +4,12 @@ export const TRAJ_MAX_PTS = 10;
 export const TRAJ_STRIDE = TRAJ_MAX_PTS * 2;
 export const STALL_STRIDE = 8;
 export const MAX_STALLED = 64;
+export const PED_STRIDE = 8;
+export const MAX_PEDESTRIANS = 256;
+
+export const PED_STATE_SIDEWALK = 0;
+export const PED_STATE_WAIT = 1;
+export const PED_STATE_CROSSING = 2;
 
 export const FLAG_EGO = 1;
 export const FLAG_STALLED = 2;
@@ -27,6 +33,7 @@ export const MODE_NAMES = [
   '转弯让直',
   '防堵等待',
   '让速等待',
+  '礼让行人',
   'Hybrid A* 脱困',
 ];
 
@@ -63,6 +70,7 @@ export function createDynamicBuffers(maxAgents, useShared) {
     traj: makeBuf(Float32Array, cap * TRAJ_STRIDE, useShared),
     trajLen: makeBuf(Uint8Array, cap, useShared),
     stalled: makeBuf(Float32Array, MAX_STALLED * STALL_STRIDE, useShared),
+    inPed: makeBuf(Float32Array, MAX_PEDESTRIANS * PED_STRIDE, useShared),
   };
 }
 
@@ -116,4 +124,30 @@ export function readVehicleFromBuf(buf, slotIdx, outObj) {
   outObj.circleRadius = buf[o + 13];
   outObj.turnSignal = buf[o + 14];
   return buf[o + 15];
+}
+
+export function writePedestrianToBuf(buf, idx, ped) {
+  const o = idx * PED_STRIDE;
+  buf[o] = ped.x;
+  buf[o + 1] = ped.y;
+  buf[o + 2] = ped.vx;
+  buf[o + 3] = ped.vy;
+  buf[o + 4] = ped.radius;
+  buf[o + 5] = ped.state;
+  buf[o + 6] = ped.activeCrosswalkId;
+  buf[o + 7] = ped.idNum;
+}
+
+export function readPedestrianFromBuf(buf, idx, outObj) {
+  const o = idx * PED_STRIDE;
+  outObj.x = buf[o];
+  outObj.y = buf[o + 1];
+  outObj.vx = buf[o + 2];
+  outObj.vy = buf[o + 3];
+  outObj.radius = buf[o + 4];
+  outObj.state = buf[o + 5] | 0;
+  outObj.activeCrosswalkId = buf[o + 6] | 0;
+  outObj.idNum = buf[o + 7] | 0;
+  outObj.id = `ped-${outObj.idNum}`;
+  return outObj;
 }

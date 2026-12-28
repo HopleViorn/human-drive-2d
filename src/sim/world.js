@@ -1,9 +1,11 @@
-import { obbIntersect, twoCircleMinDist } from '../core/math.js';
+import { obbIntersect, obbCircleIntersect, twoCircleMinDist } from '../core/math.js';
 import { DRIVER_PRESETS } from '../core/presets.js';
 import { SpatialGrid } from '../core/spatialGrid.js';
 import { createScenario } from '../map/scenarios.js';
 import { CostMap } from '../map/costmap.js';
 import { getCachedFlowField } from '../map/flowfield.js';
+import { MAX_PEDESTRIANS } from '../parallel/protocol.js';
+import { PedestrianManager } from '../ped/pedestrianManager.js';
 import { Vehicle } from './vehicle.js';
 import { TrafficManager } from './traffic.js';
 import { TrafficLightManager } from './trafficLights.js';
@@ -17,6 +19,7 @@ export class SimulationWorld {
     this.seed = options.seed || 2026;
     this.scenarioId = options.scenarioId || 'five_way';
     this.requestedAgentCount = options.agentCount !== undefined ? options.agentCount : null;
+    this.requestedPedestrianCount = options.pedestrianCount !== undefined ? options.pedestrianCount : null;
 
     this.fixedDt = 1 / 60;
     this.planInterval = 4;
@@ -31,14 +34,14 @@ export class SimulationWorld {
     this.pairCooldowns = new Map();
     this._prevRedStopIds = new Set();
 
-    this.loadScenario(this.scenarioId, this.seed, this.requestedAgentCount);
+    this.loadScenario(this.scenarioId, this.seed, this.requestedAgentCount, this.requestedPedestrianCount);
   }
 
   computePlanInterval(totalAgents) {
     return totalAgents > 24 ? 5 : 4;
   }
 
-  loadScenario(scenarioId, seed = this.seed, agentCountOverride = null) {
+  loadScenario(scenarioId, seed = this.seed, agentCountOverride = null, pedCountOverride = null) {
     this.scenarioId = scenarioId;
     this.seed = seed;
     this.scenario = createScenario(scenarioId);
@@ -91,7 +94,11 @@ export class SimulationWorld {
     this.trafficManager = new TrafficManager(this.scenario, this.costmap, this.seed);
     this.trafficLights = new TrafficLightManager(this.scenario);
     this.spatialGrid = new SpatialGrid(this.costmap.worldWidth, this.costmap.worldHeight, 16, Math.max(64, desiredTotal + 32));
+    this.pedSpatialGrid = new SpatialGrid(this.costmap.worldWidth, this.costmap.worldHeight, 16, MAX_PEDESTRIANS);
     this._queryBuf = [];
+    this._pedQueryBuf = [];
+    this.pedestrianManager = new PedestrianManager(this.scenario, this.seed, pedCountOverride);
+    this.pedSpatialGrid.rebuild(this.pedestrianManager.pedestrians, this.pedestrianManager.pedestrians.length);
     this.trafficManager.seedInitial(this.egoController, this.stalledCars, desiredTotal - 1, this.planInterval);
     this.trafficManager.reassignPlanSlots(this.planInterval);
 
@@ -102,7 +109,11 @@ export class SimulationWorld {
       this.egoController.vehicle,
       this.getAllVehicles(),
       this.stalledCars,
-      this.egoController.driverParams
+      this.egoController.driverParams,
+      this.trafficLights,
+      this.spatialGrid,
+      this.pedestrianManager.pedestrians,
+      this.pedSpatialGrid
     );
 
     this.inspectedAgentId = 'ego';
@@ -127,6 +138,9 @@ export class SimulationWorld {
       movingFrames: 0,
       fleetWrongWayPct: 0,
       totalAgents: 1 + this.trafficManager.agents.length,
+      totalPedestrians: this.pedestrianManager.pedestrians.length,
+      pedestrianCollisions: 0,
+      pedCrossingsCompleted: 0,
       maxJerk: 0,
       planCount: 0,
       totalPlanMs: 0,
@@ -164,6 +178,17 @@ export class SimulationWorld {
   }
   get hybridPath() {
     return this.egoController.hybridPath;
+  }
+  get pedestrians() {
+    return this.pedestrianManager ? this.pedestrianManager.pedestrians : [];
+  }
+
+  setPedestrianCount(count) {
+    if (!this.pedestrianManager) return 0;
+    const n = this.pedestrianManager.setTargetCount(count);
+    this.pedSpatialGrid.rebuild(this.pedestrianManager.pedestrians, n);
+    this.stats.totalPedestrians = n;
+    return n;
   }
 
   getAllAgents() {
@@ -368,6 +393,28 @@ export class SimulationWorld {
         }
       }
     }
+
+    // 3. Vehicle (OBB) vs Pedestrian (circle) collision checks
+    const peds = this.pedestrianManager ? this.pedestrianManager.pedestrians : [];
+    if (peds.length > 0) {
+      for (let i = 0; i < allVehicles.length; i++) {
+        const v = allVehicles[i];
+        const nearPeds = this.pedSpatialGrid.queryRadius(v.x, v.y, 4.0, this._pedQueryBuf);
+        for (let j = 0; j < nearPeds.length; j++) {
+          const p = nearPeds[j];
+          const key = `${v.id}|${p.id}`;
+          if (this.pairCooldowns.has(key)) continue;
+          if (obbCircleIntersect(v, p.x, p.y, p.radius)) {
+            this.pairCooldowns.set(key, 1.2);
+            this.stats.pedestrianCollisions++;
+            if (v.isEgo && this.egoCooldown <= 0) {
+              this.stats.collisions++;
+              this.egoCooldown = 1.0;
+            }
+          }
+        }
+      }
+    }
   }
 
   step() {
@@ -382,7 +429,12 @@ export class SimulationWorld {
     const allAgents = this.getAllAgents();
     const allVehicles = allAgents.map((a) => a.vehicle);
     this.spatialGrid.rebuild(allVehicles);
+    this.pedestrianManager.step(dt, this.simTime, allVehicles, this.stalledCars, this.trafficLights, this.spatialGrid);
+    const allPeds = this.pedestrianManager.pedestrians;
+    this.pedSpatialGrid.rebuild(allPeds, allPeds.length);
     this.stats.totalAgents = allAgents.length;
+    this.stats.totalPedestrians = allPeds.length;
+    this.stats.pedCrossingsCompleted = this.pedestrianManager.crossingsCompleted;
 
     // 2. Check Ego goal arrival
     const distGoal = Math.hypot(
@@ -420,6 +472,8 @@ export class SimulationWorld {
         exportSamples: agent.vehicle.id === inspectedId,
         trafficLights: this.trafficLights,
         spatialGrid: this.spatialGrid,
+        pedestrians: allPeds,
+        pedSpatialGrid: this.pedSpatialGrid,
       });
 
       // Read-only telemetry tracking of per-agent red-light stops
@@ -451,7 +505,13 @@ export class SimulationWorld {
     this.stats.hybridTriggers = this.egoController.hybridTriggers;
 
     // 4. Step 60Hz kinematics + unified AEB safety shield for ALL agents
-    const shieldOpts = { trafficLights: this.trafficLights, simTime: this.simTime };
+    const shieldOpts = {
+      trafficLights: this.trafficLights,
+      simTime: this.simTime,
+      costmap: this.costmap,
+      pedestrians: allPeds,
+      pedSpatialGrid: this.pedSpatialGrid,
+    };
     for (let i = 0; i < allAgents.length; i++) {
       const wrongWay = allAgents[i].physicsStep(dt, this.costmap, allVehicles, this.stalledCars, this.spatialGrid, shieldOpts);
       if (Math.abs(allAgents[i].vehicle.v) > 1.0) {

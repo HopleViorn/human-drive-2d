@@ -1,7 +1,7 @@
 export function addSignalsToAllFourWayJunctions(scenario, opts = {}) {
   if (!scenario || !scenario.junctions) return scenario;
   const lights = scenario.trafficLights ? scenario.trafficLights : [];
-  const stopBack = opts.stopBack !== undefined ? opts.stopBack : 1.8;
+  const stopBack = opts.stopBack !== undefined ? opts.stopBack : 3.2;
 
   for (let i = 0; i < scenario.junctions.length; i++) {
     const j = scenario.junctions[i];

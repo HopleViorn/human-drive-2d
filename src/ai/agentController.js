@@ -237,7 +237,16 @@ export class AgentController {
       this.lastRuleCtx && (this.lastRuleCtx.egoInConflictBox || this.lastRuleCtx.egoInOpen)
     );
 
-    // Waiting politely for traffic rules outside the conflict box: freeze stuck timers!
+    // Waiting politely for traffic rules outside the conflict box (or yielding to pedestrians even in-box!): freeze stuck timers!
+    if (
+      this.lastRuleCtx &&
+      this.lastRuleCtx.yieldReason === 'pedestrian_yield' &&
+      this.ruleWaitSec < 12.0
+    ) {
+      this.progressAnchor.t += dt;
+      this.stuckTotalSec = 0;
+      return;
+    }
     if (
       !inBoxNow &&
       this.lastRuleCtx &&
@@ -398,7 +407,9 @@ export class AgentController {
       stalledCars,
       this.driverParams,
       trafficLights,
-      spatialGrid
+      spatialGrid,
+      opts.pedestrians || null,
+      opts.pedSpatialGrid || null
     );
 
     this.activeStopLines = trafficLights
@@ -562,6 +573,7 @@ export class AgentController {
       arbiterState: this.arbiterState,
       ruleRng: this.ruleRng,
       scratch: this._ruleScratch,
+      perceivedPedestrians: this.lastPerception.pedestrians || [],
     });
     this.lastPlanTime = simTime;
     this.lastLaneDirective = laneDirective;
@@ -610,6 +622,7 @@ export class AgentController {
         turnGuide,
         ruleCtx,
         laneDirective,
+        perceivedPedestrians: this.lastPerception.pedestrians || [],
       }
     );
 
@@ -708,7 +721,24 @@ export class AgentController {
       return outRev;
     }
 
-    if (v <= 0.25) return accelCmd;
+    if (v <= 0.25) {
+      const sdLow = (this.lastRuleCtx && this.lastRuleCtx.stopDirective) || this.lastStopDirective;
+      if (
+        this.driverParams.ruleWeight >= 0.35 &&
+        sdLow &&
+        sdLow.active &&
+        sdLow.reason === 'pedestrian_yield' &&
+        sdLow.stopPoint &&
+        sdLow.stopDir
+      ) {
+        const liveDist = Math.max(0, (sdLow.stopPoint.x - ego.x) * sdLow.stopDir.x + (sdLow.stopPoint.y - ego.y) * sdLow.stopDir.y);
+        if (liveDist <= 1.2) {
+          this.mode = '礼让行人';
+          return Math.min(accelCmd, -2.5);
+        }
+      }
+      return accelCmd;
+    }
 
     let outAccel = accelCmd;
     const omega = (v / (ego.wheelbase || VEHICLE_PARAMS.wheelbase)) * Math.tan(ego.delta);
@@ -805,22 +835,127 @@ export class AgentController {
       this.mode = '紧急避障';
     }
 
+    // 60Hz single-circle pedestrian AEB (strictly ignores pure sidewalk walkers)
+    const shieldCostmap = opts && opts.costmap ? opts.costmap : null;
+    const pedListRaw = opts && opts.pedestrians ? opts.pedestrians : null;
+    const pedGrid = opts && opts.pedSpatialGrid ? opts.pedSpatialGrid : null;
+    const percPeds = this.lastPerception && this.lastPerception.pedestrians ? this.lastPerception.pedestrians : null;
+    if ((percPeds && percPeds.length > 0) || pedListRaw || pedGrid) {
+      const pedBuf = this._aebBuf;
+      pedBuf.length = 0;
+      seenIds.clear();
+      if (percPeds) {
+        for (let i = 0; i < percPeds.length; i++) {
+          const p = percPeds[i];
+          seenIds.add(p.id);
+          pedBuf.push({
+            id: p.id,
+            x: p.x + (p.vx || 0) * elapsed,
+            y: p.y + (p.vy || 0) * elapsed,
+            vx: p.vx || 0,
+            vy: p.vy || 0,
+            radius: p.circleRadius !== undefined ? p.circleRadius : RULE_GEOMETRY.pedRadius,
+            state: p.pedState !== undefined ? p.pedState : 0,
+          });
+        }
+      }
+      const radarPeds = pedGrid
+        ? pedGrid.queryRadius(ego.x, ego.y, blindR, this._radarBuf)
+        : pedListRaw;
+      if (radarPeds) {
+        for (let i = 0; i < radarPeds.length; i++) {
+          const rp = radarPeds[i];
+          if (seenIds.has(rp.id)) continue;
+          const dx = rp.x - ego.x;
+          const dy = rp.y - ego.y;
+          if (dx * dx + dy * dy <= blindR2) {
+            seenIds.add(rp.id);
+            pedBuf.push({
+              id: rp.id,
+              x: rp.x,
+              y: rp.y,
+              vx: rp.vx || 0,
+              vy: rp.vy || 0,
+              radius: rp.radius !== undefined ? rp.radius : RULE_GEOMETRY.pedRadius,
+              state: rp.state !== undefined ? rp.state : 0,
+            });
+          }
+        }
+      }
+      let pedTriggered = false;
+      for (let i = 0; i < pedBuf.length; i++) {
+        const p = pedBuf[i];
+        const isCrossing = p.state === 2;
+        const onRoad = Boolean(shieldCostmap && shieldCostmap.isWalkableWorld(p.x, p.y));
+        if (!isCrossing && !onRoad) continue;
+        const dx0 = p.x - ego.x;
+        const dy0 = p.y - ego.y;
+        if (dx0 * dx0 + dy0 * dy0 > 132.25) continue;
+        const along = dx0 * fx + dy0 * fy;
+        if (along <= 0.1) continue;
+        for (let hi = 0; hi < 4; hi++) {
+          const t = horizons[hi];
+          const midT = ego.theta + omega * t * 0.5;
+          const eX = ego.x + v * t * Math.cos(midT);
+          const eY = ego.y + v * t * Math.sin(midT);
+          const eT = ego.theta + omega * t;
+          const eCos = Math.cos(eT);
+          const eSin = Math.sin(eT);
+          const pX = p.x + p.vx * t;
+          const pY = p.y + p.vy * t;
+          const ex1 = eX + eCos * eOff;
+          const ey1 = eY + eSin * eOff;
+          const ex2 = eX - eCos * eOff;
+          const ey2 = eY - eSin * eOff;
+          let qx = ex1 - pX;
+          let qy = ey1 - pY;
+          let minD2 = qx * qx + qy * qy;
+          qx = ex2 - pX;
+          qy = ey2 - pY;
+          const c2 = qx * qx + qy * qy;
+          if (c2 < minD2) minD2 = c2;
+          const dPred = Math.sqrt(minD2) - (eRad + p.radius);
+          if (dPred < 0.48) {
+            const reqBrake =
+              t <= 0.35 || dPred < 0.22
+                ? VEHICLE_PARAMS.maxBrake
+                : clamp(-(v * v) / Math.max(0.7, 2 * Math.max(0.3, along - RULE_GEOMETRY.pedCrosswalkBuffer)), VEHICLE_PARAMS.maxBrake, -4.0);
+            if (reqBrake < outAccel) {
+              outAccel = reqBrake;
+              pedTriggered = true;
+            }
+            break;
+          }
+        }
+      }
+      if (pedTriggered) {
+        this.mode = outAccel <= -5.0 ? '紧急避障' : '礼让行人';
+      }
+    }
+
     // 60Hz entry-line yield guard using live distance to world-coordinate stopDirective.stopPoint
     const sd = (this.lastRuleCtx && this.lastRuleCtx.stopDirective) || this.lastStopDirective;
     if (
       !this.allowReverse &&
       v > 0.35 &&
-      this.driverParams.ruleWeight >= 0.55 &&
-      this.lastRuleCtx &&
-      this.lastRuleCtx.egoApproachingJunction &&
+      this.driverParams.ruleWeight >= 0.35 &&
       sd &&
       sd.active &&
       sd.stopPoint &&
       sd.stopDir &&
-      (sd.reason === 'box_blocked' || sd.reason === 'crossing' || sd.reason === 'left_turn')
+      (sd.reason === 'pedestrian_yield' ||
+        (this.driverParams.ruleWeight >= 0.55 &&
+          this.lastRuleCtx &&
+          this.lastRuleCtx.egoApproachingJunction &&
+          (sd.reason === 'box_blocked' || sd.reason === 'crossing' || sd.reason === 'left_turn')))
     ) {
       const liveDist = Math.max(0, (sd.stopPoint.x - ego.x) * sd.stopDir.x + (sd.stopPoint.y - ego.y) * sd.stopDir.y);
-      if (liveDist <= 4.5 && v * v > 2 * 2.2 * Math.max(0.1, liveDist)) {
+      if (sd.reason === 'pedestrian_yield' && liveDist <= 0.85) {
+        if (-2.5 < outAccel) {
+          outAccel = -2.5;
+          this.mode = '礼让行人';
+        }
+      } else if (liveDist <= 4.5 && v * v > 2 * 2.2 * Math.max(0.1, liveDist)) {
         const reqBrake = clamp(
           -(v * v) / Math.max(0.5, 2 * Math.max(0.2, liveDist - 0.15)),
           VEHICLE_PARAMS.maxBrake,
@@ -828,6 +963,7 @@ export class AgentController {
         );
         if (reqBrake < outAccel) {
           outAccel = reqBrake;
+          if (sd.reason === 'pedestrian_yield') this.mode = '礼让行人';
         }
       }
     }

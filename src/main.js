@@ -14,10 +14,12 @@ const telMode = document.getElementById('telMode');
 const telTarget = document.getElementById('telTarget');
 const telEngine = document.getElementById('telEngine');
 const telAgents = document.getElementById('telAgents');
+const telPeds = document.getElementById('telPeds');
 const telSpeed = document.getElementById('telSpeed');
 const telSteer = document.getElementById('telSteer');
 const telPlanMs = document.getElementById('telPlanMs');
 const telCollisions = document.getElementById('telCollisions');
+const telPedCol = document.getElementById('telPedCol');
 const telWrongWay = document.getElementById('telWrongWay');
 const telRedStops = document.getElementById('telRedStops');
 const telGoals = document.getElementById('telGoals');
@@ -40,6 +42,8 @@ const workerCountSelect = document.getElementById('workerCountSelect');
 const workerCountStatus = document.getElementById('workerCountStatus');
 const agentCountSlider = document.getElementById('agentCountSlider');
 const agentCountVal = document.getElementById('agentCountVal');
+const pedCountSlider = document.getElementById('pedCountSlider');
+const pedCountVal = document.getElementById('pedCountVal');
 const toolButtonsEl = document.getElementById('toolButtons');
 const layerTogglesEl = document.getElementById('layerToggles');
 const presetButtonsEl = document.getElementById('presetButtons');
@@ -163,6 +167,14 @@ function syncScenarioUi() {
   agentCountSlider.max = String(maxC);
   agentCountSlider.value = String(curC);
   agentCountVal.textContent = String(curC);
+  if (pedCountSlider && pedCountVal) {
+    const maxP = world.scenario.maxPedestrianCount || 0;
+    const curP = world.stats.totalPedestrians || 0;
+    pedCountSlider.max = String(maxP);
+    pedCountSlider.value = String(curP);
+    pedCountSlider.disabled = maxP <= 0;
+    pedCountVal.textContent = maxP <= 0 ? '0 (非城市)' : String(curP);
+  }
 }
 
 function buildPresetButtons() {
@@ -246,6 +258,16 @@ agentCountSlider.addEventListener('input', async () => {
   const actual = await world.setAgentCount(target);
   showToast(`已调整目标车数：${target}（当前在场 ${actual} 辆）`);
 });
+
+if (pedCountSlider) {
+  pedCountSlider.addEventListener('input', () => {
+    if (!world || loadingScenario || pedCountSlider.disabled) return;
+    const target = Number(pedCountSlider.value);
+    const actual = world.setPedestrianCount ? world.setPedestrianCount(target) : 0;
+    pedCountVal.textContent = String(actual);
+    showToast(`已调整行人数量：${actual} 人`);
+  });
+}
 
 toolButtonsEl.querySelectorAll('.seg-btn').forEach((btn) => {
   btn.addEventListener('click', () => {
@@ -586,7 +608,8 @@ function updateTelemetry() {
     inspected.mode === '环岛让行' ||
     inspected.mode === '转弯让直' ||
     inspected.mode === '防堵等待' ||
-    inspected.mode === '让速等待'
+    inspected.mode === '让速等待' ||
+    inspected.mode === '礼让行人'
   ) telMode.classList.add('warn');
   else if (inspected.mode === '到达目标') telMode.classList.add('ok');
 
@@ -597,10 +620,12 @@ function updateTelemetry() {
     telEngine.textContent = `${label} ${stepMs.toFixed(1)}ms`;
   }
   telAgents.textContent = String(s.totalAgents);
+  if (telPeds) telPeds.textContent = String(s.totalPedestrians || 0);
   telSpeed.textContent = inspected.vehicle.v.toFixed(1);
   telSteer.textContent = `${((inspected.vehicle.delta * 180) / Math.PI).toFixed(1)}°`;
   telPlanMs.textContent = inspected.lastPlanMs.toFixed(2);
   telCollisions.textContent = `${s.collisions}/${s.allAgentCollisions}`;
+  if (telPedCol) telPedCol.textContent = String(s.pedestrianCollisions || 0);
   if (telWrongWay) telWrongWay.textContent = `${s.fleetWrongWayPct.toFixed(1)}%`;
   if (telRedStops) telRedStops.textContent = String(s.redLightStops);
   telGoals.textContent = `${s.goalsReached + s.npcTripsCompleted}`;
