@@ -1,4 +1,5 @@
 import { computeDsfGridForRender } from '../ai/dsf.js';
+import { ROAD_CLASS, ROAD_CLASS_META } from '../core/presets.js';
 
 export class SimulationRenderer {
   constructor(canvas) {
@@ -27,8 +28,11 @@ export class SimulationRenderer {
       allPlans: true,
       trail: true,
       pedestrians: true,
+      roadHierarchy: true,
+      transparentOverpass: false,
     };
     this.bgCanvas = null;
+    this.bgElevatedCanvas = null;
     this.cachedScenarioId = null;
     this.cachedCamKey = '';
     this.cachedW = 0;
@@ -186,10 +190,31 @@ export class SimulationRenderer {
     this.drawStaticWorld(ctx, world);
     ctx.restore();
 
+    if ((world.scenario.numLevels || 1) > 1) {
+      if (!this.bgElevatedCanvas || this.bgElevatedCanvas.width !== this.canvas.width || this.bgElevatedCanvas.height !== this.canvas.height) {
+        this.bgElevatedCanvas = document.createElement('canvas');
+        this.bgElevatedCanvas.width = this.canvas.width;
+        this.bgElevatedCanvas.height = this.canvas.height;
+      }
+      const ectx = this.bgElevatedCanvas.getContext('2d');
+      ectx.setTransform(1, 0, 0, 1, 0, 0);
+      ectx.clearRect(0, 0, this.bgElevatedCanvas.width, this.bgElevatedCanvas.height);
+      ectx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+      ectx.save();
+      ectx.translate(this.offsetX, this.offsetY);
+      ectx.scale(this.scale, this.scale);
+      this.drawElevatedWorld(ectx, world);
+      ectx.restore();
+    } else if (this.bgElevatedCanvas) {
+      const ectx = this.bgElevatedCanvas.getContext('2d');
+      ectx.setTransform(1, 0, 0, 1, 0, 0);
+      ectx.clearRect(0, 0, this.bgElevatedCanvas.width, this.bgElevatedCanvas.height);
+    }
+
     this.cachedScenarioId = world.scenario.id;
     this.cachedW = world.costmap.worldWidth;
     this.cachedH = world.costmap.worldHeight;
-    this.cachedCamKey = `${world.scenario.id}|${this.canvas.width}x${this.canvas.height}|${this.zoom.toFixed(3)}|${this.camX.toFixed(2)}|${this.camY.toFixed(2)}`;
+    this.cachedCamKey = `${world.scenario.id}|${this.canvas.width}x${this.canvas.height}|${this.zoom.toFixed(3)}|${this.camX.toFixed(2)}|${this.camY.toFixed(2)}|${this.layers.roadHierarchy ? 1 : 0}`;
   }
 
   drawStaticWorld(ctx, world) {
@@ -237,6 +262,21 @@ export class SimulationRenderer {
     ctx.fillStyle = '#1e293b';
     for (let i = 0; i < roadPolygons.length; i++) {
       this.fillPolygon(ctx, roadPolygons[i]);
+    }
+
+    // 2b. Ground visual ramp sections (level 0 half)
+    const ramps = world.scenario.ramps || [];
+    for (let i = 0; i < ramps.length; i++) {
+      const rp = ramps[i];
+      const poly = rp.groundVisualPolygon || rp.groundPolygon;
+      if (!poly) continue;
+      ctx.fillStyle = '#334155';
+      this.fillPolygon(ctx, poly);
+      ctx.strokeStyle = this.layers.roadHierarchy ? 'rgba(129, 140, 248, 0.72)' : '#64748b';
+      ctx.lineWidth = 0.55;
+      ctx.stroke();
+      ctx.fillStyle = '#202d42';
+      this.fillPolygon(ctx, poly);
     }
 
     // Open intersections / plazas / roundabout ring
@@ -361,12 +401,49 @@ export class SimulationRenderer {
       }
     }
 
-    // 3. Soft lane dividers (outside open zones): double-yellow + dashed white for 4-lane boulevards!
+    // 3. Soft lane dividers (outside open zones): hierarchy-aware colors + double-yellow + dashed white
     for (let i = 0; i < lanes.length; i++) {
       const l = lanes[i];
+      if ((l.level || 0) !== 0) continue;
       const rx = -l.dirY;
       const ry = l.dirX;
-      if ((l.lanesPerDir || 1) >= 2) {
+      const cls = l.roadClass || 0;
+      const meta = this.layers.roadHierarchy && cls ? ROAD_CLASS_META[cls] : null;
+      const hw = l.width * 0.5;
+
+      // Subtle road-hierarchy edge stripes
+      if (meta && cls !== ROAD_CLASS.RAMP) {
+        ctx.strokeStyle = meta.color;
+        ctx.globalAlpha = cls === ROAD_CLASS.ARTERIAL ? 0.52 : cls === ROAD_CLASS.LOCAL ? 0.28 : 0.36;
+        ctx.lineWidth = cls === ROAD_CLASS.ARTERIAL ? 0.32 : 0.22;
+        ctx.setLineDash([]);
+        for (const side of [-1, 1]) {
+          const eOff = side * (hw - 0.25);
+          ctx.beginPath();
+          ctx.moveTo(l.x1 + rx * eOff, l.y1 + ry * eOff);
+          ctx.lineTo(l.x2 + rx * eOff, l.y2 + ry * eOff);
+          ctx.stroke();
+        }
+        ctx.globalAlpha = 1.0;
+      }
+
+      if (l.isOneWay) {
+        const lpd = Math.max(1, l.lanesPerDir || 1);
+        if (lpd >= 2) {
+          const laneW = l.width / lpd;
+          ctx.strokeStyle = 'rgba(226, 232, 240, 0.58)';
+          ctx.lineWidth = 0.22;
+          ctx.setLineDash([2.0, 2.0]);
+          for (let k = 1; k < lpd; k++) {
+            const off = -hw + k * laneW;
+            ctx.beginPath();
+            ctx.moveTo(l.x1 + rx * off, l.y1 + ry * off);
+            ctx.lineTo(l.x2 + rx * off, l.y2 + ry * off);
+            ctx.stroke();
+          }
+          ctx.setLineDash([]);
+        }
+      } else if ((l.lanesPerDir || 1) >= 2) {
         // Double solid yellow centerline
         ctx.strokeStyle = 'rgba(250, 204, 21, 0.82)';
         ctx.lineWidth = 0.24;
@@ -398,13 +475,18 @@ export class SimulationRenderer {
           ctx.lineWidth = 0.34;
           ctx.setLineDash([]);
         } else {
-          ctx.strokeStyle = 'rgba(226, 232, 240, 0.38)';
-          ctx.lineWidth = 0.24;
+          ctx.strokeStyle = cls === ROAD_CLASS.LOCAL ? 'rgba(203, 213, 225, 0.28)' : 'rgba(226, 232, 240, 0.38)';
+          ctx.lineWidth = cls === ROAD_CLASS.LOCAL ? 0.18 : 0.24;
           ctx.setLineDash([1.6, 1.8]);
         }
         ctx.stroke();
         ctx.setLineDash([]);
       }
+    }
+
+    // Subtle direction chevrons on ground ramp halves
+    for (let i = 0; i < ramps.length; i++) {
+      this.drawRampArrows(ctx, ramps[i], 0.0, 0.48, 'rgba(224, 231, 255, 0.55)');
     }
 
     // 3b. Crosswalk zebra stripes (from structured crosswalks when available) & white stop lines
@@ -492,6 +574,153 @@ export class SimulationRenderer {
     }
   }
 
+  drawRampArrows(ctx, ramp, uMin, uMax, color) {
+    const cl = ramp.centerline;
+    if (!cl || cl.length < 4) return;
+    ctx.fillStyle = color;
+    let lastDrawnS = -999;
+    let accumS = 0;
+    for (let i = 1; i < cl.length - 1; i++) {
+      accumS += Math.hypot(cl[i].x - cl[i - 1].x, cl[i].y - cl[i - 1].y);
+      if (cl[i].uElev < uMin || cl[i].uElev > uMax) continue;
+      if (accumS - lastDrawnS < 22.0) continue;
+      lastDrawnS = accumS;
+      ctx.save();
+      ctx.translate(cl[i].x, cl[i].y);
+      ctx.rotate(Math.atan2(cl[i].dy, cl[i].dx));
+      ctx.beginPath();
+      ctx.moveTo(1.7, 0);
+      ctx.lineTo(-0.8, -1.0);
+      ctx.lineTo(-0.2, 0);
+      ctx.lineTo(-0.8, 1.0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  drawElevatedWorld(ctx, world) {
+    const elevPolys = world.scenario.elevatedRoadPolygons || [];
+    const ramps = world.scenario.ramps || [];
+    const piers = world.scenario.bridgePiers || [];
+    const lanes = world.scenario.lanes || [];
+
+    // 1. Concrete piers supporting elevated deck
+    for (let i = 0; i < piers.length; i++) {
+      const p = piers[i];
+      ctx.fillStyle = 'rgba(2, 6, 23, 0.52)';
+      ctx.beginPath();
+      ctx.arc(p.x + 1.0, p.y + 1.3, p.r || 1.4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#475569';
+      ctx.strokeStyle = '#64748b';
+      ctx.lineWidth = 0.25;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.r || 1.4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // 2. Ground cast shadows beneath elevated ramps & expressway decks
+    ctx.save();
+    ctx.translate(2.6, 3.4);
+    ctx.fillStyle = 'rgba(2, 6, 23, 0.52)';
+    for (let i = 0; i < ramps.length; i++) {
+      const poly = ramps[i].elevatedVisualPolygon || ramps[i].elevatedPolygon;
+      if (poly) this.fillPolygon(ctx, poly);
+    }
+    for (let i = 0; i < elevPolys.length; i++) {
+      this.fillPolygon(ctx, elevPolys[i]);
+    }
+    ctx.restore();
+
+    // 3. Elevated ramp visual halves (parapet + deck)
+    for (let i = 0; i < ramps.length; i++) {
+      const poly = ramps[i].elevatedVisualPolygon || ramps[i].elevatedPolygon;
+      if (!poly) continue;
+      ctx.fillStyle = '#475569';
+      this.fillPolygon(ctx, poly);
+      ctx.strokeStyle = this.layers.roadHierarchy ? '#818cf8' : '#94a3b8';
+      ctx.lineWidth = 0.72;
+      ctx.stroke();
+      ctx.fillStyle = '#25354e';
+      this.fillPolygon(ctx, poly);
+    }
+
+    // 4. Main elevated expressway concrete parapets & asphalt decks
+    for (let i = 0; i < elevPolys.length; i++) {
+      ctx.fillStyle = '#64748b';
+      this.fillPolygon(ctx, elevPolys[i]);
+      ctx.strokeStyle = this.layers.roadHierarchy ? '#38bdf8' : '#cbd5e1';
+      ctx.lineWidth = 0.85;
+      ctx.stroke();
+      ctx.fillStyle = '#24344d';
+      this.fillPolygon(ctx, elevPolys[i]);
+    }
+
+    // 5. Expansion joints & lane markings on elevated deck
+    for (let i = 0; i < lanes.length; i++) {
+      const l = lanes[i];
+      if ((l.level || 0) !== 1) continue;
+      const rx = -l.dirY;
+      const ry = l.dirX;
+      const hw = l.width * 0.5;
+      const len = Math.hypot(l.x2 - l.x1, l.y2 - l.y1);
+
+      // Subtle concrete expansion joints every 26m
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.16)';
+      ctx.lineWidth = 0.22;
+      for (let s = 18; s < len; s += 26) {
+        const px = l.x1 + l.dirX * s;
+        const py = l.y1 + l.dirY * s;
+        ctx.beginPath();
+        ctx.moveTo(px - rx * hw, py - ry * hw);
+        ctx.lineTo(px + rx * hw, py + ry * hw);
+        ctx.stroke();
+      }
+
+      // Dashed white lane divider for 2-lane one-way deck
+      const lpd = Math.max(1, l.lanesPerDir || 1);
+      if (lpd >= 2) {
+        const laneW = l.width / lpd;
+        ctx.strokeStyle = 'rgba(241, 245, 249, 0.68)';
+        ctx.lineWidth = 0.24;
+        ctx.setLineDash([2.4, 2.2]);
+        for (let k = 1; k < lpd; k++) {
+          const off = -hw + k * laneW;
+          ctx.beginPath();
+          ctx.moveTo(l.x1 + rx * off, l.y1 + ry * off);
+          ctx.lineTo(l.x2 + rx * off, l.y2 + ry * off);
+          ctx.stroke();
+        }
+        ctx.setLineDash([]);
+      }
+
+      // One-way directional chevrons every 42m
+      ctx.fillStyle = 'rgba(224, 242, 254, 0.45)';
+      for (let s = 26; s < len - 12; s += 42) {
+        const px = l.x1 + l.dirX * s;
+        const py = l.y1 + l.dirY * s;
+        ctx.save();
+        ctx.translate(px, py);
+        ctx.rotate(Math.atan2(l.dirY, l.dirX));
+        ctx.beginPath();
+        ctx.moveTo(2.4, 0);
+        ctx.lineTo(-1.0, -1.25);
+        ctx.lineTo(-0.3, 0);
+        ctx.lineTo(-1.0, 1.25);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    // 6. Elevated ramp directional chevrons
+    for (let i = 0; i < ramps.length; i++) {
+      this.drawRampArrows(ctx, ramps[i], 0.50, 1.0, 'rgba(224, 231, 255, 0.68)');
+    }
+  }
+
   fillPolygon(ctx, poly) {
     if (!poly || poly.length < 3) return;
     ctx.beginPath();
@@ -518,7 +747,7 @@ export class SimulationRenderer {
     this.syncViewport(world);
     if (this.viewW < 10 || this.viewH < 10) return;
 
-    const camKey = `${world.scenario.id}|${this.canvas.width}x${this.canvas.height}|${this.zoom.toFixed(3)}|${this.camX.toFixed(2)}|${this.camY.toFixed(2)}`;
+    const camKey = `${world.scenario.id}|${this.canvas.width}x${this.canvas.height}|${this.zoom.toFixed(3)}|${this.camX.toFixed(2)}|${this.camY.toFixed(2)}|${this.layers.roadHierarchy ? 1 : 0}`;
     if (
       this.cachedScenarioId !== world.scenario.id ||
       this.cachedW !== world.costmap.worldWidth ||
@@ -530,38 +759,36 @@ export class SimulationRenderer {
     }
 
     const ctx = this.ctx;
+    // Pass 1: Ground static layer
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.drawImage(this.bgCanvas, 0, 0);
 
+    const inspected = world.getInspectedAgent();
+    const inspectedZ = inspected.vehicle.z !== undefined ? inspected.vehicle.z : (inspected.vehicle.level || 0);
+    const inspectedElevated = inspectedZ >= 0.35;
+    const allAgents = world.getAllAgents();
+    const vb = this.getVisibleWorldBounds(12);
+    const fastMode = allAgents.length > 60;
+    const multiLevel = (world.scenario.numLevels || 1) > 1;
+    const visIds = inspected.lastPerception.visibleIds;
+    const goalLv = inspected.flowField.goalLevel || 0;
+
+    // Pass 2: Ground dynamic layer (underneath overpass!)
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     ctx.save();
     ctx.translate(this.offsetX, this.offsetY);
     ctx.scale(this.scale, this.scale);
 
-    const inspected = world.getInspectedAgent();
-    const allAgents = world.getAllAgents();
-    const vb = this.getVisibleWorldBounds(12);
-    const fastMode = allAgents.length > 60;
-
-    // 1. Optional Flow Field vector arrows (for inspected agent's goal)
-    if (this.layers.flowField) {
-      this.drawFlowField(ctx, inspected.flowField, world.costmap);
+    if (!inspectedElevated) {
+      if (this.layers.flowField) this.drawFlowField(ctx, inspected.flowField, world.costmap, 0);
+      if (this.layers.dsf) this.drawDsfHeatmap(ctx, world, inspected, 0);
+      if (this.layers.perception) this.drawPerception(ctx, inspected.lastPerception);
     }
 
-    // 2. Optional DSF dynamic risk heatmap (from inspected agent's perception)
-    if (this.layers.dsf) {
-      this.drawDsfHeatmap(ctx, world, inspected);
+    if (!multiLevel || goalLv === 0) {
+      this.drawGoal(ctx, inspected.flowField, world.simTime, inspected.isEgo, multiLevel ? 'L0' : '');
     }
 
-    // 3. Optional Visibility Polygon & Blind-Corner Phantoms (for inspected agent)
-    if (this.layers.perception) {
-      this.drawPerception(ctx, inspected.lastPerception);
-    }
-
-    // 4. Goal pulsing beacon (inspected agent's goal)
-    this.drawGoal(ctx, inspected.flowField, world.simTime, inspected.isEgo);
-
-    // 4b. Live Traffic Lights & glowing stop-line status bars
     if (world.trafficLights && world.trafficLights.enabled) {
       this.drawTrafficLights(ctx, world.trafficLights, world.simTime);
       if (world.scenario.crosswalks && world.scenario.crosswalks.length > 0) {
@@ -569,23 +796,17 @@ export class SimulationRenderer {
       }
     }
 
-    // 5. Optional historical trail of inspected agent
-    if (this.layers.trail) {
+    if (this.layers.trail && !inspectedElevated) {
       this.drawTrail(ctx, inspected.vehicle.trail, inspected.isEgo ? '#38bdf8' : inspected.vehicle.color);
     }
-
-    // 6. Optional planned trajectory polylines for ALL background agents
     if (this.layers.allPlans) {
-      this.drawAllAgentPlans(ctx, allAgents, inspected.vehicle.id, vb);
+      this.drawAllAgentPlans(ctx, allAgents, inspected.vehicle.id, vb, 0);
     }
-
-    // 7. Optional full MPPI rollout fan + chosen trajectory + Hybrid A* path for inspected agent
-    if (this.layers.mppi) {
+    if (this.layers.mppi && !inspectedElevated) {
       this.drawMppiTrajectories(ctx, inspected);
     }
 
-    // 8. Selection ring around inspected vehicle when inspecting a background agent
-    if (!inspected.isEgo) {
+    if (!inspected.isEgo && !inspectedElevated) {
       const v = inspected.vehicle;
       ctx.save();
       ctx.strokeStyle = '#fef08a';
@@ -596,15 +817,17 @@ export class SimulationRenderer {
       ctx.restore();
     }
 
-    // 9. Vehicles & Pedestrians: Stalled -> Background Agents -> Pedestrians -> Ego (always crisp on top)
     for (let i = 0; i < world.stalledCars.length; i++) {
-      this.drawVehicle(ctx, world.stalledCars[i], world.simTime, true, 1.0, fastMode);
+      const sc = world.stalledCars[i];
+      if (multiLevel && (sc.z !== undefined ? sc.z : (sc.level || 0)) >= 0.35) continue;
+      this.drawVehicle(ctx, sc, world.simTime, true, 1.0, fastMode);
     }
-    const visIds = inspected.lastPerception.visibleIds;
     for (let i = 0; i < allAgents.length; i++) {
       const a = allAgents[i];
       if (a.isEgo) continue;
       const v = a.vehicle;
+      const vz = v.z !== undefined ? v.z : (v.level || 0);
+      if (multiLevel && vz >= 0.35) continue;
       if (v.x < vb.minX || v.x > vb.maxX || v.y < vb.minY || v.y > vb.maxY) continue;
       const isSelf = v.id === inspected.vehicle.id;
       const alpha = !this.layers.perception || isSelf || visIds.has(v.id) ? 1.0 : 0.46;
@@ -613,13 +836,82 @@ export class SimulationRenderer {
     if (this.layers.pedestrians && world.pedestrians && world.pedestrians.length > 0) {
       this.drawPedestrians(ctx, world.pedestrians, inspected.lastPerception.visiblePedIds, vb);
     }
-    const egoAlpha = !this.layers.perception || inspected.isEgo || visIds.has('ego') ? 1.0 : 0.55;
-    this.drawVehicle(ctx, world.ego, world.simTime, false, egoAlpha, fastMode);
-
+    if (!multiLevel || (world.ego.z !== undefined ? world.ego.z : (world.ego.level || 0)) < 0.35) {
+      const egoAlpha = !this.layers.perception || inspected.isEgo || visIds.has('ego') ? 1.0 : 0.55;
+      this.drawVehicle(ctx, world.ego, world.simTime, false, egoAlpha, fastMode);
+    }
     ctx.restore();
+
+    // Pass 3 & 4: Elevated bridge deck + elevated dynamic vehicles
+    if (multiLevel && this.bgElevatedCanvas) {
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.save();
+      ctx.globalAlpha = this.layers.transparentOverpass ? 0.58 : 1.0;
+      ctx.drawImage(this.bgElevatedCanvas, 0, 0);
+      ctx.restore();
+
+      ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+      ctx.save();
+      ctx.translate(this.offsetX, this.offsetY);
+      ctx.scale(this.scale, this.scale);
+
+      if (inspectedElevated) {
+        if (this.layers.flowField) this.drawFlowField(ctx, inspected.flowField, world.costmap, 1);
+        if (this.layers.dsf) this.drawDsfHeatmap(ctx, world, inspected, 1);
+        if (this.layers.perception) this.drawPerception(ctx, inspected.lastPerception);
+      }
+
+      if (goalLv === 1) {
+        this.drawGoal(ctx, inspected.flowField, world.simTime, inspected.isEgo, 'L1');
+      }
+
+      if (this.layers.trail && inspectedElevated) {
+        this.drawTrail(ctx, inspected.vehicle.trail, inspected.isEgo ? '#38bdf8' : inspected.vehicle.color);
+      }
+      if (this.layers.allPlans) {
+        this.drawAllAgentPlans(ctx, allAgents, inspected.vehicle.id, vb, 1);
+      }
+      if (this.layers.mppi && inspectedElevated) {
+        this.drawMppiTrajectories(ctx, inspected);
+      }
+
+      if (!inspected.isEgo && inspectedElevated) {
+        const v = inspected.vehicle;
+        ctx.save();
+        ctx.strokeStyle = '#fef08a';
+        ctx.lineWidth = 0.42;
+        ctx.beginPath();
+        ctx.arc(v.x, v.y, 3.8 + 0.35 * Math.sin(world.simTime * 6), 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      for (let i = 0; i < world.stalledCars.length; i++) {
+        const sc = world.stalledCars[i];
+        if ((sc.z !== undefined ? sc.z : (sc.level || 0)) < 0.35) continue;
+        this.drawVehicle(ctx, sc, world.simTime, true, 1.0, fastMode);
+      }
+      for (let i = 0; i < allAgents.length; i++) {
+        const a = allAgents[i];
+        if (a.isEgo) continue;
+        const v = a.vehicle;
+        const vz = v.z !== undefined ? v.z : (v.level || 0);
+        if (vz < 0.35) continue;
+        if (v.x < vb.minX || v.x > vb.maxX || v.y < vb.minY || v.y > vb.maxY) continue;
+        const isSelf = v.id === inspected.vehicle.id;
+        const alpha = !this.layers.perception || isSelf || visIds.has(v.id) ? 1.0 : 0.46;
+        this.drawVehicle(ctx, v, world.simTime, false, alpha, fastMode);
+      }
+      if ((world.ego.z !== undefined ? world.ego.z : (world.ego.level || 0)) >= 0.35) {
+        const egoAlpha = !this.layers.perception || inspected.isEgo || visIds.has('ego') ? 1.0 : 0.55;
+        this.drawVehicle(ctx, world.ego, world.simTime, false, egoAlpha, fastMode);
+      }
+
+      ctx.restore();
+    }
   }
 
-  drawFlowField(ctx, ff, costmap) {
+  drawFlowField(ctx, ff, costmap, level = 0) {
     const step = costmap.worldWidth > 260 ? (this.zoom > 2.0 ? 6 : 10) : costmap.worldWidth > 140 ? 6 : 4;
     const vb = this.getVisibleWorldBounds(step);
     const startX = Math.max(3, Math.floor(vb.minX / step) * step);
@@ -629,8 +921,8 @@ export class SimulationRenderer {
     ctx.lineWidth = Math.max(0.18, 0.24 / Math.max(1, this.zoom * 0.65));
     for (let y = startY; y <= vb.maxY; y += step) {
       for (let x = startX; x <= vb.maxX; x += step) {
-        if (!costmap.isWalkableWorld(x, y)) continue;
-        const g = ff.sampleGradient(x, y);
+        if (!costmap.isWalkableWorld(x, y, level)) continue;
+        const g = ff.sampleGradient(x, y, false, level);
         const len = step >= 10 ? 3.2 : costmap.worldWidth > 140 ? 2.1 : 1.65;
         const ex = x + g.x * len;
         const ey = y + g.y * len;
@@ -651,7 +943,7 @@ export class SimulationRenderer {
     }
   }
 
-  drawDsfHeatmap(ctx, world, inspected) {
+  drawDsfHeatmap(ctx, world, inspected, level = 0) {
     const step = world.costmap.worldWidth > 260 ? (this.zoom > 1.8 ? 2.5 : 3.5) : world.costmap.worldWidth > 140 ? 2.5 : 2.0;
     const vb = this.getVisibleWorldBounds(6);
     const gxMin = Math.max(0, Math.floor(vb.minX / step));
@@ -671,7 +963,7 @@ export class SimulationRenderer {
         if (val < 0.14) continue;
         const wx = gx * step;
         const wy = gy * step;
-        if (!world.costmap.isWalkableWorld(wx + step * 0.5, wy + step * 0.5)) continue;
+        if (!world.costmap.isWalkableWorld(wx + step * 0.5, wy + step * 0.5, level)) continue;
         const alpha = Math.min(0.45, val * 0.34);
         if (val > 0.72) {
           ctx.fillStyle = `rgba(244, 63, 94, ${alpha.toFixed(3)})`;
@@ -783,7 +1075,7 @@ export class SimulationRenderer {
     }
   }
 
-  drawGoal(ctx, ff, simTime, isEgo = true) {
+  drawGoal(ctx, ff, simTime, isEgo = true, badge = '') {
     const gx = ff.goalX;
     const gy = ff.goalY;
     const pulse = 1 + 0.14 * Math.sin(simTime * 4.5);
@@ -809,6 +1101,15 @@ export class SimulationRenderer {
     ctx.beginPath();
     ctx.arc(gx, gy, 0.78, 0, Math.PI * 2);
     ctx.fill();
+
+    if (badge) {
+      ctx.font = 'bold 2.8px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#0f172a';
+      ctx.fillText(badge, gx + 0.15, gy - 5.2 + 0.15);
+      ctx.fillStyle = solid;
+      ctx.fillText(badge, gx, gy - 5.2);
+    }
     ctx.restore();
   }
 
@@ -831,7 +1132,7 @@ export class SimulationRenderer {
     ctx.restore();
   }
 
-  drawAllAgentPlans(ctx, allAgents, inspectedId, vb = null) {
+  drawAllAgentPlans(ctx, allAgents, inspectedId, vb = null, levelFilter = null) {
     ctx.save();
     ctx.lineWidth = 0.28;
     ctx.lineCap = 'round';
@@ -839,6 +1140,11 @@ export class SimulationRenderer {
     for (let i = 0; i < allAgents.length; i++) {
       const agent = allAgents[i];
       if (agent.vehicle.id === inspectedId) continue;
+      if (levelFilter !== null) {
+        const vz = agent.vehicle.z !== undefined ? agent.vehicle.z : (agent.vehicle.level || 0);
+        if (levelFilter === 0 && vz >= 0.35) continue;
+        if (levelFilter === 1 && vz < 0.35) continue;
+      }
       const best = agent.mppi && agent.mppi.lastBestTraj;
       if (!best || best.length < 2) continue;
       if (vb) {
@@ -981,14 +1287,17 @@ export class SimulationRenderer {
   drawVehicle(ctx, v, simTime, isStalled = false, alpha = 1.0, fastMode = false) {
     const hl = v.length * 0.5;
     const hw = v.width * 0.5;
+    const vz = v.z !== undefined ? v.z : (v.level || 0);
+    const elevScale = vz > 0.05 ? 1 + 0.055 * vz : 1.0;
 
     ctx.save();
     ctx.globalAlpha = alpha;
     ctx.translate(v.x, v.y);
     ctx.rotate(v.theta);
+    if (elevScale > 1.001) ctx.scale(elevScale, elevScale);
 
-    ctx.fillStyle = 'rgba(2, 6, 23, 0.5)';
-    this.roundRect(ctx, -hl + 0.25, -hw + 0.3, v.length, v.width, 0.55);
+    ctx.fillStyle = vz > 0.25 ? 'rgba(2, 6, 23, 0.58)' : 'rgba(2, 6, 23, 0.5)';
+    this.roundRect(ctx, -hl + 0.25 + vz * 0.35, -hw + 0.3 + vz * 0.45, v.length, v.width, 0.55);
     ctx.fill();
 
     // Turning front wheels

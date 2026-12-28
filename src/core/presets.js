@@ -6,7 +6,7 @@ export const VEHICLE_PARAMS = Object.freeze({
   maxSteerRate: 1.15,
   maxAccel: 3.4,
   maxBrake: -7.5,
-  maxSpeed: 14.5,
+  maxSpeed: 18.0,
   maxReverseSpeed: -2.8,
   accelLagTau: 0.14,
   steerLagTau: 0.1,
@@ -23,7 +23,29 @@ export const RULE_GEOMETRY = Object.freeze({
   pedRadius: 0.32,
   pedCrosswalkBuffer: 2.6,
   pedYieldMaxDecel: 2.6,
+  elevationSep: 0.5,
 });
+
+export const ROAD_CLASS = Object.freeze({
+  NONE: 0,
+  LOCAL: 1,       // 社区支路
+  COLLECTOR: 2,   // 次干道
+  ARTERIAL: 3,    // 主干道
+  EXPRESSWAY: 4,  // 快速路 / 高架主线
+  RAMP: 5,        // 立交匝道
+});
+
+export const ROAD_CLASS_META = Object.freeze({
+  [ROAD_CLASS.LOCAL]:      { id: 1, key: 'local',      label: '支路',     speedLimit: 5.4,  flowCostFactor: 1.38, priority: 1, lanePriority: 1, color: '#94a3b8' },
+  [ROAD_CLASS.COLLECTOR]:  { id: 2, key: 'collector',  label: '次干道',   speedLimit: 7.6,  flowCostFactor: 1.00, priority: 2, lanePriority: 2, color: '#cbd5e1' },
+  [ROAD_CLASS.ARTERIAL]:   { id: 3, key: 'arterial',   label: '主干道',   speedLimit: 9.4,  flowCostFactor: 0.85, priority: 3, lanePriority: 3, color: '#fbbf24' },
+  [ROAD_CLASS.EXPRESSWAY]: { id: 4, key: 'expressway', label: '快速路',   speedLimit: 13.2, flowCostFactor: 0.62, priority: 4, lanePriority: 4, color: '#38bdf8' },
+  [ROAD_CLASS.RAMP]:       { id: 5, key: 'ramp',       label: '立交匝道', speedLimit: 7.4,  flowCostFactor: 0.92, priority: 0, lanePriority: 0, color: '#818cf8' },
+});
+
+export function getRoadClassMeta(cls) {
+  return ROAD_CLASS_META[cls] || null;
+}
 
 export const DRIVER_PRESETS = Object.freeze({
   cautious: {

@@ -23,6 +23,7 @@ export class JunctionFlowMonitor {
         idx,
         x: j.x,
         y: j.y,
+        level: j.level || 0,
         boxRadius: j.boxRadius || j.radius || 10.0,
         legs: j.legs || null,
         legCount,
@@ -73,6 +74,7 @@ export class JunctionFlowMonitor {
       let stoppedInBox = 0;
       for (let i = 0; i < agents.length; i++) {
         const v = agents[i].vehicle || agents[i];
+        if ((v.level || 0) !== (entry.level || 0)) continue;
         const inside = entry.legs
           ? isPointInJunctionBox(entry, v.x, v.y, -0.35)
           : Math.hypot(v.x - entry.x, v.y - entry.y) <= entry.boxRadius;

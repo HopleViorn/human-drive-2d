@@ -1,5 +1,5 @@
 import { clamp } from '../core/math.js';
-import { RULE_GEOMETRY } from '../core/presets.js';
+import { RULE_GEOMETRY, ROAD_CLASS, ROAD_CLASS_META } from '../core/presets.js';
 import { getLaneCenterOffset } from '../map/costmap.js';
 import { PED_STATE_WAIT, PED_STATE_CROSSING } from '../parallel/protocol.js';
 import {
@@ -101,11 +101,13 @@ function hasQueuedLeader(vehicle, vehicles, dirX, dirY) {
   return false;
 }
 
-function isInOpenZone(costmap, x, y) {
+function isInOpenZone(costmap, x, y, level = 0) {
   if (!costmap || !costmap.isOpenZone) return false;
+  const lv = level > 0 && (costmap.numLevels || 1) > 1 ? 1 : 0;
   const gx = clamp(Math.floor(x / costmap.cellSize), 0, costmap.gridW - 1);
   const gy = clamp(Math.floor(y / costmap.cellSize), 0, costmap.gridH - 1);
-  return costmap.isOpenZone[gy * costmap.gridW + gx] === 1;
+  const ls = costmap.layerSize || costmap.gridW * costmap.gridH;
+  return costmap.isOpenZone[lv * ls + gy * costmap.gridW + gx] === 1;
 }
 
 export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverParams, opts = {}) {
@@ -158,23 +160,27 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
   const ruleWeight = driverParams ? driverParams.ruleWeight : 1.0;
   const targetSpeed = driverParams ? driverParams.targetSpeed : 8.2;
 
+  const egoLevel = ego.level || 0;
+  const egoZ = ego.z !== undefined ? ego.z : egoLevel;
+  const elevSep = RULE_GEOMETRY.elevationSep;
   const fx = Math.cos(ego.theta);
   const fy = Math.sin(ego.theta);
-  const egoInOpen = isInOpenZone(costmap, ego.x, ego.y);
+  const egoInOpen = isInOpenZone(costmap, ego.x, ego.y, egoLevel);
 
   const hasLaneFn = Boolean(costmap && costmap.sampleLaneInfo);
   if (hasLaneFn) {
-    costmap.sampleLaneInfo(ego.x, ego.y, ego.theta, egoLane);
+    costmap.sampleLaneInfo(ego.x, ego.y, ego.theta, egoLane, undefined, undefined, egoLevel);
   } else {
     egoLane.onRoad = false;
   }
 
   const onRoad = egoLane.onRoad;
+  const isOneWay = onRoad && Boolean(egoLane.isOneWay);
   const laneCount = onRoad ? Math.max(1, egoLane.laneCount || egoLane.lanesPerDir || 1) : 1;
   const isMultiLane = onRoad && laneCount >= 2;
   const desiredSign = onRoad ? egoLane.desiredSign : 1;
   const halfWidth = onRoad ? egoLane.halfWidth : 5.7;
-  const alreadyInOncoming = onRoad && egoLane.signedOff * desiredSign < -0.15;
+  const alreadyInOncoming = onRoad && !isOneWay && egoLane.signedOff * desiredSign < -0.15;
   const laneIndex = onRoad ? clamp(egoLane.laneIndex || 0, 0, laneCount - 1) : 0;
 
   let lockedLaneOff = 0;
@@ -182,7 +188,7 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
     if (laneDirective && laneDirective.targetLaneOff !== null) {
       lockedLaneOff = laneDirective.targetLaneOff;
     } else {
-      lockedLaneOff = getLaneCenterOffset(laneIndex, desiredSign, halfWidth, laneCount);
+      lockedLaneOff = getLaneCenterOffset(laneIndex, desiredSign, halfWidth, laneCount, isOneWay);
     }
   }
 
@@ -213,7 +219,7 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
 
   const signalInfo =
     hasGuideJ && trafficLights && trafficLights.enabled
-      ? trafficLights.getLightAtJunction(guideJ.x, guideJ.y, simTime)
+      ? trafficLights.getLightAtJunction(guideJ.x, guideJ.y, simTime, guideJ.level || 0)
       : null;
   const egoAxis = hasGuideJ
     ? Math.abs(inLeg.dirX) >= Math.abs(inLeg.dirY)
@@ -278,6 +284,8 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
     egoApproachingRoundabout: false,
     activeRoundabout: null,
     leftTurnYield: false,
+    rampMergeYield: false,
+    hierarchyYield: false,
     turnType: turnGuide ? turnGuide.turnType : null,
     hasCrossingConflict: false,
     boxBlockedYield: false,
@@ -341,8 +349,10 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
     registerHardStop(laneDirective.borrowWaitStopDist, 3.2, 420.0, 'borrow_wait', fx, fy, null);
   }
 
-  const list = perceivedVehicles || [];
-  const perceivedPeds = opts.perceivedPedestrians || [];
+  const list = (perceivedVehicles || []).filter(
+    (o) => o.isPhantom || Math.abs((o.z !== undefined ? o.z : (o.level || 0)) - egoZ) < elevSep
+  );
+  const perceivedPeds = egoZ < elevSep ? (opts.perceivedPedestrians || []) : [];
   const statSpeed = RULE_GEOMETRY.stationarySpeedThresh;
   const statDur = RULE_GEOMETRY.stationaryBlockSec;
 
@@ -375,7 +385,7 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
   };
 
   // 1. Oncoming intruder occupying our lane (stay in own lane, yield longitudinally)
-  if (onRoad && !alreadyInOncoming && ruleWeight >= 0.40) {
+  if (onRoad && !isOneWay && !alreadyInOncoming && ruleWeight >= 0.40) {
     for (let i = 0; i < list.length; i++) {
       const o = list[i];
       if (o.isPhantom || isObsObservedStationary(o)) continue;
@@ -387,8 +397,8 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
       if (cosRel >= -0.55 || along <= 0.5 || along >= 36.0) continue;
 
       let intruding = Math.abs(lat) < 2.65;
-      if (!intruding && hasLaneFn && costmap.isWrongWay(o.x, o.y, o.theta)) {
-        costmap.sampleLaneInfo(o.x, o.y, ego.theta, obsLane);
+      if (!intruding && hasLaneFn && costmap.isWrongWay(o.x, o.y, o.theta, o.level ?? egoLevel)) {
+        costmap.sampleLaneInfo(o.x, o.y, ego.theta, obsLane, undefined, undefined, o.level ?? egoLevel);
         if (obsLane.onRoad && obsLane.signedOff * desiredSign > -0.35) {
           intruding = true;
         }
@@ -397,6 +407,56 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
         ctx.yieldForOncomingIntruder = true;
         setObsPriority(o.id, 1.50, 1.5, 'oncoming_intruder');
         registerHardStop(Math.max(0, along - (8.0 + o.v * 1.1)), 3.2, 520.0, 'oncoming_intruder', fx, fy, null);
+      }
+    }
+  }
+
+  // 1C. Ramp-to-mainline merge yield (yield smoothly to fast mainline expressway/arterial traffic)
+  if (
+    onRoad &&
+    egoLane.roadClass === ROAD_CLASS.RAMP &&
+    !egoApproachingJunction &&
+    ruleWeight >= 0.45 &&
+    ruleWaitSec < 5.0
+  ) {
+    let mergeAheadDist = Infinity;
+    for (const dCheck of [10.0, 18.0, 26.0]) {
+      const px = ego.x + fx * dCheck;
+      const py = ego.y + fy * dCheck;
+      const pLv = costmap.resolveLevel ? costmap.resolveLevel(px, py, egoLevel) : egoLevel;
+      const pCls = costmap.sampleRoadClass ? costmap.sampleRoadClass(px, py, pLv) : 0;
+      if (pCls === ROAD_CLASS.EXPRESSWAY || pCls === ROAD_CLASS.ARTERIAL) {
+        mergeAheadDist = dCheck;
+        break;
+      }
+    }
+    if (Number.isFinite(mergeAheadDist)) {
+      const etaEgo = mergeAheadDist / Math.max(2.5, ego.v);
+      for (let i = 0; i < list.length; i++) {
+        const o = list[i];
+        if (o.isPhantom || isObsObservedStationary(o) || o.v < 1.8) continue;
+        const oLv = o.level ?? egoLevel;
+        costmap.sampleLaneInfo(o.x, o.y, o.theta, obsLane, undefined, undefined, oLv);
+        if (
+          !obsLane.onRoad ||
+          (obsLane.roadClass !== ROAD_CLASS.EXPRESSWAY && obsLane.roadClass !== ROAD_CLASS.ARTERIAL)
+        ) {
+          continue;
+        }
+        const cosRel = fx * Math.cos(o.theta) + fy * Math.sin(o.theta);
+        if (cosRel <= 0.35) continue;
+        const dx = o.x - ego.x;
+        const dy = o.y - ego.y;
+        const along = dx * fx + dy * fy;
+        const lat = Math.abs(-dx * fy + dy * fx);
+        if (along < -22.0 || along > 10.0 || lat > 6.5) continue;
+        const dObsToMerge = Math.max(0, mergeAheadDist - along);
+        const etaObs = dObsToMerge / Math.max(2.5, o.v);
+        if (etaObs >= etaEgo - 2.2 && etaObs <= etaEgo + 1.8) {
+          ctx.rampMergeYield = true;
+          setObsPriority(o.id, 1.72, 1.8, 'ramp_merge_yield');
+          registerHardStop(Math.max(0, mergeAheadDist - 6.0), clamp(etaObs + 0.8, 0.9, 2.2), 380.0, 'ramp_merge', fx, fy, null);
+        }
       }
     }
   }
@@ -542,7 +602,7 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
   }
 
   // 2. Roundabout yield-to-circulating
-  if (costmap && costmap.roundabouts && costmap.roundabouts.length > 0) {
+  if (egoLevel === 0 && costmap && costmap.roundabouts && costmap.roundabouts.length > 0) {
     for (let r = 0; r < costmap.roundabouts.length; r++) {
       const rb = costmap.roundabouts[r];
       const rx = ego.x - rb.x;
@@ -608,7 +668,7 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
     for (let i = 0; i < list.length; i++) {
       const o = list[i];
       if (o.isPhantom) continue;
-      if (!isPointInJunctionBox(guideJ, o.x, o.y, 0.3) && !isInOpenZone(costmap, o.x, o.y)) {
+      if (!isPointInJunctionBox(guideJ, o.x, o.y, 0.3) && !isInOpenZone(costmap, o.x, o.y, o.level ?? egoLevel)) {
         setObsPriority(o.id, 0.72, 0, 'ego_in_box');
       }
     }
@@ -905,6 +965,22 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
       const etaObs = dObs / Math.max(2.5, o.v);
       // Right-hand side in y-down coords: dot(o - ego, (-fy, fx)) > 0 means rival is on Ego's RIGHT
       const oLeg = obsJClass.approachLeg;
+      const egoRank = costmap.hasRoadHierarchy ? (ROAD_CLASS_META[inLeg.roadClass]?.priority ?? 2) : 2;
+      const obsRank = costmap.hasRoadHierarchy ? (ROAD_CLASS_META[oLeg.roadClass]?.priority ?? 2) : 2;
+      if (obsRank > egoRank) {
+        if (dObs < 26.0 && (o.v > 0.8 || dObs < 10.0)) {
+          ctx.hierarchyYield = true;
+          rivalActiveOrCloser = true;
+          setObsPriority(o.id, 1.68, 1.2, 'hierarchy_yield');
+          registerHardStop(distToEntryStop, clamp(etaObs + 1.2, 1.0, 2.6), 460.0, 'hierarchy_yield', entryDirX, entryDirY, entryWorldPt);
+        }
+        continue;
+      }
+      if (egoRank > obsRank) {
+        // Major road vehicle holds right-of-way over minor street approach
+        continue;
+      }
+
       const approachRightDot = turnGuide.inDirX * oLeg.dirY - turnGuide.inDirY * oLeg.dirX;
       const onEgoRight = approachRightDot > 0.25;
 
@@ -943,7 +1019,7 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
       if (o.isPhantom || isObsObservedStationary(o)) continue;
       if (hasGuideJ && egoInConflictBox && !isPointInJunctionBox(guideJ, o.x, o.y, 0.3)) continue;
       if (hasGuideJ && egoExitedBox && isPointInJunctionBox(guideJ, o.x, o.y, 0.3)) continue;
-      const obsInOpen = isInOpenZone(costmap, o.x, o.y);
+      const obsInOpen = isInOpenZone(costmap, o.x, o.y, o.level ?? egoLevel);
       if (!hasGuideJ && egoInOpen && !obsInOpen) continue;
       const dx = o.x - ego.x;
       const dy = o.y - ego.y;

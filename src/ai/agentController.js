@@ -22,9 +22,9 @@ export class AgentController {
     this.perception = new HumanPerception(opts.costmap, this.seed + 17);
     this.mppi = new MPPIPlanner(this.seed + 101, opts.mppiConfig || {});
 
-    this.goal = opts.goal ? { ...opts.goal } : { x: 0, y: 0, radius: 4.5 };
+    this.goal = opts.goal ? { ...opts.goal, level: opts.goal.level || 0 } : { x: 0, y: 0, radius: 4.5, level: 0 };
     this.goalNodeIndex = opts.goalNodeIndex !== undefined ? opts.goalNodeIndex : -1;
-    this.flowField = opts.flowField || getCachedFlowField(opts.costmap, this.goal.x, this.goal.y, this.goal.radius || 4.5);
+    this.flowField = opts.flowField || getCachedFlowField(opts.costmap, this.goal.x, this.goal.y, this.goal.radius || 4.5, this.goal.level || 0);
 
     this.currentCmd = { accel: 0.4, steerRate: 0 };
     this.allowReverse = false;
@@ -75,14 +75,12 @@ export class AgentController {
     );
   }
 
-  setGoal(costmap, x, y, radius = 4.5, simTime = 0, goalNodeIndex = -1, useCache = true) {
-    const snapped = costmap.getNearestWalkable(x, y, 12);
+  setGoal(costmap, x, y, radius = 4.5, simTime = 0, goalNodeIndex = -1, useCache = true, goalLevel = 0) {
+    const snapped = costmap.getNearestWalkable(x, y, 12, goalLevel);
     if (!snapped) return false;
-    this.goal = { x: snapped.x, y: snapped.y, radius };
+    this.goal = { x: snapped.x, y: snapped.y, radius, level: goalLevel };
     this.goalNodeIndex = goalNodeIndex;
-    this.flowField = useCache
-      ? getCachedFlowField(costmap, snapped.x, snapped.y, radius)
-      : getCachedFlowField(costmap, snapped.x, snapped.y, radius);
+    this.flowField = getCachedFlowField(costmap, snapped.x, snapped.y, radius, goalLevel);
     this.hybridPath = [];
     this.hybridCursor = 0;
     this.hybridTimer = 0;
@@ -161,7 +159,7 @@ export class AgentController {
       }
       let earlyClear = false;
       if (curWp && curWp.dir > 0 && (progressed >= 3.5 || completedReverseCusp)) {
-        const g = this.flowField.sampleGradient(v.x, v.y);
+        const g = this.flowField.sampleGradient(v.x, v.y, false, v.level || 0);
         const gAng = Math.atan2(g.y, g.x);
         const fx = Math.cos(v.theta);
         const fy = Math.sin(v.theta);
@@ -171,8 +169,8 @@ export class AgentController {
             ? Math.abs(angleDiff(gAng, v.theta)) < 0.85
             : v.v > 0.35 &&
               Math.abs(angleDiff(gAng, v.theta)) < 1.45 &&
-              costmap.sampleWallDist(v.x, v.y) >= 1.6 &&
-              costmap.sampleWallDist(v.x + Math.cos(curveAng) * 2.2, v.y + Math.sin(curveAng) * 2.2) >= 1.2;
+              costmap.sampleWallDist(v.x, v.y, v.level || 0) >= 1.6 &&
+              costmap.sampleWallDist(v.x + Math.cos(curveAng) * 2.2, v.y + Math.sin(curveAng) * 2.2, v.level || 0) >= 1.2;
         if (clearForHandover) {
           let blockedAhead = false;
           const blindR2 = RULE_GEOMETRY.blindSpotRadius * RULE_GEOMETRY.blindSpotRadius;
@@ -306,12 +304,14 @@ export class AgentController {
     }
 
     const stuckDur = simTime - this.progressAnchor.t;
-    const gStuck = this.flowField.sampleGradient(this.vehicle.x, this.vehicle.y);
+    const vLv = this.vehicle.level || 0;
+    const vZ = this.vehicle.z !== undefined ? this.vehicle.z : vLv;
+    const gStuck = this.flowField.sampleGradient(this.vehicle.x, this.vehicle.y, false, vLv);
     const facingAway = fx * gStuck.x + fy * gStuck.y < -0.25;
-    const wallDist = costmap.sampleWallDist(this.vehicle.x, this.vehicle.y);
+    const wallDist = costmap.sampleWallDist(this.vehicle.x, this.vehicle.y, vLv);
     const wallAhead =
-      costmap.sampleWallDist(this.vehicle.x + fx * 3.5, this.vehicle.y + fy * 3.5) < 1.15 ||
-      costmap.sampleWallDist(this.vehicle.x + fx * 6.0, this.vehicle.y + fy * 6.0) < 1.15;
+      costmap.sampleWallDist(this.vehicle.x + fx * 3.5, this.vehicle.y + fy * 3.5, vLv) < 1.15 ||
+      costmap.sampleWallDist(this.vehicle.x + fx * 6.0, this.vehicle.y + fy * 6.0, vLv) < 1.15;
     const stuckLimit = inBoxNow
       ? facingAway || wallDist < 2.0 || wallAhead
         ? 2.8
@@ -351,6 +351,7 @@ export class AgentController {
       for (let i = 0; i < stalledCars.length; i++) {
         const sc = stalledCars[i];
         if (seenIds.has(sc.id)) continue;
+        if (Math.abs((sc.z !== undefined ? sc.z : (sc.level || 0)) - vZ) >= RULE_GEOMETRY.elevationSep) continue;
         const dx = sc.x - this.vehicle.x;
         const dy = sc.y - this.vehicle.y;
         if (dx * dx + dy * dy <= blindR2) {
@@ -364,6 +365,7 @@ export class AgentController {
       for (let i = 0; i < candVehicles.length; i++) {
         const other = candVehicles[i];
         if (other.id === this.vehicle.id || seenIds.has(other.id) || other.v >= 1.0) continue;
+        if (Math.abs((other.z !== undefined ? other.z : (other.level || 0)) - vZ) >= RULE_GEOMETRY.elevationSep) continue;
         const dx = other.x - this.vehicle.x;
         const dy = other.y - this.vehicle.y;
         if (dx * dx + dy * dy <= blindR2) {
@@ -372,8 +374,8 @@ export class AgentController {
         }
       }
       const path = planHybridAStar(
-        { x: this.vehicle.x, y: this.vehicle.y, theta: this.vehicle.theta },
-        { x: this.flowField.goalX, y: this.flowField.goalY },
+        { x: this.vehicle.x, y: this.vehicle.y, theta: this.vehicle.theta, level: vLv },
+        { x: this.flowField.goalX, y: this.flowField.goalY, level: this.flowField.goalLevel || 0 },
         costmap,
         staticObs,
         1500,
@@ -535,10 +537,28 @@ export class AgentController {
         ? Math.max(0, egoApproachProj - turnGuide.inLeg.mouthDist)
         : Infinity;
 
-    const targetLanePreference =
+    let targetLanePreference =
       turnGuide && egoApproachingJunction && turnGuide.preferredLaneIdx !== null
         ? turnGuide.preferredLaneIdx
         : null;
+
+    // Look ahead on multi-lane one-way carriageways (e.g. elevated expressway) to merge right early for off-ramps
+    if (targetLanePreference === null && !turnGuide && costmap.numLevels > 1 && costmap.sampleLaneInfo) {
+      const egoLv = this.vehicle.level || 0;
+      const laneTmp = this._ruleScratch.egoLane;
+      costmap.sampleLaneInfo(this.vehicle.x, this.vehicle.y, this.vehicle.theta, laneTmp, undefined, undefined, egoLv);
+      if (laneTmp.onRoad && laneTmp.isOneWay && laneTmp.laneCount >= 2 && laneTmp.laneIndex < laneTmp.laneCount - 1) {
+        const rdx = laneTmp.dirX;
+        const rdy = laneTmp.dirY;
+        const rnx = -rdy;
+        const rny = rdx;
+        const g20 = this.flowField.sampleGradient(this.vehicle.x + rdx * 20, this.vehicle.y + rdy * 20, false, egoLv);
+        const g30 = this.flowField.sampleGradient(this.vehicle.x + rdx * 30, this.vehicle.y + rdy * 30, false, egoLv);
+        if (g20.x * rnx + g20.y * rny > 0.25 || g30.x * rnx + g30.y * rny > 0.25) {
+          targetLanePreference = laneTmp.laneCount - 1;
+        }
+      }
+    }
 
     const laneDirective = this.laneChanger.update(this.vehicle, costmap, perceived, {
       dt: planDt,
@@ -653,6 +673,8 @@ export class AgentController {
     const elapsed = clamp(simTime - this.lastPlanTime, 0, 0.15);
     const blindR = RULE_GEOMETRY.blindSpotRadius;
     const blindR2 = blindR * blindR;
+    const egoZ = ego.z !== undefined ? ego.z : (ego.level || 0);
+    const elevSep = RULE_GEOMETRY.elevationSep;
 
     // Gather perception-bounded obstacle list: extrapolated lastPerception + <6m 360° blind-spot radar
     const aebList = this._aebBuf;
@@ -682,6 +704,7 @@ export class AgentController {
       for (let i = 0; i < radarCands.length; i++) {
         const other = radarCands[i];
         if (other.id === ego.id || seenIds.has(other.id)) continue;
+        if (Math.abs((other.z !== undefined ? other.z : (other.level || 0)) - egoZ) >= elevSep) continue;
         const dx = other.x - ego.x;
         const dy = other.y - ego.y;
         if (dx * dx + dy * dy <= blindR2) {
@@ -694,6 +717,7 @@ export class AgentController {
       for (let i = 0; i < stalledCars.length; i++) {
         const sc = stalledCars[i];
         if (seenIds.has(sc.id)) continue;
+        if (Math.abs((sc.z !== undefined ? sc.z : (sc.level || 0)) - egoZ) >= elevSep) continue;
         const dx = sc.x - ego.x;
         const dy = sc.y - ego.y;
         if (dx * dx + dy * dy <= blindR2) {
@@ -840,7 +864,7 @@ export class AgentController {
     const pedListRaw = opts && opts.pedestrians ? opts.pedestrians : null;
     const pedGrid = opts && opts.pedSpatialGrid ? opts.pedSpatialGrid : null;
     const percPeds = this.lastPerception && this.lastPerception.pedestrians ? this.lastPerception.pedestrians : null;
-    if ((percPeds && percPeds.length > 0) || pedListRaw || pedGrid) {
+    if (egoZ < elevSep && ((percPeds && percPeds.length > 0) || pedListRaw || pedGrid)) {
       const pedBuf = this._aebBuf;
       pedBuf.length = 0;
       seenIds.clear();
@@ -1004,14 +1028,27 @@ export class AgentController {
       ? this.applySafetyShield(this.currentCmd.accel, allVehicles, stalledCars, spatialGrid, shieldOpts || {})
       : this.currentCmd.accel;
 
+    const maxSpeedCap = costmap.hasRoadHierarchy
+      ? Math.max(
+          this.driverParams.targetSpeed + 1.2,
+          (costmap.getEffectiveSpeedLimit(this.vehicle.x, this.vehicle.y, this.vehicle.level || 0) || 8.2) *
+            (this.driverParams.targetSpeed / 8.2) +
+            1.5
+        )
+      : this.driverParams.targetSpeed + 1.2;
+
     this.vehicle.step(
       safeAccel,
       this.currentCmd.steerRate,
       dt,
       VEHICLE_PARAMS,
-      this.driverParams.targetSpeed + 1.2,
+      maxSpeedCap,
       this.allowReverse
     );
+    if (costmap.numLevels > 1) {
+      this.vehicle.level = costmap.resolveLevel(this.vehicle.x, this.vehicle.y, this.vehicle.level || 0);
+      this.vehicle.z = costmap.sampleElevation(this.vehicle.x, this.vehicle.y, this.vehicle.level);
+    }
     const guideTurn =
       this.activeJunctionState && this.activeJunctionState.guide
         ? this.activeJunctionState.guide.turnType
@@ -1026,7 +1063,7 @@ export class AgentController {
       this.vehicle.turnSignal = this.vehicle.delta < -0.18 ? -1 : this.vehicle.delta > 0.18 ? 1 : 0;
     }
 
-    const wrongWayNow = costmap.isWrongWay(this.vehicle.x, this.vehicle.y, this.vehicle.theta);
+    const wrongWayNow = costmap.isWrongWay(this.vehicle.x, this.vehicle.y, this.vehicle.theta, this.vehicle.level || 0);
     if (this.vehicle.trail.length > 0) {
       this.vehicle.trail[this.vehicle.trail.length - 1].wrongWay = wrongWayNow;
     }

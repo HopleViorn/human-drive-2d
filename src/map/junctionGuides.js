@@ -7,6 +7,9 @@ const _junctionGuideCache = new WeakMap();
 function pickLaneOff(leg, laneIdx) {
   const lpd = Math.max(1, leg.lanesPerDir || 1);
   const idx = clamp(laneIdx, 0, lpd - 1);
+  if (leg.isOneWay) {
+    return -leg.halfRoad + ((idx + 0.5) / lpd) * (2 * leg.halfRoad);
+  }
   return leg.halfRoad * ((idx + 0.5) / lpd);
 }
 
@@ -129,12 +132,26 @@ export function buildJunctionTurnGuide(junction, inLeg, outLeg, laneSlot = 0) {
 
   // Pure road-geometry rule: opposing single-lane orthogonal lefts use separate near-side arcs.
   const nearSideLeft =
-    turnType === 'left' && inLpd === 1 && outLpd === 1 && Math.abs(dot) < 0.25 &&
-    junction.legs.every((leg) => (leg.lanesPerDir || 1) === 1);
+    turnType === 'left' && !inLeg.isOneWay && !outLeg.isOneWay &&
+    inLpd === 1 && outLpd === 1 && Math.abs(dot) < 0.25 &&
+    junction.legs.every((leg) => !leg.isOneWay && (leg.lanesPerDir || 1) === 1);
 
   let inOff;
   let outOff;
-  if (turnType === 'left') {
+  if (inLeg.isOneWay || outLeg.isOneWay) {
+    inOff = inLeg.isOneWay
+      ? pickLaneOff(inLeg, slot)
+      : turnType === 'left'
+        ? (slot > 0 ? pickLaneOff(inLeg, slot) : inLpd >= 2 ? inLeg.halfRoad * 0.38 : inLeg.halfRoad * 0.5)
+        : pickLaneOff(inLeg, slot);
+    outOff = outLeg.isOneWay
+      ? pickLaneOff(outLeg, Math.min(slot, outLpd - 1))
+      : turnType === 'left'
+        ? (outLpd >= 2 ? outLeg.halfRoad * 0.38 : outLeg.halfRoad * 0.5)
+        : turnType === 'right'
+          ? (outLpd >= 2 ? pickLaneOff(outLeg, outLpd - 1) : outLeg.halfRoad * 0.5)
+          : pickLaneOff(outLeg, Math.min(slot, outLpd - 1));
+  } else if (turnType === 'left') {
     inOff = slot > 0 ? pickLaneOff(inLeg, slot) : inLpd >= 2 ? inLeg.halfRoad * 0.38 : inLeg.halfRoad * 0.5;
     outOff = outLpd >= 2 ? outLeg.halfRoad * 0.38 : outLeg.halfRoad * 0.5;
   } else if (turnType === 'right') {
@@ -396,6 +413,9 @@ export class JunctionGuideResolver {
     const rInX = -inDirY;
     const rInY = inDirX;
     const lat = (vehicle.x - j.x) * rInX + (vehicle.y - j.y) * rInY;
+    if (inLeg.isOneWay) {
+      return clamp(Math.floor((lat + inLeg.halfRoad) / ((2 * inLeg.halfRoad) / lpd)), 0, lpd - 1);
+    }
     return clamp(Math.floor(lat / (inLeg.halfRoad / lpd)), 0, lpd - 1);
   }
 
@@ -411,44 +431,47 @@ export class JunctionGuideResolver {
         ? opts.committedLaneIdx
         : null;
 
+    const vehLevel = vehicle.level || 0;
     // Maintain locked guide while traversing intersection, unlock cleanly once past exit mouth
     if (prevState) {
       const j = this.junctions[prevState.junctionIdx];
-      const boxRadius = j.boxRadius || 10.0;
-      const dist = Math.hypot(vehicle.x - j.x, vehicle.y - j.y);
-      const q = queryTurnGuide(prevState.guide, vehicle.x, vehicle.y, qOut);
-      const outLeg = j.legs[prevState.outLegIdx];
-      const outProj = outLeg
-        ? (vehicle.x - j.x) * outLeg.dirX + (vehicle.y - j.y) * outLeg.dirY
-        : -Infinity;
-      const headingOutDot = outLeg
-        ? Math.cos(vehicle.theta) * outLeg.dirX + Math.sin(vehicle.theta) * outLeg.dirY
-        : -1;
-      const exitedOut =
-        !isPointInJunctionBox(j, vehicle.x, vehicle.y, 0.4) &&
-        outLeg &&
-        headingOutDot > 0.35 &&
-        outProj >= outLeg.mouthDist + 0.4;
-      const inBoxPrev = isPointInJunctionBox(j, vehicle.x, vehicle.y, 0.5);
-      if (!exitedOut && !(inBoxPrev && q.dist > 4.2) && dist <= boxRadius + 4.5 && q.s < prevState.guide.totalLen - 0.5) {
-        // Lock lane slot while committed to a lane change; otherwise sync before entering the box.
-        if (!inBoxPrev) {
-          const inLeg = j.legs[prevState.inLegIdx];
-          const lpd = Math.max(1, inLeg.lanesPerDir || 1);
-          const slot =
-            committedLaneIdx !== null
-              ? clamp(committedLaneIdx, 0, lpd - 1)
-              : this.pickLaneIndex(j, inLeg, vehicle);
-          if (slot !== prevState.guide.laneSlot) {
-            return {
-              junctionIdx: prevState.junctionIdx,
-              inLegIdx: prevState.inLegIdx,
-              outLegIdx: prevState.outLegIdx,
-              guide: this.getGuide(prevState.junctionIdx, prevState.inLegIdx, prevState.outLegIdx, slot),
-            };
+      if ((j.level || 0) === vehLevel) {
+        const boxRadius = j.boxRadius || 10.0;
+        const dist = Math.hypot(vehicle.x - j.x, vehicle.y - j.y);
+        const q = queryTurnGuide(prevState.guide, vehicle.x, vehicle.y, qOut);
+        const outLeg = j.legs[prevState.outLegIdx];
+        const outProj = outLeg
+          ? (vehicle.x - j.x) * outLeg.dirX + (vehicle.y - j.y) * outLeg.dirY
+          : -Infinity;
+        const headingOutDot = outLeg
+          ? Math.cos(vehicle.theta) * outLeg.dirX + Math.sin(vehicle.theta) * outLeg.dirY
+          : -1;
+        const exitedOut =
+          !isPointInJunctionBox(j, vehicle.x, vehicle.y, 0.4) &&
+          outLeg &&
+          headingOutDot > 0.35 &&
+          outProj >= outLeg.mouthDist + 0.4;
+        const inBoxPrev = isPointInJunctionBox(j, vehicle.x, vehicle.y, 0.5);
+        if (!exitedOut && !(inBoxPrev && q.dist > 4.2) && dist <= boxRadius + 4.5 && q.s < prevState.guide.totalLen - 0.5) {
+          // Lock lane slot while committed to a lane change; otherwise sync before entering the box.
+          if (!inBoxPrev) {
+            const inLeg = j.legs[prevState.inLegIdx];
+            const lpd = Math.max(1, inLeg.lanesPerDir || 1);
+            const slot =
+              committedLaneIdx !== null
+                ? clamp(committedLaneIdx, 0, lpd - 1)
+                : this.pickLaneIndex(j, inLeg, vehicle);
+            if (slot !== prevState.guide.laneSlot) {
+              return {
+                junctionIdx: prevState.junctionIdx,
+                inLegIdx: prevState.inLegIdx,
+                outLegIdx: prevState.outLegIdx,
+                guide: this.getGuide(prevState.junctionIdx, prevState.inLegIdx, prevState.outLegIdx, slot),
+              };
+            }
           }
+          return prevState;
         }
-        return prevState;
       }
     }
 
@@ -461,6 +484,7 @@ export class JunctionGuideResolver {
     let bestDist = 34.0;
     for (let jIdx = 0; jIdx < this.junctions.length; jIdx++) {
       const j = this.junctions[jIdx];
+      if ((j.level || 0) !== vehLevel) continue;
       const dx = j.x - vehicle.x;
       const dy = j.y - vehicle.y;
       const dist = Math.hypot(dx, dy);
@@ -473,6 +497,7 @@ export class JunctionGuideResolver {
       let bestDot = 0.62;
       for (let li = 0; li < j.legs.length; li++) {
         const leg = j.legs[li];
+        if (leg.allowIn === false) continue;
         const inDirX = -leg.dirX;
         const inDirY = -leg.dirY;
         const dot = fx * inDirX + fy * inDirY;
@@ -480,9 +505,13 @@ export class JunctionGuideResolver {
         // Ensure vehicle is on this leg's approach side
         const approachProj = (vehicle.x - j.x) * leg.dirX + (vehicle.y - j.y) * leg.dirY;
         if (approachProj <= 3.5) continue;
-        // Also ensure vehicle is laterally aligned with the right-hand approach lane corridor
+        // Also ensure vehicle is laterally aligned with the approach lane corridor
         const approachLat = (vehicle.x - j.x) * leg.dirY + (vehicle.y - j.y) * -leg.dirX;
-        if (approachLat < -1.5 || approachLat > leg.halfRoad + 2.5) continue;
+        if (leg.isOneWay) {
+          if (Math.abs(approachLat) > leg.halfRoad + 2.5) continue;
+        } else if (approachLat < -1.5 || approachLat > leg.halfRoad + 2.5) {
+          continue;
+        }
         bestDot = dot;
         matchedIn = li;
       }
@@ -491,6 +520,7 @@ export class JunctionGuideResolver {
         let fbDot = 0.45;
         for (let li = 0; li < j.legs.length; li++) {
           const leg = j.legs[li];
+          if (leg.allowIn === false) continue;
           const dot = fx * -leg.dirX + fy * -leg.dirY;
           if (dot > fbDot) {
             fbDot = dot;
@@ -509,6 +539,7 @@ export class JunctionGuideResolver {
 
     if (bestJ < 0) return null;
     const j = this.junctions[bestJ];
+    const jLevel = j.level || 0;
     const inLeg = j.legs[bestIn];
     const inDirX = -inLeg.dirX;
     const inDirY = -inLeg.dirY;
@@ -518,15 +549,16 @@ export class JunctionGuideResolver {
     for (let li = 0; li < j.legs.length; li++) {
       if (li === bestIn) continue;
       const leg = j.legs[li];
+      if (leg.allowOut === false) continue;
       const dot = inDirX * leg.dirX + inDirY * leg.dirY;
       if (dot <= -0.35) continue;
       const rOutX = -leg.dirY;
       const rOutY = leg.dirX;
-      const rightOff = leg.halfRoad * 0.5;
+      const rightOff = leg.isOneWay ? 0 : leg.halfRoad * 0.5;
       const testDist = leg.mouthDist + 5.0;
       const tx = j.x + leg.dirX * testDist + rOutX * rightOff;
       const ty = j.y + leg.dirY * testDist + rOutY * rightOff;
-      const score = flowField.sampleDist(tx, ty);
+      const score = flowField.sampleDist(tx, ty, jLevel);
       if (score < bestScore) {
         bestScore = score;
         bestOut = li;
@@ -534,13 +566,15 @@ export class JunctionGuideResolver {
     }
 
     if (bestOut < 0) return null;
-    const rUOutX = -inLeg.dirY;
-    const rUOutY = inLeg.dirX;
-    const uDist = inLeg.mouthDist + 5.0;
-    const ux = j.x + inLeg.dirX * uDist + rUOutX * (inLeg.halfRoad * 0.5);
-    const uy = j.y + inLeg.dirY * uDist + rUOutY * (inLeg.halfRoad * 0.5);
-    const uTurnScore = flowField.sampleDist(ux, uy);
-    if (uTurnScore + 2.0 < bestScore) return null;
+    if (inLeg.allowOut !== false) {
+      const rUOutX = -inLeg.dirY;
+      const rUOutY = inLeg.dirX;
+      const uDist = inLeg.mouthDist + 5.0;
+      const ux = j.x + inLeg.dirX * uDist + rUOutX * (inLeg.isOneWay ? 0 : inLeg.halfRoad * 0.5);
+      const uy = j.y + inLeg.dirY * uDist + rUOutY * (inLeg.isOneWay ? 0 : inLeg.halfRoad * 0.5);
+      const uTurnScore = flowField.sampleDist(ux, uy, jLevel);
+      if (uTurnScore + 2.0 < bestScore) return null;
+    }
     const lpd = Math.max(1, inLeg.lanesPerDir || 1);
     const slot =
       committedLaneIdx !== null

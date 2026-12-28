@@ -30,6 +30,7 @@
         <div class="telemetry-bar">
           <span class="chip mode" id="telMode">MPPI 巡航</span>
           <span class="chip">观察 <b id="telTarget">主车</b></span>
+          <span class="chip">路级 <b id="telRoadClass">L0 主干道</b></span>
           <span class="chip">引擎 <b id="telEngine">init</b></span>
           <span class="chip">车数 <b id="telAgents">22</b></span>
           <span class="chip">行人 <b id="telPeds">0</b></span>
@@ -98,6 +99,13 @@
             <span><i style="background:#d97706"></i>故障车</span>
             <span><i style="background:#f472b6"></i>行人</span>
           </div>
+          <div class="legend-row">
+            <span><i style="background:#38bdf8"></i>快速路(L1)</span>
+            <span><i style="background:#fbbf24"></i>主干道</span>
+            <span><i style="background:#cbd5e1"></i>次干道</span>
+            <span><i style="background:#94a3b8"></i>支路</span>
+            <span><i style="background:#818cf8"></i>立交匝道</span>
+          </div>
         </div>
 
         <div class="panel-group">
@@ -108,6 +116,12 @@
             <button class="seg-btn" data-tool="place">放置障碍车</button>
             <button class="seg-btn" data-tool="drag">拖动障碍车</button>
           </div>
+          <label class="group-title" for="editLevelSelect" style="margin-top:4px">点击操作层级（立交场景）</label>
+          <select id="editLevelSelect" class="worker-select" disabled>
+            <option value="auto">自动（优先高架 L1）</option>
+            <option value="0">地面道路 L0</option>
+            <option value="1">高架快速路 L1</option>
+          </select>
         </div>
 
         <div class="panel-group">
@@ -120,6 +134,8 @@
             <label class="toggle"><input type="checkbox" data-layer="flowField" /> <span>2D 导航流场</span></label>
             <label class="toggle"><input type="checkbox" data-layer="trail" checked /> <span>历史轨迹</span></label>
             <label class="toggle"><input type="checkbox" data-layer="pedestrians" checked /> <span>行人显示</span></label>
+            <label class="toggle"><input type="checkbox" data-layer="roadHierarchy" checked /> <span>分级道路色标</span></label>
+            <label class="toggle"><input type="checkbox" data-layer="transparentOverpass" /> <span>半透明高架</span></label>
             <label class="toggle"><input type="checkbox" id="chkTrafficLights" checked /> <span>路口红绿灯</span></label>
           </div>
         </div>

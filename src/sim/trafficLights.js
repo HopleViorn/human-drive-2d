@@ -86,11 +86,13 @@ export class TrafficLightManager {
     const active = [];
     const vx = vehicle.x;
     const vy = vehicle.y;
+    const vz = vehicle.z !== undefined ? vehicle.z : (vehicle.level || 0);
     const fx = Math.cos(vehicle.theta);
     const fy = Math.sin(vehicle.theta);
 
     for (let i = 0; i < this.lights.length; i++) {
       const light = this.lights[i];
+      if (Math.abs(vz - (light.level || 0)) >= RULE_GEOMETRY.elevationSep) continue;
       // Fast reject outside 42m of intersection center
       const ldx = vx - light.x;
       const ldy = vy - light.y;
@@ -167,10 +169,11 @@ export class TrafficLightManager {
     return total;
   }
 
-  getLightAtJunction(jx, jy, simTime) {
+  getLightAtJunction(jx, jy, simTime, level = 0) {
     if (!this.enabled || this.lights.length === 0) return null;
     for (let i = 0; i < this.lights.length; i++) {
       const light = this.lights[i];
+      if ((light.level || 0) !== level) continue;
       const dx = light.x - jx;
       const dy = light.y - jy;
       if (dx * dx + dy * dy <= 9.0) {
@@ -182,10 +185,12 @@ export class TrafficLightManager {
 
   isPointAtGreenIntersection(x, y, ego, simTime) {
     if (!this.enabled || this.lights.length === 0) return false;
+    const egoZ = ego.z !== undefined ? ego.z : (ego.level || 0);
     const fx = Math.cos(ego.theta);
     const fy = Math.sin(ego.theta);
     for (let i = 0; i < this.lights.length; i++) {
       const light = this.lights[i];
+      if (Math.abs(egoZ - (light.level || 0)) >= RULE_GEOMETRY.elevationSep) continue;
       const pdx = x - light.x;
       const pdy = y - light.y;
       if (pdx * pdx + pdy * pdy > 17 * 17) continue;

@@ -6,16 +6,21 @@ function smoothstep(edge0, edge1, x) {
   return t * t * (3 - 2 * t);
 }
 
-function isInOpenZone(costmap, x, y) {
+function isInOpenZone(costmap, x, y, level = 0) {
   if (!costmap || !costmap.isOpenZone) return false;
+  const lv = level > 0 && (costmap.numLevels || 1) > 1 ? 1 : 0;
   const gx = clamp(Math.floor(x / costmap.cellSize), 0, costmap.gridW - 1);
   const gy = clamp(Math.floor(y / costmap.cellSize), 0, costmap.gridH - 1);
-  return costmap.isOpenZone[gy * costmap.gridW + gx] === 1;
+  const ls = costmap.layerSize || costmap.gridW * costmap.gridH;
+  return costmap.isOpenZone[lv * ls + gy * costmap.gridW + gx] === 1;
 }
 
 export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoState = null, costmap = null, ruleCtx = null, perceivedPedestrians = null) {
   const egoFx = egoState ? Math.cos(egoState.theta) : 1;
   const egoFy = egoState ? Math.sin(egoState.theta) : 0;
+  const egoLevel = egoState ? (egoState.level || 0) : 0;
+  const egoZ = egoState ? (egoState.z !== undefined ? egoState.z : egoLevel) : 0;
+  const elevSep = RULE_GEOMETRY.elevationSep;
   let candidates = allObstacles;
   if (egoState) {
     const reals = [];
@@ -26,6 +31,8 @@ export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoS
         phantoms.push(o);
         continue;
       }
+      const oz = o.z !== undefined ? o.z : (o.level || 0);
+      if (Math.abs(oz - egoZ) >= elevSep) continue;
       const dx = o.x - egoState.x;
       const dy = o.y - egoState.y;
       const d2 = dx * dx + dy * dy;
@@ -48,7 +55,7 @@ export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoS
   // Right-hand normal in y-down coords: (-fy, fx)
   const egoRx = -egoFy;
   const egoRy = egoFx;
-  const egoInOpen = egoState ? isInOpenZone(costmap, egoState.x, egoState.y) : false;
+  const egoInOpen = egoState ? isInOpenZone(costmap, egoState.x, egoState.y, egoLevel) : false;
 
   const result = new Array(candidates.length);
   for (let i = 0; i < candidates.length; i++) {
@@ -90,14 +97,14 @@ export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoS
       latMul = 1.0 + (targetLatMul - 1.0) * parallelBlend;
       isParallelAdj = parallelBlend > 0.5;
 
-      const obsInOpen = isInOpenZone(costmap, o.x, o.y);
+      const obsInOpen = isInOpenZone(costmap, o.x, o.y, o.level ?? egoLevel);
       isOncomingIntruder = Boolean(
         !isStationary &&
           isOncoming &&
           along > -1.0 &&
           Math.abs(rightDot) < 3.4 &&
           costmap &&
-          costmap.isWrongWay(o.x, o.y, o.theta)
+          costmap.isWrongWay(o.x, o.y, o.theta, o.level ?? egoLevel)
       );
 
       if (!isStationary && isOncoming && along > 0 && Math.abs(rightDot) < 5.0 && (obsInOpen || egoInOpen || (ruleCtx && !ruleCtx.allowOncomingBorrow))) {
@@ -160,7 +167,7 @@ export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoS
   }
 
   // Separate top-8 quota for active/crossing roadway pedestrians (pure sidewalk walkers excluded)
-  if (perceivedPedestrians && perceivedPedestrians.length > 0 && egoState) {
+  if (egoZ < elevSep && perceivedPedestrians && perceivedPedestrians.length > 0 && egoState) {
     const peds = [];
     for (let i = 0; i < perceivedPedestrians.length; i++) {
       const p = perceivedPedestrians[i];

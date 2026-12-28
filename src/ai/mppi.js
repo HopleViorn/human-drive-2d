@@ -68,6 +68,7 @@ export class MPPIPlanner {
       jerk: 0,
       latAcc: 0,
       wheelbase: VEHICLE_PARAMS.wheelbase,
+      level: 0,
     };
   }
 
@@ -102,6 +103,10 @@ export class MPPIPlanner {
     s.a = ego.a;
     s.prevA = ego.prevA;
     s.wheelbase = ego.wheelbase;
+    s.level = ego.level || 0;
+    const multiLevel = (costmap.numLevels || 1) > 1;
+    const hasHierarchy = Boolean(costmap.hasRoadHierarchy);
+    const speedFactor = driverParams.targetSpeed / 8.2;
 
     const T = this.T;
     const dt = this.dt;
@@ -132,7 +137,7 @@ export class MPPIPlanner {
     let startRoadDirX = 0;
     let startRoadDirY = 0;
     if (hasLaneFn) {
-      costmap.sampleLaneInfo(ego.x, ego.y, ego.theta, laneInfo);
+      costmap.sampleLaneInfo(ego.x, ego.y, ego.theta, laneInfo, undefined, undefined, s.level);
       if (laneInfo.onRoad) {
         startOnRoad = true;
         startRoadDirX = laneInfo.dirX;
@@ -143,8 +148,10 @@ export class MPPIPlanner {
     for (let t = 0; t < T; t++) {
       const cosT = Math.cos(s.theta);
       const sinT = Math.sin(s.theta);
-      const lookL = clamp(2.8 + 0.52 * Math.max(0, s.v), 2.8, 6.8);
-      const g = flowField.sampleGradient(s.x + cosT * lookL, s.y + sinT * lookL, effUseUndir);
+      const lookL = hasHierarchy
+        ? clamp(2.8 + 0.52 * Math.max(0, s.v), 2.8, 8.5)
+        : clamp(2.8 + 0.52 * Math.max(0, s.v), 2.8, 6.8);
+      const g = flowField.sampleGradient(s.x + cosT * lookL, s.y + sinT * lookL, effUseUndir, s.level);
       let desiredTheta = Math.atan2(g.y, g.x);
       let deltaRef;
       let srCmd;
@@ -152,9 +159,10 @@ export class MPPIPlanner {
       let laneReady = false;
 
       if (hasLaneFn) {
-        costmap.sampleLaneInfo(s.x, s.y, s.theta, laneInfo, cosT, sinT);
+        costmap.sampleLaneInfo(s.x, s.y, s.theta, laneInfo, cosT, sinT, s.level);
         laneReady = laneInfo.onRoad;
       }
+      const isOneWay = laneReady && Boolean(laneInfo.isOneWay);
       const sameStartRoad =
         startOnRoad &&
         laneReady &&
@@ -207,14 +215,16 @@ export class MPPIPlanner {
         } else if (lpd >= 2) {
           const curIdx = clamp(laneInfo.laneIndex || 0, 0, lpd - 1);
           if (latMode === 'inner' || latMode === 'wideLeft') {
-            targetOff = getLaneCenterOffset(Math.max(0, curIdx - 1), ds, hw, lpd);
+            targetOff = getLaneCenterOffset(Math.max(0, curIdx - 1), ds, hw, lpd, isOneWay);
           } else if (latMode === 'outer') {
-            targetOff = getLaneCenterOffset(Math.min(lpd - 1, curIdx + 1), ds, hw, lpd);
+            targetOff = getLaneCenterOffset(Math.min(lpd - 1, curIdx + 1), ds, hw, lpd, isOneWay);
           } else if (ruleCtx && ruleCtx.holdCurrentLane && sameStartRoad) {
             targetOff = ruleCtx.lockedLaneOff;
           } else {
-            targetOff = getLaneCenterOffset(curIdx, ds, hw, lpd);
+            targetOff = getLaneCenterOffset(curIdx, ds, hw, lpd, isOneWay);
           }
+        } else if (isOneWay) {
+          targetOff = 0;
         } else {
           const centerOff = ds * hw * 0.5;
           if (latMode === 'inner') targetOff = centerOff - ds * latOffset;
@@ -222,7 +232,7 @@ export class MPPIPlanner {
           else if (latMode === 'wideLeft') targetOff = -ds * hw * 0.5;
           else targetOff = centerOff;
         }
-        if (latMode === 'yieldRight' || (latMode === 'keep' && ruleCtx && ruleCtx.yieldForOncomingIntruder)) {
+        if (!isOneWay && (latMode === 'yieldRight' || (latMode === 'keep' && ruleCtx && ruleCtx.yieldForOncomingIntruder))) {
           const absRight = Math.min(hw - 1.75, Math.abs(targetOff) + 0.45);
           targetOff = ds * Math.max(Math.abs(targetOff), absRight);
         }
@@ -256,9 +266,11 @@ export class MPPIPlanner {
             targetOff = explicitTargetOff;
           } else if (lpd >= 2) {
             const curIdx = clamp(laneInfo.laneIndex || 0, 0, lpd - 1);
-            if (latMode === 'inner' || latMode === 'wideLeft') targetOff = getLaneCenterOffset(Math.max(0, curIdx - 1), ds, hw, lpd);
-            else if (latMode === 'outer') targetOff = getLaneCenterOffset(Math.min(lpd - 1, curIdx + 1), ds, hw, lpd);
-            else targetOff = getLaneCenterOffset(curIdx, ds, hw, lpd);
+            if (latMode === 'inner' || latMode === 'wideLeft') targetOff = getLaneCenterOffset(Math.max(0, curIdx - 1), ds, hw, lpd, isOneWay);
+            else if (latMode === 'outer') targetOff = getLaneCenterOffset(Math.min(lpd - 1, curIdx + 1), ds, hw, lpd, isOneWay);
+            else targetOff = getLaneCenterOffset(curIdx, ds, hw, lpd, isOneWay);
+          } else if (isOneWay) {
+            targetOff = 0;
           } else {
             const centerOff = ds * hw * 0.5;
             if (latMode === 'inner') targetOff = centerOff - ds * latOffset;
@@ -295,13 +307,22 @@ export class MPPIPlanner {
         );
       }
 
+      let stepTargetSpeed = targetSpeed;
+      if (hasHierarchy) {
+        const lim = costmap.getEffectiveSpeedLimit(s.x, s.y, s.level) || 8.2;
+        const lx = s.x + cosT * 14.0;
+        const ly = s.y + sinT * 14.0;
+        const lLv = multiLevel ? costmap.resolveLevel(lx, ly, s.level) : s.level;
+        const lookLim = costmap.getEffectiveSpeedLimit(lx, ly, lLv) || lim;
+        stepTargetSpeed = clamp(Math.min(lim, lookLim * 1.08) * speedFactor, 3.8, VEHICLE_PARAMS.maxSpeed - 0.5);
+      }
       let aCmd;
       if (brakeOverride !== null) {
         aCmd = brakeOverride;
       } else {
         const curv = Math.abs(Math.tan(deltaRef)) / s.wheelbase;
         const vCurv = Math.sqrt(maxLatAccel / Math.max(curv, 0.01));
-        let vRef = Math.min(targetSpeed * effSpeedScale, vCurv);
+        let vRef = Math.min(stepTargetSpeed * effSpeedScale, vCurv);
 
         if (ruleW >= 0.55 && activeStopLines && activeStopLines.length > 0) {
           for (let i = 0; i < activeStopLines.length; i++) {
@@ -383,7 +404,8 @@ export class MPPIPlanner {
 
       this.candAccel[base + t] = aCmd;
       this.candSteer[base + t] = srCmd;
-      stepKinematics(s, aCmd, srCmd, dt, VEHICLE_PARAMS, false, targetSpeed + 1.5, false);
+      stepKinematics(s, aCmd, srCmd, dt, VEHICLE_PARAMS, false, stepTargetSpeed + 1.5, false);
+      if (multiLevel) s.level = costmap.resolveLevel(s.x, s.y, s.level);
       sTraveled += Math.max(0, s.v) * dt;
     }
   }
@@ -408,13 +430,15 @@ export class MPPIPlanner {
     const dirTargetOff = laneDirective && laneDirective.targetLaneOff !== null ? laneDirective.targetLaneOff : null;
     const egoLane = this._laneInfo;
     const hasLaneFn = Boolean(costmap && costmap.sampleLaneInfo);
-    if (hasLaneFn) costmap.sampleLaneInfo(ego.x, ego.y, ego.theta, egoLane);
+    const egoLevel = ego.level || 0;
+    if (hasLaneFn) costmap.sampleLaneInfo(ego.x, ego.y, ego.theta, egoLane, undefined, undefined, egoLevel);
     else egoLane.onRoad = false;
+    const isOneWay = egoLane.onRoad && Boolean(egoLane.isOneWay);
     const isMulti = egoLane.onRoad && Math.max(1, egoLane.laneCount || egoLane.lanesPerDir || 1) >= 2;
     const lpd = isMulti ? Math.max(1, egoLane.laneCount || egoLane.lanesPerDir || 1) : 1;
     const curIdx = isMulti ? clamp(egoLane.laneIndex || 0, 0, lpd - 1) : 0;
-    const leftAdjOff = isMulti ? getLaneCenterOffset(Math.max(0, curIdx - 1), egoLane.desiredSign, egoLane.halfWidth, lpd) : null;
-    const rightAdjOff = isMulti ? getLaneCenterOffset(Math.min(lpd - 1, curIdx + 1), egoLane.desiredSign, egoLane.halfWidth, lpd) : null;
+    const leftAdjOff = isMulti ? getLaneCenterOffset(Math.max(0, curIdx - 1), egoLane.desiredSign, egoLane.halfWidth, lpd, isOneWay) : null;
+    const rightAdjOff = isMulti ? getLaneCenterOffset(Math.min(lpd - 1, curIdx + 1), egoLane.desiredSign, egoLane.halfWidth, lpd, isOneWay) : null;
 
     // 0-7: Informed closed-loop Ackermann rollouts following FlowField + Lane + TurnGuide + Traffic Lights + Rules + IDM
     this.rolloutGuidedSeed(0, ego, flowField, costmap, preparedObs, activeStopLines, driverParams, { latMode: 'keep', targetOff: dirTargetOff, speedScale: 1.0, turnGuide, ruleCtx, laneDirective });
@@ -484,7 +508,7 @@ export class MPPIPlanner {
       ego.v < 2.0 &&
       ruleCtx &&
       !ruleCtx.alreadyInOncoming &&
-      costmap.sampleWallDist(ego.x, ego.y) < 2.2 &&
+      costmap.sampleWallDist(ego.x, ego.y, egoLevel) < 2.2 &&
       !ruleCtx.hasYieldStop &&
       (!activeStopLines || activeStopLines.length === 0)
     ) {
@@ -511,7 +535,7 @@ export class MPPIPlanner {
         !localTarget &&
         ego.v < 2.0 &&
         ruleCtx &&
-        (ruleCtx.egoInOpen || ruleCtx.alreadyInOncoming || costmap.sampleWallDist(ego.x, ego.y) < 2.5) &&
+        (ruleCtx.egoInOpen || ruleCtx.alreadyInOncoming || costmap.sampleWallDist(ego.x, ego.y, egoLevel) < 2.5) &&
         !ruleCtx.hasYieldStop &&
         (!activeStopLines || activeStopLines.length === 0)
       ) {
@@ -579,7 +603,7 @@ export class MPPIPlanner {
     const useTurnGuide = Boolean(turnGuide && !allowOncomingBorrow && !useLocalTarget && !allowReverse);
     let needTurnAround = false;
     if (!useLocalTarget && !allowReverse && !useTurnGuide) {
-      const egoGrad = flowField.sampleGradient(ego.x, ego.y, allowOncomingBorrow);
+      const egoGrad = flowField.sampleGradient(ego.x, ego.y, allowOncomingBorrow, ego.level || 0);
       needTurnAround = Math.cos(ego.theta) * egoGrad.x + Math.sin(ego.theta) * egoGrad.y < 0.15;
     }
     const atStopLine = Boolean(activeStopLines && activeStopLines.length > 0);
@@ -614,7 +638,11 @@ export class MPPIPlanner {
     let prevSr = this.lastSteerRate;
     let sTraveled = 0;
     const recoveringWrongSide = Boolean(ruleCtx && (ruleCtx.egoInOpen || ruleCtx.alreadyInOncoming));
-    const startWd = costmap.sampleWallDist(ego.x, ego.y);
+    const multiLevel = (costmap.numLevels || 1) > 1;
+    const hasHierarchy = Boolean(costmap.hasRoadHierarchy);
+    const speedFactor = driverParams.targetSpeed / 8.2;
+    s.level = ego.level || 0;
+    const startWd = costmap.sampleWallDist(ego.x, ego.y, s.level);
     const hardWallThresh = useLocalTarget && startWd < 1.15 ? 0.68 : 0.85;
     const escapingCurb =
       !allowOncomingBorrow &&
@@ -628,7 +656,7 @@ export class MPPIPlanner {
     let startRoadDirX = 0;
     let startRoadDirY = 0;
     if (hasLaneFn) {
-      costmap.sampleLaneInfo(ego.x, ego.y, ego.theta, laneInfo);
+      costmap.sampleLaneInfo(ego.x, ego.y, ego.theta, laneInfo, undefined, undefined, s.level);
       if (laneInfo.onRoad) {
         startOnRoad = true;
         startRoadDirX = laneInfo.dirX;
@@ -640,7 +668,13 @@ export class MPPIPlanner {
       const aCmd = accelArr[offset + t];
       const srCmd = steerArr[offset + t];
       const prevA = s.a;
-      stepKinematics(s, aCmd, srCmd, dt, VEHICLE_PARAMS, false, targetSpeed + 1.5, allowReverse);
+      let stepTargetSpeed = targetSpeed;
+      if (hasHierarchy) {
+        const lim = costmap.getEffectiveSpeedLimit(s.x, s.y, s.level) || 8.2;
+        stepTargetSpeed = clamp(lim * speedFactor, 3.8, VEHICLE_PARAMS.maxSpeed - 0.5);
+      }
+      stepKinematics(s, aCmd, srCmd, dt, VEHICLE_PARAMS, false, stepTargetSpeed + 1.5, allowReverse);
+      if (multiLevel) s.level = costmap.resolveLevel(s.x, s.y, s.level);
       sTraveled += Math.max(0, s.v) * dt;
       const tFuture = (t + 1) * dt;
 
@@ -658,7 +692,7 @@ export class MPPIPlanner {
       // 1. Static walls & soft lane costmap (relax soft lane-centering during active reverse recovery)
       let isActiveRightReturn = false;
       let isStuckRightReturn = false;
-      const wd = costmap.sampleWallDist(s.x, s.y);
+      const wd = costmap.sampleWallDist(s.x, s.y, s.level);
       if (wd <= hardWallThresh) {
         cost += 3500 + (hardWallThresh - wd) * 1800;
         hadCollision = true;
@@ -669,10 +703,10 @@ export class MPPIPlanner {
         }
         if (recoveringWrongSide && !allowOncomingBorrow && !allowReverse && !useLocalTarget && hasLaneFn) {
           if (!laneSampled) {
-            costmap.sampleLaneInfo(s.x, s.y, s.theta, laneInfo, cosT, sinT);
+            costmap.sampleLaneInfo(s.x, s.y, s.theta, laneInfo, cosT, sinT, s.level);
             laneSampled = true;
           }
-          if (laneInfo.onRoad) {
+          if (laneInfo.onRoad && !laneInfo.isOneWay) {
             const signedSide0 = laneInfo.signedOff * laneInfo.desiredSign;
             if (signedSide0 < -0.15) {
               const returnRightDot0 = cosT * -laneInfo.dirY + sinT * laneInfo.dirX;
@@ -687,14 +721,14 @@ export class MPPIPlanner {
         let isCurbRecovery = false;
         if (escapingCurb && !isActiveRightReturn && !isStuckRightReturn) {
           if (hasLaneFn && !laneSampled) {
-            costmap.sampleLaneInfo(s.x, s.y, s.theta, laneInfo, cosT, sinT);
+            costmap.sampleLaneInfo(s.x, s.y, s.theta, laneInfo, cosT, sinT, s.level);
             laneSampled = true;
           }
-          if (!hasLaneFn || !laneInfo.onRoad || laneInfo.signedOff * laneInfo.desiredSign >= -0.15) {
+          if (!hasLaneFn || !laneInfo.onRoad || laneInfo.isOneWay || laneInfo.signedOff * laneInfo.desiredSign >= -0.15) {
             isCurbRecovery = true;
           }
         }
-        const rawSc = costmap.sampleSoftCost(s.x, s.y, s.theta, cosT, sinT);
+        const rawSc = costmap.sampleSoftCost(s.x, s.y, s.theta, cosT, sinT, s.level);
         const sc = isActiveRightReturn
           ? Math.min(rawSc, 16.0)
           : isStuckRightReturn
@@ -709,14 +743,14 @@ export class MPPIPlanner {
       // 1a. Strict non-borrow centerline barrier & "让速不让道" lane holding
       if (!allowOncomingBorrow && !allowReverse && !useLocalTarget && hasLaneFn) {
         if (!laneSampled) {
-          costmap.sampleLaneInfo(s.x, s.y, s.theta, laneInfo, cosT, sinT);
+          costmap.sampleLaneInfo(s.x, s.y, s.theta, laneInfo, cosT, sinT, s.level);
           laneSampled = true;
         }
         if (laneInfo.onRoad) {
           const sameStartRoad =
             startOnRoad &&
             laneInfo.dirX * startRoadDirX + laneInfo.dirY * startRoadDirY > 0.72;
-          if (laneInfo.absProj > 0.35) {
+          if (!laneInfo.isOneWay && laneInfo.absProj > 0.35) {
             const signedSide = laneInfo.signedOff * laneInfo.desiredSign;
             if (signedSide < -0.15) {
               if (isActiveRightReturn) {
@@ -804,7 +838,7 @@ export class MPPIPlanner {
         hasLaneFn
       ) {
         if (!laneSampled) {
-          costmap.sampleLaneInfo(s.x, s.y, s.theta, laneInfo, cosT, sinT);
+          costmap.sampleLaneInfo(s.x, s.y, s.theta, laneInfo, cosT, sinT, s.level);
           laneSampled = true;
         }
         if (
@@ -843,7 +877,7 @@ export class MPPIPlanner {
       } else {
         const curv = Math.abs(Math.tan(s.delta)) / s.wheelbase;
         const vCurvMax = Math.sqrt(maxLatAccel / Math.max(curv, 0.01));
-        const vRef = Math.min(targetSpeed, vCurvMax);
+        const vRef = Math.min(stepTargetSpeed, vCurvMax);
         if (s.v > vRef) {
           const overspeed = s.v - vRef;
           cost += overspeed * overspeed * 14.0;
@@ -868,7 +902,7 @@ export class MPPIPlanner {
         let nearStopLane = atStopLine || hasYieldStop;
         if (!nearStopLane && hasLaneFn) {
           if (!laneSampled) {
-            costmap.sampleLaneInfo(s.x, s.y, s.theta, laneInfo, cosT, sinT);
+            costmap.sampleLaneInfo(s.x, s.y, s.theta, laneInfo, cosT, sinT, s.level);
             laneSampled = true;
           }
           nearStopLane = laneInfo.onRoad;
@@ -887,8 +921,8 @@ export class MPPIPlanner {
         } else {
           const fd =
             allowOncomingBorrow && flowField.sampleUndirectedDist
-              ? flowField.sampleUndirectedDist(s.x, s.y)
-              : flowField.sampleDist(s.x, s.y);
+              ? flowField.sampleUndirectedDist(s.x, s.y, s.level)
+              : flowField.sampleDist(s.x, s.y, s.level);
           cost += (fd - startDist) * 2.2;
         }
       }
@@ -905,8 +939,8 @@ export class MPPIPlanner {
     } else {
       const endDist =
         allowOncomingBorrow && flowField.sampleUndirectedDist
-          ? flowField.sampleUndirectedDist(s.x, s.y)
-          : flowField.sampleDist(s.x, s.y);
+          ? flowField.sampleUndirectedDist(s.x, s.y, s.level)
+          : flowField.sampleDist(s.x, s.y, s.level);
       cost += (endDist - startDist) * 26.0;
       if (startGuideS >= 0) {
         queryTurnGuide(turnGuide, s.x, s.y, guideOut);
@@ -917,7 +951,7 @@ export class MPPIPlanner {
         }
       }
       if (needTurnAround) {
-        const endGrad = flowField.sampleGradient(s.x, s.y, allowOncomingBorrow);
+        const endGrad = flowField.sampleGradient(s.x, s.y, allowOncomingBorrow, s.level);
         cost += Math.abs(angleDiff(Math.atan2(endGrad.y, endGrad.x), s.theta)) * 22.0;
       }
       // Terminal goal braking/alignment when close to goal
@@ -965,10 +999,11 @@ export class MPPIPlanner {
     );
     this.sampleColoredNoiseCandidates(1.50, 0.20);
 
+    const egoLv = ego.level || 0;
     const startDist =
       allowOncomingBorrow && !localTarget && flowField.sampleUndirectedDist
-        ? flowField.sampleUndirectedDist(ego.x, ego.y)
-        : flowField.sampleDist(ego.x, ego.y);
+        ? flowField.sampleUndirectedDist(ego.x, ego.y, egoLv)
+        : flowField.sampleDist(ego.x, ego.y, egoLv);
 
     let minCost = Infinity;
     let bestIdx = 0;
@@ -1130,6 +1165,8 @@ export class MPPIPlanner {
       (ego.v < driverParams.targetSpeed * 0.72 || this.uAccel[0] < -0.5)
     ) {
       if (ruleCtx.yieldReason === 'pedestrian_yield') mode = '礼让行人';
+      else if (ruleCtx.yieldReason === 'ramp_merge') mode = '匝道汇入';
+      else if (ruleCtx.yieldReason === 'hierarchy_yield') mode = '主路让行';
       else if (ruleCtx.yieldReason === 'oncoming_intruder') mode = '对向礼让';
       else if (ruleCtx.yieldReason === 'borrow_wait') mode = '借道等待';
       else if (ruleCtx.yieldReason === 'roundabout') mode = '环岛让行';

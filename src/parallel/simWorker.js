@@ -80,20 +80,20 @@ function allocProxies(count) {
   }
 }
 
-function lookupFlowField(key, x, y, radius = 4.5) {
+function lookupFlowField(key, x, y, radius = 4.5, goalLevel = 0) {
   if (key && flowFields.has(key)) return flowFields.get(key);
   if (key && costmap.flowFieldCache && costmap.flowFieldCache.has(key)) {
     const ff = costmap.flowFieldCache.get(key);
     flowFields.set(key, ff);
     return ff;
   }
-  const ckey = flowFieldCacheKey(x, y, radius);
+  const ckey = flowFieldCacheKey(x, y, radius, goalLevel);
   if (costmap.flowFieldCache && costmap.flowFieldCache.has(ckey)) {
     const ff = costmap.flowFieldCache.get(ckey);
     flowFields.set(ckey, ff);
     return ff;
   }
-  const ff = getCachedFlowField(costmap, x, y, radius);
+  const ff = getCachedFlowField(costmap, x, y, radius, goalLevel);
   if (key) flowFields.set(key, ff);
   flowFields.set(ckey, ff);
   return ff;
@@ -144,10 +144,10 @@ function handleBuildFlowFields(msg, reply) {
   const items = new Array(tasks.length);
   for (let i = 0; i < tasks.length; i++) {
     const t = tasks[i];
-    const ff = new FlowField(costmap, t.x, t.y, t.radius, { useSharedBuffer: useShared });
+    const ff = new FlowField(costmap, t.x, t.y, t.radius, { useSharedBuffer: useShared, goalLevel: t.goalLevel || 0 });
     registerCachedFlowField(costmap, t.key, ff);
     flowFields.set(t.key, ff);
-    flowFields.set(flowFieldCacheKey(ff.goalX, ff.goalY, ff.goalRadius), ff);
+    flowFields.set(flowFieldCacheKey(ff.goalX, ff.goalY, ff.goalRadius, ff.goalLevel || 0), ff);
     items[i] = ff.serialize(t.key);
   }
   reply({ type: 'flowFieldsBuilt', workerId, items });
@@ -160,7 +160,7 @@ function handleRegisterFlowFields(msg, reply) {
     const ff = FlowField.fromSerialized(costmap, item);
     registerCachedFlowField(costmap, item.cacheKey, ff);
     flowFields.set(item.cacheKey, ff);
-    flowFields.set(flowFieldCacheKey(ff.goalX, ff.goalY, ff.goalRadius), ff);
+    flowFields.set(flowFieldCacheKey(ff.goalX, ff.goalY, ff.goalRadius, ff.goalLevel || 0), ff);
   }
   reply({ type: 'flowFieldsRegistered', workerId });
 }
@@ -217,7 +217,7 @@ function exportAgents(slots) {
       arbiterState: { ...arbiterState },
       laneChangerState: laneChanger.getState(),
       lastPlanTime: controller.lastPlanTime,
-      flowFieldKey: flowFieldCacheKey(flowField.goalX, flowField.goalY, flowField.goalRadius),
+      flowFieldKey: flowFieldCacheKey(flowField.goalX, flowField.goalY, flowField.goalRadius, flowField.goalLevel || 0),
       planner: {
         rngState: mppi.rng.getState(),
         uAccel: mppi.uAccel,
@@ -254,7 +254,7 @@ function importAgents(agents) {
       perception,
     } = snapshot;
     const vehicle = Object.assign(new Vehicle(), state.vehicle);
-    const flowField = lookupFlowField(flowFieldKey, state.goal.x, state.goal.y, state.goal.radius);
+    const flowField = lookupFlowField(flowFieldKey, state.goal.x, state.goal.y, state.goal.radius, state.goal.level || 0);
     const controller = new AgentController({ ...state, vehicle, flowField, costmap });
     const restoredRuleCtx = state.lastRuleCtx
       ? {
@@ -294,7 +294,7 @@ function applySyncOps(ops) {
     switch (op.kind) {
       case 'add': {
         const veh = new Vehicle(op.vehicle);
-        const ff = lookupFlowField(op.flowFieldKey, op.goal.x, op.goal.y, op.goal.radius || 4.5);
+        const ff = lookupFlowField(op.flowFieldKey, op.goal.x, op.goal.y, op.goal.radius || 4.5, op.goal.level || 0);
         const ctrl = new AgentController({
           vehicle: veh,
           isEgo: Boolean(op.isEgo),
@@ -328,9 +328,10 @@ function applySyncOps(ops) {
       case 'setGoal': {
         const entry = ownedAgents.get(op.slotIdx);
         if (!entry) break;
-        const ff = lookupFlowField(op.flowFieldKey, op.x, op.y, op.radius || 4.5);
+        const gLv = op.goalLevel || 0;
+        const ff = lookupFlowField(op.flowFieldKey, op.x, op.y, op.radius || 4.5, gLv);
         const ctrl = entry.controller;
-        ctrl.goal = { x: ff.goalX, y: ff.goalY, radius: op.radius || 4.5 };
+        ctrl.goal = { x: ff.goalX, y: ff.goalY, radius: op.radius || 4.5, level: gLv };
         ctrl.goalNodeIndex = op.goalNodeIndex !== undefined ? op.goalNodeIndex : -1;
         ctrl.flowField = ff;
         ctrl.hybridPath = [];
@@ -357,6 +358,8 @@ function applySyncOps(ops) {
         v.x = op.x;
         v.y = op.y;
         v.theta = op.theta;
+        v.level = op.level || 0;
+        v.z = op.z !== undefined ? op.z : v.level;
         v.v = op.v;
         v.delta = 0;
         v.a = 0;
@@ -371,8 +374,9 @@ function applySyncOps(ops) {
         ctrl.waitingAtRedLight = false;
         ctrl.mppi.reset(op.mppiSeed !== undefined ? op.mppiSeed : ctrl.seed + 101);
         ctrl.perception.reset(ctrl.seed + 17);
-        const ff = lookupFlowField(op.flowFieldKey, op.goal.x, op.goal.y, op.goal.radius || 4.5);
-        ctrl.goal = { x: ff.goalX, y: ff.goalY, radius: op.goal.radius || 4.5 };
+        const gLv = op.goal.level || 0;
+        const ff = lookupFlowField(op.flowFieldKey, op.goal.x, op.goal.y, op.goal.radius || 4.5, gLv);
+        ctrl.goal = { x: ff.goalX, y: ff.goalY, radius: op.goal.radius || 4.5, level: gLv };
         ctrl.goalNodeIndex = op.goalNodeIndex !== undefined ? op.goalNodeIndex : -1;
         ctrl.flowField = ff;
         ctrl.hybridPath = [];
@@ -487,6 +491,8 @@ function handleStep(msg, reply) {
     sp.circleOffset = stalledBuf[o + 5];
     sp.circleRadius = stalledBuf[o + 6];
     sp.id = `stall-${stalledBuf[o + 7] | 0}`;
+    sp.z = stalledBuf[o + 8];
+    sp.level = stalledBuf[o + 9] | 0;
     activeStallList.push(sp);
   }
 
@@ -559,6 +565,8 @@ function handleStep(msg, reply) {
     resBuf[rOff + 5] = plannedThisStep ? 1 : 0;
     resBuf[rOff + 6] = ctrl.flowField.goalX;
     resBuf[rOff + 7] = ctrl.flowField.goalY;
+    resBuf[rOff + 8] = ctrl.flowField.goalLevel || 0;
+    resBuf[rOff + 9] = costmap.sampleRoadClass ? costmap.sampleRoadClass(ctrl.vehicle.x, ctrl.vehicle.y, ctrl.vehicle.level || 0) : 0;
 
     if (exportAllPlans && plannedThisStep) {
       packTrajectory(trajBuf, trajLenBuf, slotIdx, ctrl.mppi.lastBestTraj);

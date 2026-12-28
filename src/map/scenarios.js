@@ -1,5 +1,6 @@
 import { rectanglePolygon } from '../core/math.js';
 import { buildGridPedestrianMap, buildUrbanGridPedestrianMap } from './pedestrianMap.js';
+import { buildHierarchicalCityScenario, buildCloverleafScenario } from './overpassBuilder.js';
 
 export const WORLD_WIDTH = 120;
 export const WORLD_HEIGHT = 80;
@@ -1292,6 +1293,8 @@ function buildPlazaChaosScenario() {
 }
 
 export const SCENARIO_LIST = [
+  buildHierarchicalCityScenario,
+  buildCloverleafScenario,
   buildUrbanGridScenario,
   buildParametricCityScenario,
   buildFiveWayScenario,
@@ -1303,6 +1306,12 @@ export const SCENARIO_LIST = [
 export function createScenario(id = 'five_way') {
   let s;
   switch (id) {
+    case 'hierarchical_city':
+      s = buildHierarchicalCityScenario();
+      break;
+    case 'cloverleaf_interchange':
+      s = buildCloverleafScenario();
+      break;
     case 'urban_grid':
       s = buildUrbanGridScenario();
       break;
@@ -1328,6 +1337,11 @@ export function createScenario(id = 'five_way') {
   if (!s.crosswalks) s.crosswalks = [];
   if (!s.sidewalkPolygons) s.sidewalkPolygons = [];
   if (s.sidewalkGraph === undefined) s.sidewalkGraph = null;
+  if (!s.numLevels) s.numLevels = 1;
+  if (!s.elevatedRoadPolygons) s.elevatedRoadPolygons = [];
+  if (!s.ramps) s.ramps = [];
+  if (!s.bridgePiers) s.bridgePiers = [];
+  if (s.enableRoadHierarchy === undefined) s.enableRoadHierarchy = false;
   return s;
 }
 

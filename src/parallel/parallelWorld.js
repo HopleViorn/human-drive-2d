@@ -1,5 +1,5 @@
 import { obbIntersect, obbCircleIntersect, twoCircleMinDist } from '../core/math.js';
-import { DRIVER_PRESETS } from '../core/presets.js';
+import { DRIVER_PRESETS, RULE_GEOMETRY } from '../core/presets.js';
 import { SpatialGrid } from '../core/spatialGrid.js';
 import { createScenario } from '../map/scenarios.js';
 import { CostMap } from '../map/costmap.js';
@@ -413,20 +413,20 @@ export class ParallelSimulationWorld {
   _collectInitialFlowFieldTasks() {
     const tasks = [];
     const seen = new Set();
-    const addTask = (x, y, radius) => {
-      const key = flowFieldCacheKey(x, y, radius);
+    const addTask = (x, y, radius, goalLevel = 0) => {
+      const key = flowFieldCacheKey(x, y, radius, goalLevel);
       if (seen.has(key)) return;
       seen.add(key);
-      tasks.push({ key, x, y, radius });
+      tasks.push({ key, x, y, radius, goalLevel });
     };
 
-    addTask(this.scenario.goal.x, this.scenario.goal.y, this.scenario.goal.radius || 4.5);
+    addTask(this.scenario.goal.x, this.scenario.goal.y, this.scenario.goal.radius || 4.5, this.scenario.goal.level || 0);
     if (this.scenario.entryPortals && this.scenario.exitPortals && this.scenario.exitPortals.length >= 2) {
-      for (const p of this.scenario.exitPortals) addTask(p.x, p.y, 5.2);
+      for (const p of this.scenario.exitPortals) addTask(p.x, p.y, 5.2, p.level || 0);
     } else if (this.scenario.networkNodes && this.scenario.networkNodes.length >= 2) {
-      for (const n of this.scenario.networkNodes) addTask(n.x, n.y, 5.0);
+      for (const n of this.scenario.networkNodes) addTask(n.x, n.y, 5.0, n.level || 0);
     } else {
-      for (const r of this.scenario.npcRoutes || []) addTask(r.goal.x, r.goal.y, 4.8);
+      for (const r of this.scenario.npcRoutes || []) addTask(r.goal.x, r.goal.y, 4.8, r.goal.level || 0);
     }
     return tasks;
   }
@@ -464,13 +464,13 @@ export class ParallelSimulationWorld {
     );
   }
 
-  async _ensureFlowField(x, y, radius = 4.5) {
-    const key = flowFieldCacheKey(x, y, radius);
+  async _ensureFlowField(x, y, radius = 4.5, goalLevel = 0) {
+    const key = flowFieldCacheKey(x, y, radius, goalLevel);
     if (this.costmap.flowFieldCache && this.costmap.flowFieldCache.has(key)) {
       return { key, ff: this.costmap.flowFieldCache.get(key) };
     }
     const r = await this.workers[0].call(
-      { type: 'buildFlowFields', tasks: [{ key, x, y, radius }] },
+      { type: 'buildFlowFields', tasks: [{ key, x, y, radius, goalLevel }] },
       'flowFieldsBuilt'
     );
     const item = r.items[0];
@@ -486,23 +486,32 @@ export class ParallelSimulationWorld {
     return { key, ff };
   }
 
-  _canSpawnAt(x, y, minClear = 12.0) {
-    if (!this.costmap.isWalkableWorld(x, y)) return false;
+  _canSpawnAt(x, y, minClear = 12.0, level = 0) {
+    if (!this.costmap.isWalkableWorld(x, y, level)) return false;
+    const z = this.costmap.sampleElevation(x, y, level);
+    const sep = RULE_GEOMETRY.elevationSep;
     const nearby = this.spatialGrid.queryRadius(x, y, minClear, this._queryBuf);
-    if (nearby.length > 0) return false;
+    for (let i = 0; i < nearby.length; i++) {
+      const v = nearby[i];
+      if (Math.abs((v.z !== undefined ? v.z : (v.level || 0)) - z) < sep) return false;
+    }
     for (let i = 0; i < this.stalledCars.length; i++) {
       const sc = this.stalledCars[i];
+      if (Math.abs((sc.z !== undefined ? sc.z : (sc.level || 0)) - z) >= sep) continue;
       if ((x - sc.x) ** 2 + (y - sc.y) ** 2 < 90.25) return false;
     }
     return true;
   }
 
-  _hasVehicleAheadInLane(x, y, theta, minAhead = 13.0) {
+  _hasVehicleAheadInLane(x, y, theta, minAhead = 13.0, level = 0) {
     const fx = Math.cos(theta);
     const fy = Math.sin(theta);
+    const z = this.costmap.sampleElevation(x, y, level);
+    const sep = RULE_GEOMETRY.elevationSep;
     const nearby = this.spatialGrid.queryRadius(x, y, minAhead + 1.0, this._queryBuf);
     for (let i = 0; i < nearby.length; i++) {
       const v = nearby[i];
+      if (Math.abs((v.z !== undefined ? v.z : (v.level || 0)) - z) >= sep) continue;
       const dx = v.x - x;
       const dy = v.y - y;
       const along = dx * fx + dy * fy;
@@ -542,6 +551,7 @@ export class ParallelSimulationWorld {
       waitingAtRedLight: false,
       hybridTriggers: 0,
       phantomTriggers: 0,
+      roadClass: 0,
       lastPerception: createEmptyPerception(),
       hybridPath: [],
       mppi: { lastSamples: [], lastBestTraj: [] },
@@ -579,12 +589,19 @@ export class ParallelSimulationWorld {
         targetSpeed,
         patienceSec: Math.max(0.7, base.patienceSec + (tm.rng() - 0.5) * 0.6),
       };
-      const initV = Math.min(targetSpeed * initSpeedRatio, initSpeedCap);
+      const spawnLv = spawn.level || 0;
+      const spawnZ = this.costmap.sampleElevation(spawn.x, spawn.y, spawnLv);
+      const goalLv = goal.level || 0;
+      const initV = this.costmap.hasRoadHierarchy
+        ? Math.min((this.costmap.getEffectiveSpeedLimit(spawn.x, spawn.y, spawnLv) || targetSpeed) * 0.72, spawnLv > 0 ? 10.2 : 6.2)
+        : Math.min(targetSpeed * initSpeedRatio, initSpeedCap);
       const vehOpts = {
         id: `agent-${idx}`,
         x: spawn.x,
         y: spawn.y,
         theta: spawn.theta,
+        level: spawnLv,
+        z: spawnZ,
         v: initV,
         color: PERSONALITY_COLORS[presetId],
         routeIndex,
@@ -592,7 +609,7 @@ export class ParallelSimulationWorld {
         maxTrail: 36,
       };
       const goalRadius = tm.isPortalMode || tm.isNetworkMode ? 5.2 : 4.8;
-      const ffKey = flowFieldCacheKey(goal.x, goal.y, goalRadius);
+      const ffKey = flowFieldCacheKey(goal.x, goal.y, goalRadius, goalLv);
       const ff = this.costmap.flowFieldCache.get(ffKey);
       const slotIdx = this._allocateSlot(false);
       const { workerId, planSlot } = this._pickWorkerAndPlanSlot(false);
@@ -610,7 +627,7 @@ export class ParallelSimulationWorld {
         planSlot,
         idNum: idx,
         routeIndex,
-        goal: { x: goal.x, y: goal.y, radius: goalRadius },
+        goal: { x: goal.x, y: goal.y, radius: goalRadius, level: goalLv },
         goalNodeIndex,
         flowField: ff,
       });
@@ -627,7 +644,7 @@ export class ParallelSimulationWorld {
         seed,
         planSlot,
         routeIndex,
-        goal: { x: goal.x, y: goal.y, radius: goalRadius },
+        goal: { x: goal.x, y: goal.y, radius: goalRadius, level: goalLv },
         goalNodeIndex,
         flowFieldKey: ffKey,
         simTime,
@@ -645,8 +662,9 @@ export class ParallelSimulationWorld {
         const minClear = targetTotal > 80 ? 10.5 : 13.5;
         for (let i = 0; i < order.length && needed > 0; i++) {
           const start = pool[order[i]];
-          if (!this._canSpawnAt(start.x, start.y, minClear)) continue;
-          const pick = tm.pickForwardExit(start.x, start.y, start.theta);
+          const sLv = start.level || 0;
+          if (!this._canSpawnAt(start.x, start.y, minClear, sLv)) continue;
+          const pick = tm.pickForwardExit(start.x, start.y, start.theta, null, sLv);
           addOne(start, pick.node, null, -1, pick.index, 0.72, 6.2);
         }
         if (needed > 0 && this.scenario.extraSpawns && this.scenario.extraSpawns.length > 0) {
@@ -655,8 +673,9 @@ export class ParallelSimulationWorld {
           const extraClear = targetTotal > 80 ? 10.5 : 12.0;
           for (let i = 0; i < eOrder.length && needed > 0; i++) {
             const start = extras[eOrder[i]];
-            if (!this._canSpawnAt(start.x, start.y, extraClear)) continue;
-            const pick = tm.pickForwardExit(start.x, start.y, start.theta);
+            const sLv = start.level || 0;
+            if (!this._canSpawnAt(start.x, start.y, extraClear, sLv)) continue;
+            const pick = tm.pickForwardExit(start.x, start.y, start.theta, null, sLv);
             addOne(start, pick.node, null, -1, pick.index, 0.72, 6.2);
           }
         }
@@ -667,9 +686,10 @@ export class ParallelSimulationWorld {
       const order = tm.shuffleIndices(entries.length);
       for (let i = 0; i < order.length && needed > 0; i++) {
         const entry = entries[order[i]];
-        if (!this._canSpawnAt(entry.x, entry.y, 15.0)) continue;
-        if (this._hasVehicleAheadInLane(entry.x, entry.y, entry.theta, 13.0)) continue;
-        const pick = tm.pickForwardExit(entry.x, entry.y, entry.theta);
+        const eLv = entry.level || 0;
+        if (!this._canSpawnAt(entry.x, entry.y, 15.0, eLv)) continue;
+        if (this._hasVehicleAheadInLane(entry.x, entry.y, entry.theta, 13.0, eLv)) continue;
+        const pick = tm.pickForwardExit(entry.x, entry.y, entry.theta, null, eLv);
         addOne(entry, pick.node, null, -1, pick.index, 0.68, 5.8);
       }
       if (needed > 20) {
@@ -681,8 +701,9 @@ export class ParallelSimulationWorld {
           const fOrder = tm.shuffleIndices(fallback.length);
           for (let i = 0; i < fOrder.length && needed > 0; i++) {
             const start = fallback[fOrder[i]];
-            if (!this._canSpawnAt(start.x, start.y, 11.5)) continue;
-            const pick = tm.pickForwardExit(start.x, start.y, start.theta);
+            const sLv = start.level || 0;
+            if (!this._canSpawnAt(start.x, start.y, 11.5, sLv)) continue;
+            const pick = tm.pickForwardExit(start.x, start.y, start.theta, null, sLv);
             addOne(start, pick.node, null, -1, pick.index, 0.68, 5.8);
           }
         }
@@ -754,6 +775,8 @@ export class ParallelSimulationWorld {
       x: c.x,
       y: c.y,
       theta: c.theta || 0,
+      level: c.level || 0,
+      z: c.z !== undefined ? c.z : this.costmap.sampleElevation(c.x, c.y, c.level || 0),
       v: 0,
       length: c.length || 4.4,
       width: c.width || 1.95,
@@ -789,14 +812,19 @@ export class ParallelSimulationWorld {
 
     // Slot 0 = Ego
     const goalRadius = this.scenario.goal.radius || 4.5;
-    const egoFfKey = flowFieldCacheKey(this.scenario.goal.x, this.scenario.goal.y, goalRadius);
+    const goalLevel = this.scenario.goal.level || 0;
+    const egoStartLv = this.scenario.egoStart.level || 0;
+    const egoStartZ = this.costmap.sampleElevation(this.scenario.egoStart.x, this.scenario.egoStart.y, egoStartLv);
+    const egoFfKey = flowFieldCacheKey(this.scenario.goal.x, this.scenario.goal.y, goalRadius, goalLevel);
     const egoFf = this.costmap.flowFieldCache.get(egoFfKey);
     const egoVehOpts = {
       id: 'ego',
       x: this.scenario.egoStart.x,
       y: this.scenario.egoStart.y,
       theta: this.scenario.egoStart.theta,
-      v: 2.2,
+      level: egoStartLv,
+      z: egoStartZ,
+      v: this.costmap.hasRoadHierarchy && egoStartLv > 0 ? 8.5 : 2.2,
       color: '#38bdf8',
       isEgo: true,
       maxTrail: 260,
@@ -814,7 +842,7 @@ export class ParallelSimulationWorld {
       workerId: egoAssign.workerId,
       planSlot: egoAssign.planSlot,
       idNum: 0,
-      goal: { x: this.scenario.goal.x, y: this.scenario.goal.y, radius: goalRadius },
+      goal: { x: this.scenario.goal.x, y: this.scenario.goal.y, radius: goalRadius, level: goalLevel },
       flowField: egoFf,
     });
     this._pendingOps[egoAssign.workerId].push({
@@ -828,7 +856,7 @@ export class ParallelSimulationWorld {
       baseRuleWeight: this.driverParams.ruleWeight,
       seed: this.seed,
       planSlot: egoAssign.planSlot,
-      goal: { x: this.scenario.goal.x, y: this.scenario.goal.y, radius: goalRadius },
+      goal: { x: this.scenario.goal.x, y: this.scenario.goal.y, radius: goalRadius, level: goalLevel },
       flowFieldKey: egoFfKey,
       simTime: 0,
     });
@@ -952,11 +980,14 @@ export class ParallelSimulationWorld {
   findAnyAgentAt(x, y, maxDist = 3.6) {
     let best = null;
     let bestD = maxDist;
+    let bestLv = -1;
     for (const a of this._mirrorBySlot.values()) {
       const v = a.vehicle;
       const d = Math.hypot(x - v.x, y - v.y);
-      if (d < bestD) {
+      const lv = v.level || 0;
+      if (d < maxDist && (lv > bestLv || (lv === bestLv && d < bestD))) {
         bestD = d;
+        bestLv = lv;
         best = a;
       }
     }
@@ -1080,14 +1111,14 @@ export class ParallelSimulationWorld {
     }
   }
 
-  setGoal(x, y, radius = 4.5) {
+  setGoal(x, y, radius = 4.5, level = 0) {
     return this._enqueue(async () => {
-      const snapped = this.costmap.getNearestWalkable(x, y, 12);
+      const snapped = this.costmap.getNearestWalkable(x, y, 12, level);
       if (!snapped) return false;
-      const { key, ff } = await this._ensureFlowField(snapped.x, snapped.y, radius);
-      this.egoController.goal = { x: ff.goalX, y: ff.goalY, radius };
+      const { key, ff } = await this._ensureFlowField(snapped.x, snapped.y, radius, level);
+      this.egoController.goal = { x: ff.goalX, y: ff.goalY, radius, level };
       this.egoController.flowField = ff;
-      this.scenario.goal = { x: ff.goalX, y: ff.goalY, radius };
+      this.scenario.goal = { x: ff.goalX, y: ff.goalY, radius, level };
       this.stats.goalReached = false;
       this.goalHoldTimer = 0;
       this._pendingOps[0].push({
@@ -1096,6 +1127,7 @@ export class ParallelSimulationWorld {
         x: ff.goalX,
         y: ff.goalY,
         radius,
+        goalLevel: level,
         flowFieldKey: key,
         simTime: this.simTime,
       });
@@ -1104,16 +1136,24 @@ export class ParallelSimulationWorld {
     });
   }
 
-  addStalledCar(x, y, theta = this.ego.theta) {
-    const snapped = this.costmap.getNearestWalkable(x, y, 4);
+  addStalledCar(x, y, theta = this.ego.theta, level = 0) {
+    const snapped = this.costmap.getNearestWalkable(x, y, 4, level);
     if (!snapped) return null;
-    if (Math.hypot(snapped.x - this.ego.x, snapped.y - this.ego.y) < 3.5) return null;
+    const z = this.costmap.sampleElevation(snapped.x, snapped.y, level);
+    if (
+      Math.abs((this.ego.z !== undefined ? this.ego.z : (this.ego.level || 0)) - z) < RULE_GEOMETRY.elevationSep &&
+      Math.hypot(snapped.x - this.ego.x, snapped.y - this.ego.y) < 3.5
+    ) {
+      return null;
+    }
     if (this.stalledCars.length >= MAX_STALLED) return null;
     const car = new Vehicle({
       id: `user-stall-${this.userStallSeq++}`,
       x: snapped.x,
       y: snapped.y,
       theta,
+      level,
+      z,
       v: 0,
       length: 4.4,
       width: 1.95,
@@ -1129,10 +1169,12 @@ export class ParallelSimulationWorld {
   moveStalledCar(id, x, y) {
     const car = this.stalledCars.find((c) => c.id === id);
     if (!car) return false;
-    const snapped = this.costmap.getNearestWalkable(x, y, 3);
+    const lv = car.level || 0;
+    const snapped = this.costmap.getNearestWalkable(x, y, 3, lv);
     if (!snapped) return false;
     car.x = snapped.x;
     car.y = snapped.y;
+    car.z = this.costmap.sampleElevation(snapped.x, snapped.y, lv);
     this._stalledDirty = true;
     return true;
   }
@@ -1180,6 +1222,8 @@ export class ParallelSimulationWorld {
       buf[o + 5] = c.circleOffset;
       buf[o + 6] = c.circleRadius;
       buf[o + 7] = i + 1;
+      buf[o + 8] = c.z !== undefined ? c.z : (c.level || 0);
+      buf[o + 9] = c.level || 0;
     }
     this._stalledDirty = false;
   }
@@ -1197,11 +1241,13 @@ export class ParallelSimulationWorld {
       const m = this._allAgentsCache[i];
       if (m.isEgo) continue;
       const v = m.vehicle;
+      const vLv = v.level || 0;
       const distGoal = Math.hypot(v.x - m.flowField.goalX, v.y - m.flowField.goalY);
-      const offRoad = !this.costmap.isWalkableWorld(v.x, v.y);
+      const goalLevelMatch = Math.abs((v.z !== undefined ? v.z : vLv) - (m.flowField.goalLevel || 0)) < 0.45;
+      const offRoad = !this.costmap.isWalkableWorld(v.x, v.y, vLv);
 
       if (tm.isPortalMode) {
-        if (distGoal < 6.0) {
+        if (distGoal < 6.0 && goalLevelMatch) {
           tm.tripsCompleted++;
           toRemove.push(m);
           continue;
@@ -1212,21 +1258,27 @@ export class ParallelSimulationWorld {
           for (let tries = 0; tries < 8; tries++) {
             const ni = Math.floor(tm.rng() * entries.length);
             const node = entries[ni];
+            const nLv = node.level || 0;
             if (
-              this._canSpawnAt(node.x, node.y, 15.0) &&
-              !this._hasVehicleAheadInLane(node.x, node.y, node.theta, 13.0)
+              this._canSpawnAt(node.x, node.y, 15.0, nLv) &&
+              !this._hasVehicleAheadInLane(node.x, node.y, node.theta, 13.0, nLv)
             ) {
-              const pick = tm.pickForwardExit(node.x, node.y, node.theta);
-              const ffKey = flowFieldCacheKey(pick.node.x, pick.node.y, 5.2);
+              const pick = tm.pickForwardExit(node.x, node.y, node.theta, null, nLv);
+              const gLv = pick.node.level || 0;
+              const ffKey = flowFieldCacheKey(pick.node.x, pick.node.y, 5.2, gLv);
               const ff = this.costmap.flowFieldCache.get(ffKey);
               v.x = node.x;
               v.y = node.y;
               v.theta = node.theta;
-              v.v = Math.min(m.driverParams.targetSpeed * 0.68, 5.8);
+              v.level = nLv;
+              v.z = this.costmap.sampleElevation(node.x, node.y, nLv);
+              v.v = this.costmap.hasRoadHierarchy && nLv > 0
+                ? Math.min(m.driverParams.targetSpeed * 0.9, 9.8)
+                : Math.min(m.driverParams.targetSpeed * 0.68, 5.8);
               v.delta = 0;
               v.trail = [];
               m.stuckTotalSec = 0;
-              m.goal = { x: pick.node.x, y: pick.node.y, radius: 5.2 };
+              m.goal = { x: pick.node.x, y: pick.node.y, radius: 5.2, level: gLv };
               m.goalNodeIndex = pick.index;
               m.flowField = ff;
               writeVehicleToBuf(this.buffers.inVeh, m.slotIdx, v, FLAG_ACTIVE);
@@ -1237,6 +1289,8 @@ export class ParallelSimulationWorld {
                 x: node.x,
                 y: node.y,
                 theta: node.theta,
+                level: nLv,
+                z: v.z,
                 v: v.v,
                 mppiSeed: m.seed + 101 + Math.floor(this.simTime * 10),
                 goal: m.goal,
@@ -1339,10 +1393,14 @@ export class ParallelSimulationWorld {
       else this.pairCooldowns.set(k, cd - dt);
     }
 
+    const elevSep = RULE_GEOMETRY.elevationSep;
+    const egoZ = this.ego.z !== undefined ? this.ego.z : (this.ego.level || 0);
     if (this.egoCooldown <= 0) {
       let egoHit = false;
       for (let i = 0; i < this.stalledCars.length; i++) {
-        if (obbIntersect(this.ego, this.stalledCars[i])) {
+        const sc = this.stalledCars[i];
+        if (Math.abs((sc.z !== undefined ? sc.z : (sc.level || 0)) - egoZ) >= elevSep) continue;
+        if (obbIntersect(this.ego, sc)) {
           egoHit = true;
           this.stats.collisions++;
           this.stats.allAgentCollisions++;
@@ -1350,7 +1408,7 @@ export class ParallelSimulationWorld {
           break;
         }
       }
-      if (!egoHit && this.costmap.sampleWallDist(this.ego.x, this.ego.y) < 0.55) {
+      if (!egoHit && this.costmap.sampleWallDist(this.ego.x, this.ego.y, this.ego.level || 0) < 0.55) {
         this.stats.wallContacts++;
         this.stats.collisions++;
         this.stats.allAgentCollisions++;
@@ -1362,10 +1420,12 @@ export class ParallelSimulationWorld {
     this._spatialGridValid = true;
     for (let i = 0; i < allVehicles.length; i++) {
       const a = allVehicles[i];
+      const aZ = a.z !== undefined ? a.z : (a.level || 0);
       const nearby = this.spatialGrid.queryRadius(a.x, a.y, 5.5, this._queryBuf);
       for (let j = 0; j < nearby.length; j++) {
         const b = nearby[j];
         if (!(a.id < b.id)) continue;
+        if (Math.abs(aZ - (b.z !== undefined ? b.z : (b.level || 0))) >= elevSep) continue;
         const dx = a.x - b.x;
         const dy = a.y - b.y;
         if (dx * dx + dy * dy > 26) continue;
@@ -1386,6 +1446,7 @@ export class ParallelSimulationWorld {
     if (peds.length > 0) {
       for (let i = 0; i < allVehicles.length; i++) {
         const v = allVehicles[i];
+        if ((v.z !== undefined ? v.z : (v.level || 0)) >= elevSep) continue;
         const nearPeds = this.pedSpatialGrid.queryRadius(v.x, v.y, 4.0, this._pedQueryBuf);
         for (let j = 0; j < nearPeds.length; j++) {
           const p = nearPeds[j];
@@ -1415,12 +1476,15 @@ export class ParallelSimulationWorld {
     const goalRadius = this.scenario.networkNodes ? 5.0 : 4.8;
     let chosen = null;
 
+    const egoLv = this.ego.level || 0;
     for (let attempt = 0; attempt < exits.length; attempt++) {
       const idx = (this.goalExitCursor + 1 + attempt) % exits.length;
       const cand = exits[idx];
       if (Math.hypot(cand.x - this.ego.x, cand.y - this.ego.y) <= minDist) continue;
-      const { ff } = await this._ensureFlowField(cand.x, cand.y, goalRadius);
-      const g = ff.sampleGradient(this.ego.x, this.ego.y);
+      const { ff } = await this._ensureFlowField(cand.x, cand.y, goalRadius, cand.level || 0);
+      const d = ff.sampleDist(this.ego.x, this.ego.y, egoLv);
+      if (!Number.isFinite(d) || d >= ff.maxFiniteDist + 50) continue;
+      const g = ff.sampleGradient(this.ego.x, this.ego.y, false, egoLv);
       if (g.x * fx + g.y * fy > 0.35) {
         this.goalExitCursor = idx;
         chosen = cand;
@@ -1438,10 +1502,11 @@ export class ParallelSimulationWorld {
       }
     }
     if (!chosen) chosen = exits[(this.goalExitCursor + 1) % exits.length];
-    const { key, ff } = await this._ensureFlowField(chosen.x, chosen.y, goalRadius);
-    this.egoController.goal = { x: ff.goalX, y: ff.goalY, radius: goalRadius };
+    const cLv = chosen.level || 0;
+    const { key, ff } = await this._ensureFlowField(chosen.x, chosen.y, goalRadius, cLv);
+    this.egoController.goal = { x: ff.goalX, y: ff.goalY, radius: goalRadius, level: cLv };
     this.egoController.flowField = ff;
-    this.scenario.goal = { x: ff.goalX, y: ff.goalY, radius: goalRadius };
+    this.scenario.goal = { x: ff.goalX, y: ff.goalY, radius: goalRadius, level: cLv };
     this.stats.goalReached = false;
     this.goalHoldTimer = 0;
     this._pendingOps[0].push({
@@ -1450,6 +1515,7 @@ export class ParallelSimulationWorld {
       x: ff.goalX,
       y: ff.goalY,
       radius: goalRadius,
+      goalLevel: cLv,
       flowFieldKey: key,
       simTime: this.simTime,
     });
@@ -1487,7 +1553,9 @@ export class ParallelSimulationWorld {
     const distGoal = Math.hypot(this.ego.x - this.egoFlowField.goalX, this.ego.y - this.egoFlowField.goalY);
     this.stats.distToGoal = distGoal;
     const goalRadius = this.scenario.goal.radius || 4.5;
-    if (distGoal <= goalRadius) {
+    const goalLevelOk =
+      Math.abs((this.ego.z !== undefined ? this.ego.z : (this.ego.level || 0)) - (this.egoFlowField.goalLevel || 0)) < 0.45;
+    if (distGoal <= goalRadius && goalLevelOk) {
       if (!this.stats.goalReached) {
         this.stats.goalReached = true;
         this.stats.goalsReached++;
@@ -1605,6 +1673,7 @@ export class ParallelSimulationWorld {
       m.stuckTotalSec = resBuf[rOff + 2];
       m.hybridTriggers = resBuf[rOff + 3] | 0;
       m.phantomTriggers = resBuf[rOff + 4] | 0;
+      m.roadClass = resBuf[rOff + 9] | 0;
       const plannedThisStep = resBuf[rOff + 5] === 1;
       const waitingRed = Boolean(flags & FLAG_WAITING_RED);
       const wrongWay = Boolean(flags & FLAG_WRONG_WAY);
