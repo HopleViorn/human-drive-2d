@@ -267,6 +267,7 @@ export class PedestrianManager {
 
     for (let i = 0; i < nearby.length; i++) {
       const v = nearby[i];
+      if ((v.z !== undefined ? v.z : (v.level || 0)) >= RULE_GEOMETRY.elevationSep) continue;
       const dx = v.x - cw.cx;
       const dy = v.y - cw.cy;
       const along = dx * cw.ux + dy * cw.uy;
@@ -307,6 +308,7 @@ export class PedestrianManager {
       : (allVehicles || []);
     for (let i = 0; i < nearby.length; i++) {
       const v = nearby[i];
+      if ((v.z !== undefined ? v.z : (v.level || 0)) >= RULE_GEOMETRY.elevationSep) continue;
       const dx = v.x - cw.cx;
       const dy = v.y - cw.cy;
       if (Math.abs(dx * cw.ux + dy * cw.uy) > cw.roadHalfWidth + 1.8) continue;
@@ -347,6 +349,7 @@ export class PedestrianManager {
     let bestDistSq = Infinity;
     for (let i = 0; i < nearby.length; i++) {
       const v = nearby[i];
+      if ((v.z !== undefined ? v.z : (v.level || 0)) >= RULE_GEOMETRY.elevationSep) continue;
       if (Math.abs(v.v) >= 1.2) continue;
       const cos = Math.cos(v.theta);
       const sin = Math.sin(v.theta);
@@ -404,6 +407,7 @@ export class PedestrianManager {
       : (allVehicles || []);
     for (let i = 0; i < nearby.length; i++) {
       const v = nearby[i];
+      if ((v.z !== undefined ? v.z : (v.level || 0)) >= RULE_GEOMETRY.elevationSep) continue;
       if (Math.abs(v.v) >= 1.2) continue;
       const cos = Math.cos(v.theta);
       const sin = Math.sin(v.theta);

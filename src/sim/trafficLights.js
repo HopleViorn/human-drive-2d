@@ -86,15 +86,19 @@ export class TrafficLightManager {
     const active = [];
     const vx = vehicle.x;
     const vy = vehicle.y;
+    const vz = vehicle.z !== undefined ? vehicle.z : (vehicle.level || 0);
     const fx = Math.cos(vehicle.theta);
     const fy = Math.sin(vehicle.theta);
 
     for (let i = 0; i < this.lights.length; i++) {
       const light = this.lights[i];
-      // Fast reject outside 42m of intersection center
+      if (Math.abs(vz - (light.level || 0)) >= RULE_GEOMETRY.elevationSep) continue;
+      // Fast reject outside intersection influence radius (scales up for 6/8-lane arterials)
       const ldx = vx - light.x;
       const ldy = vy - light.y;
-      if (ldx * ldx + ldy * ldy > 42 * 42) continue;
+      const maxHalf = Math.max(light.ewHalfRoad || 0, light.nsHalfRoad || 0);
+      const maxR = maxHalf >= 10.0 ? maxHalf + 36 : 42;
+      if (ldx * ldx + ldy * ldy > maxR * maxR) continue;
 
       const state = this.getLightState(light, simTime);
       const apps = light.approaches;
@@ -167,10 +171,11 @@ export class TrafficLightManager {
     return total;
   }
 
-  getLightAtJunction(jx, jy, simTime) {
+  getLightAtJunction(jx, jy, simTime, level = 0) {
     if (!this.enabled || this.lights.length === 0) return null;
     for (let i = 0; i < this.lights.length; i++) {
       const light = this.lights[i];
+      if ((light.level || 0) !== level) continue;
       const dx = light.x - jx;
       const dy = light.y - jy;
       if (dx * dx + dy * dy <= 9.0) {
@@ -182,16 +187,20 @@ export class TrafficLightManager {
 
   isPointAtGreenIntersection(x, y, ego, simTime) {
     if (!this.enabled || this.lights.length === 0) return false;
+    const egoZ = ego.z !== undefined ? ego.z : (ego.level || 0);
     const fx = Math.cos(ego.theta);
     const fy = Math.sin(ego.theta);
     for (let i = 0; i < this.lights.length; i++) {
       const light = this.lights[i];
+      if (Math.abs(egoZ - (light.level || 0)) >= RULE_GEOMETRY.elevationSep) continue;
       const pdx = x - light.x;
       const pdy = y - light.y;
-      if (pdx * pdx + pdy * pdy > 17 * 17) continue;
+      const boxR = Math.max(17, Math.max(light.ewHalfRoad || 8, light.nsHalfRoad || 8) + 8.5);
+      if (pdx * pdx + pdy * pdy > boxR * boxR) continue;
       const edx = ego.x - light.x;
       const edy = ego.y - light.y;
-      if (edx * edx + edy * edy > 34 * 34) continue;
+      const egoR = Math.max(34, boxR * 2);
+      if (edx * edx + edy * edy > egoR * egoR) continue;
       const state = this.getLightState(light, simTime);
       const apps = light.approaches;
       if (apps && apps.length > 0) {

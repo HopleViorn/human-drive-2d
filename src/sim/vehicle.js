@@ -62,6 +62,8 @@ export class Vehicle {
     this.routeIndex = opts.routeIndex !== undefined ? opts.routeIndex : -1;
     this.desiredSpeed = opts.desiredSpeed || 6.5;
     this.turnSignal = 0; // -1 left, 0 off, +1 right
+    this.level = opts.level || 0;
+    this.z = opts.z !== undefined ? opts.z : this.level;
 
     this.maxTrail = opts.maxTrail || 180;
     this.trail = [];
@@ -77,7 +79,7 @@ export class Vehicle {
       const last = this.trail[n - 1];
       if ((last.x - this.x) ** 2 + (last.y - this.y) ** 2 < 0.16) return;
     }
-    this.trail.push({ x: this.x, y: this.y, v: this.v, wrongWay: false });
+    this.trail.push({ x: this.x, y: this.y, v: this.v, wrongWay: false, level: this.level, z: this.z });
     if (this.trail.length > this.maxTrail) {
       this.trail.shift();
     }

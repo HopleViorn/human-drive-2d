@@ -1,5 +1,5 @@
 import { createRng } from '../core/math.js';
-import { DRIVER_PRESETS } from '../core/presets.js';
+import { DRIVER_PRESETS, RULE_GEOMETRY } from '../core/presets.js';
 import { getCachedFlowField } from '../map/flowfield.js';
 import { Vehicle } from './vehicle.js';
 import { AgentController } from '../ai/agentController.js';
@@ -31,15 +31,15 @@ export class TrafficManager {
     if (!options || !options.skipFlowFieldPrewarm) {
       if (this.isPortalMode) {
         for (const p of scenario.exitPortals) {
-          getCachedFlowField(costmap, p.x, p.y, 5.2);
+          getCachedFlowField(costmap, p.x, p.y, 5.2, p.level || 0);
         }
       } else if (this.isNetworkMode) {
         for (const n of scenario.networkNodes) {
-          getCachedFlowField(costmap, n.x, n.y, 5.0);
+          getCachedFlowField(costmap, n.x, n.y, 5.0, n.level || 0);
         }
       } else {
         for (const r of scenario.npcRoutes || []) {
-          getCachedFlowField(costmap, r.goal.x, r.goal.y, 4.8);
+          getCachedFlowField(costmap, r.goal.x, r.goal.y, 4.8, r.goal.level || 0);
         }
       }
     }
@@ -66,15 +66,26 @@ export class TrafficManager {
     this.fillUpToTarget(egoController, stalledCars, 0, planInterval);
   }
 
-  canSpawnAt(x, y, egoVehicle, stalledCars, minClear = 12.0) {
-    if (!this.costmap.isWalkableWorld(x, y)) return false;
-    if (egoVehicle && Math.hypot(x - egoVehicle.x, y - egoVehicle.y) < minClear) return false;
+  canSpawnAt(x, y, egoVehicle, stalledCars, minClear = 12.0, level = 0) {
+    if (!this.costmap.isWalkableWorld(x, y, level)) return false;
+    const z = this.costmap.sampleElevation(x, y, level);
+    const sep = RULE_GEOMETRY.elevationSep;
+    if (
+      egoVehicle &&
+      Math.abs((egoVehicle.z !== undefined ? egoVehicle.z : (egoVehicle.level || 0)) - z) < sep &&
+      Math.hypot(x - egoVehicle.x, y - egoVehicle.y) < minClear
+    ) {
+      return false;
+    }
     for (let i = 0; i < this.agents.length; i++) {
       const v = this.agents[i].vehicle;
+      if (Math.abs((v.z !== undefined ? v.z : (v.level || 0)) - z) >= sep) continue;
       if (Math.hypot(x - v.x, y - v.y) < minClear) return false;
     }
     for (let i = 0; i < stalledCars.length; i++) {
-      if (Math.hypot(x - stalledCars[i].x, y - stalledCars[i].y) < 9.5) return false;
+      const sc = stalledCars[i];
+      if (Math.abs((sc.z !== undefined ? sc.z : (sc.level || 0)) - z) >= sep) continue;
+      if (Math.hypot(x - sc.x, y - sc.y) < 9.5) return false;
     }
     return true;
   }
@@ -96,7 +107,7 @@ export class TrafficManager {
     return { index: pick, node: nodes[pick] };
   }
 
-  pickForwardExit(fromX, fromY, fromTheta, minDist = null) {
+  pickForwardExit(fromX, fromY, fromTheta, minDist = null, fromLevel = 0) {
     const effMinDist =
       minDist !== null
         ? minDist
@@ -104,6 +115,7 @@ export class TrafficManager {
     const exits = this.scenario.exitPortals;
     const fx = Math.cos(fromTheta);
     const fy = Math.sin(fromTheta);
+    const balanced = Boolean(this.scenario.balancedExitWeights);
     const strong = [];
     const mild = [];
     let farthestIdx = 0;
@@ -111,6 +123,7 @@ export class TrafficManager {
 
     for (let i = 0; i < exits.length; i++) {
       const p = exits[i];
+      const pLv = p.level || 0;
       const dx = p.x - fromX;
       const dy = p.y - fromY;
       const d = Math.hypot(dx, dy);
@@ -119,17 +132,21 @@ export class TrafficManager {
         farthestIdx = i;
       }
       if (d < effMinDist) continue;
-      const ff = getCachedFlowField(this.costmap, p.x, p.y, 5.2);
-      const g = ff.sampleGradient(fromX, fromY);
+      const ff = getCachedFlowField(this.costmap, p.x, p.y, 5.2, pLv);
+      const routeDist = ff.sampleDist(fromX, fromY, fromLevel);
+      if (!Number.isFinite(routeDist) || routeDist >= ff.maxFiniteDist + 50) continue;
+      const g = ff.sampleGradient(fromX, fromY, false, fromLevel);
       const dot = g.x * fx + g.y * fy;
       if (dot <= 0.15) continue;
-      const routeDist = ff.sampleDist(fromX, fromY);
-      if (!Number.isFinite(routeDist)) continue;
-      // Prefer direct routes without funneling every vehicle to the same exit.
-      const detour = routeDist - d;
-      const offAxis = Math.max(0, d - (dx * fx + dy * fy));
-      const cost = Math.max(1, routeDist + 2 * detour + 2 * offAxis);
-      (dot > 0.45 ? strong : mild).push({ index: i, weight: 1 / Math.pow(cost, 3) });
+      if (balanced) {
+        (dot > 0.45 ? strong : mild).push({ index: i, weight: 1 / Math.max(1, routeDist) });
+      } else {
+        // Prefer direct routes without funneling every vehicle to the same exit.
+        const detour = routeDist - d;
+        const offAxis = Math.max(0, d - (dx * fx + dy * fy));
+        const cost = Math.max(1, routeDist + 2 * detour + 2 * offAxis);
+        (dot > 0.45 ? strong : mild).push({ index: i, weight: 1 / Math.pow(cost, 3) });
+      }
     }
 
     const pool = strong.length > 0 ? strong : mild;
@@ -143,10 +160,13 @@ export class TrafficManager {
     return { index: pick, node: exits[pick] };
   }
 
-  hasVehicleAheadInLane(x, y, theta, egoVehicle, minAhead = 13.0) {
+  hasVehicleAheadInLane(x, y, theta, egoVehicle, minAhead = 13.0, level = 0) {
     const fx = Math.cos(theta);
     const fy = Math.sin(theta);
+    const z = this.costmap.sampleElevation(x, y, level);
+    const sep = RULE_GEOMETRY.elevationSep;
     const check = (v) => {
+      if (Math.abs((v.z !== undefined ? v.z : (v.level || 0)) - z) >= sep) return false;
       const dx = v.x - x;
       const dy = v.y - y;
       const along = dx * fx + dy * fy;
@@ -187,12 +207,20 @@ export class TrafficManager {
       patienceSec: Math.max(0.7, base.patienceSec + (this.rng() - 0.5) * 0.6),
     };
 
+    const spawnLevel = spawn.level || 0;
+    const spawnZ = this.costmap.sampleElevation(spawn.x, spawn.y, spawnLevel);
+    const goalLevel = goal.level || 0;
+    const initV = this.costmap.hasRoadHierarchy
+      ? Math.min((this.costmap.getEffectiveSpeedLimit(spawn.x, spawn.y, spawnLevel) || targetSpeed) * 0.72, spawnLevel > 0 ? 10.2 : 6.2)
+      : Math.min(targetSpeed * initSpeedRatio, initSpeedCap);
     const veh = new Vehicle({
       id: `agent-${idx}`,
       x: spawn.x,
       y: spawn.y,
       theta: spawn.theta,
-      v: Math.min(targetSpeed * initSpeedRatio, initSpeedCap),
+      level: spawnLevel,
+      z: spawnZ,
+      v: initV,
       color: PERSONALITY_COLORS[presetId],
       routeIndex,
       desiredSpeed: targetSpeed,
@@ -210,9 +238,9 @@ export class TrafficManager {
       planSlot: idx % planInterval,
       routeIndex,
       costmap: this.costmap,
-      goal: { x: goal.x, y: goal.y, radius: goalRadius },
+      goal: { x: goal.x, y: goal.y, radius: goalRadius, level: goalLevel },
       goalNodeIndex,
-      flowField: getCachedFlowField(this.costmap, goal.x, goal.y, goalRadius),
+      flowField: getCachedFlowField(this.costmap, goal.x, goal.y, goalRadius, goalLevel),
       initialVehicles: otherVehicles,
       stalledCars,
     });
@@ -232,8 +260,9 @@ export class TrafficManager {
         const minClear = this.targetCount >= 80 ? 10.5 : 13.5;
         for (let idx = 0; idx < order.length && this.agents.length < this.targetCount; idx++) {
           const start = pool[order[idx]];
-          if (!this.canSpawnAt(start.x, start.y, egoVeh, stalledCars, minClear)) continue;
-          const pick = this.pickForwardExit(start.x, start.y, start.theta);
+          const sLv = start.level || 0;
+          if (!this.canSpawnAt(start.x, start.y, egoVeh, stalledCars, minClear, sLv)) continue;
+          const pick = this.pickForwardExit(start.x, start.y, start.theta, null, sLv);
           this.agents.push(
             this.createUnifiedAgent(start, pick.node, null, egoVeh, stalledCars, -1, pick.index, simTime, planInterval, 0.72, 6.2)
           );
@@ -244,8 +273,9 @@ export class TrafficManager {
           const extraClear = this.targetCount > 80 ? 10.5 : 12.0;
           for (let idx = 0; idx < eOrder.length && this.agents.length < this.targetCount; idx++) {
             const start = extras[eOrder[idx]];
-            if (!this.canSpawnAt(start.x, start.y, egoVeh, stalledCars, extraClear)) continue;
-            const pick = this.pickForwardExit(start.x, start.y, start.theta);
+            const sLv = start.level || 0;
+            if (!this.canSpawnAt(start.x, start.y, egoVeh, stalledCars, extraClear, sLv)) continue;
+            const pick = this.pickForwardExit(start.x, start.y, start.theta, null, sLv);
             this.agents.push(
               this.createUnifiedAgent(start, pick.node, null, egoVeh, stalledCars, -1, pick.index, simTime, planInterval, 0.72, 6.2)
             );
@@ -258,9 +288,10 @@ export class TrafficManager {
       const order = this.shuffleIndices(entries.length);
       for (let idx = 0; idx < order.length && this.agents.length < this.targetCount; idx++) {
         const entry = entries[order[idx]];
-        if (!this.canSpawnAt(entry.x, entry.y, egoVeh, stalledCars, 15.0)) continue;
-        if (this.hasVehicleAheadInLane(entry.x, entry.y, entry.theta, egoVeh, 13.0)) continue;
-        const pick = this.pickForwardExit(entry.x, entry.y, entry.theta);
+        const eLv = entry.level || 0;
+        if (!this.canSpawnAt(entry.x, entry.y, egoVeh, stalledCars, 15.0, eLv)) continue;
+        if (this.hasVehicleAheadInLane(entry.x, entry.y, entry.theta, egoVeh, 13.0, eLv)) continue;
+        const pick = this.pickForwardExit(entry.x, entry.y, entry.theta, null, eLv);
         this.agents.push(
           this.createUnifiedAgent(entry, pick.node, null, egoVeh, stalledCars, -1, pick.index, simTime, planInterval, 0.68, 5.8)
         );
@@ -273,8 +304,9 @@ export class TrafficManager {
           const fOrder = this.shuffleIndices(fallback.length);
           for (let idx = 0; idx < fOrder.length && this.agents.length < this.targetCount; idx++) {
             const start = fallback[fOrder[idx]];
-            if (!this.canSpawnAt(start.x, start.y, egoVeh, stalledCars, 12.5)) continue;
-            const pick = this.pickForwardExit(start.x, start.y, start.theta);
+            const sLv = start.level || 0;
+            if (!this.canSpawnAt(start.x, start.y, egoVeh, stalledCars, 12.5, sLv)) continue;
+            const pick = this.pickForwardExit(start.x, start.y, start.theta, null, sLv);
             this.agents.push(
               this.createUnifiedAgent(start, pick.node, null, egoVeh, stalledCars, -1, pick.index, simTime, planInterval, 0.68, 5.8)
             );
@@ -349,12 +381,21 @@ export class TrafficManager {
     for (let i = 0; i < this.agents.length; i++) {
       const a = this.agents[i];
       const v = a.vehicle;
+      const vLv = v.level || 0;
       const distGoal = Math.hypot(v.x - a.flowField.goalX, v.y - a.flowField.goalY);
-      const offRoad = !this.costmap.isWalkableWorld(v.x, v.y);
+      const goalLevelMatch = Math.abs((v.z !== undefined ? v.z : vLv) - (a.flowField.goalLevel || 0)) < 0.45;
+      const offRoad = !this.costmap.isWalkableWorld(v.x, v.y, vLv);
 
       if (this.isPortalMode) {
-        if (distGoal < 6.0) {
+        if (distGoal < 6.0 && goalLevelMatch) {
           this.tripsCompleted++;
+          const goalPortal = this.scenario.exitPortals[a.goalNodeIndex];
+          if (goalPortal && goalPortal.continueLoop) {
+            const pick = this.pickForwardExit(v.x, v.y, v.theta, null, vLv);
+            a.setGoal(this.costmap, pick.node.x, pick.node.y, 5.2, simTime, pick.index, true, pick.node.level || 0);
+            survivors.push(a);
+            continue;
+          }
           continue; // Cleanly exit the city; respawn enters from an edge portal
         }
         if (offRoad || a.stuckTotalSec > 18.0) {
@@ -363,20 +404,25 @@ export class TrafficManager {
           for (let tries = 0; tries < 8; tries++) {
             const ni = Math.floor(this.rng() * entries.length);
             const node = entries[ni];
+            const nLv = node.level || 0;
             if (
-              this.canSpawnAt(node.x, node.y, egoController.vehicle, stalledCars, 15.0) &&
-              !this.hasVehicleAheadInLane(node.x, node.y, node.theta, egoController.vehicle, 13.0)
+              this.canSpawnAt(node.x, node.y, egoController.vehicle, stalledCars, 15.0, nLv) &&
+              !this.hasVehicleAheadInLane(node.x, node.y, node.theta, egoController.vehicle, 13.0, nLv)
             ) {
               v.x = node.x;
               v.y = node.y;
               v.theta = node.theta;
-              v.v = Math.min(a.driverParams.targetSpeed * 0.68, 5.8);
+              v.level = nLv;
+              v.z = this.costmap.sampleElevation(node.x, node.y, nLv);
+              v.v = this.costmap.hasRoadHierarchy && nLv > 0
+                ? Math.min(a.driverParams.targetSpeed * 0.9, 9.8)
+                : Math.min(a.driverParams.targetSpeed * 0.68, 5.8);
               v.delta = 0;
               v.trail = [];
               a.stuckTotalSec = 0;
               a.mppi.reset(a.seed + 101 + Math.floor(simTime * 10));
-              const pick = this.pickForwardExit(node.x, node.y, node.theta);
-              a.setGoal(this.costmap, pick.node.x, pick.node.y, 5.2, simTime, pick.index, true);
+              const pick = this.pickForwardExit(node.x, node.y, node.theta, null, nLv);
+              a.setGoal(this.costmap, pick.node.x, pick.node.y, 5.2, simTime, pick.index, true, pick.node.level || 0);
               relocated = true;
               break;
             }

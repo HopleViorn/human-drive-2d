@@ -1,4 +1,6 @@
 import { computeDsfGridForRender } from '../ai/dsf.js';
+import { ROAD_CLASS, ROAD_CLASS_META } from '../core/presets.js';
+import { getLegLaneTurns } from '../map/junctionGuides.js';
 
 export class SimulationRenderer {
   constructor(canvas) {
@@ -27,8 +29,11 @@ export class SimulationRenderer {
       allPlans: true,
       trail: true,
       pedestrians: true,
+      roadHierarchy: true,
+      transparentOverpass: false,
     };
     this.bgCanvas = null;
+    this.bgElevatedCanvas = null;
     this.cachedScenarioId = null;
     this.cachedCamKey = '';
     this.cachedW = 0;
@@ -40,6 +45,7 @@ export class SimulationRenderer {
       this.worldWidth = world.costmap.worldWidth;
       this.worldHeight = world.costmap.worldHeight;
     }
+    this.maxZoom = Math.max(6.0, this.worldWidth / 75);
     this.zoom = 1.0;
     this.camX = this.worldWidth * 0.5;
     this.camY = this.worldHeight * 0.5;
@@ -112,6 +118,7 @@ export class SimulationRenderer {
         this.zoom = 1.0;
         this.followInspected = false;
       }
+      this.maxZoom = Math.max(6.0, this.worldWidth / 75);
     }
     const rect = this.canvas.getBoundingClientRect();
     if (rect.width < 10 || rect.height < 10) return;
@@ -186,10 +193,31 @@ export class SimulationRenderer {
     this.drawStaticWorld(ctx, world);
     ctx.restore();
 
+    if ((world.scenario.numLevels || 1) > 1) {
+      if (!this.bgElevatedCanvas || this.bgElevatedCanvas.width !== this.canvas.width || this.bgElevatedCanvas.height !== this.canvas.height) {
+        this.bgElevatedCanvas = document.createElement('canvas');
+        this.bgElevatedCanvas.width = this.canvas.width;
+        this.bgElevatedCanvas.height = this.canvas.height;
+      }
+      const ectx = this.bgElevatedCanvas.getContext('2d');
+      ectx.setTransform(1, 0, 0, 1, 0, 0);
+      ectx.clearRect(0, 0, this.bgElevatedCanvas.width, this.bgElevatedCanvas.height);
+      ectx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+      ectx.save();
+      ectx.translate(this.offsetX, this.offsetY);
+      ectx.scale(this.scale, this.scale);
+      this.drawElevatedWorld(ectx, world);
+      ectx.restore();
+    } else if (this.bgElevatedCanvas) {
+      const ectx = this.bgElevatedCanvas.getContext('2d');
+      ectx.setTransform(1, 0, 0, 1, 0, 0);
+      ectx.clearRect(0, 0, this.bgElevatedCanvas.width, this.bgElevatedCanvas.height);
+    }
+
     this.cachedScenarioId = world.scenario.id;
     this.cachedW = world.costmap.worldWidth;
     this.cachedH = world.costmap.worldHeight;
-    this.cachedCamKey = `${world.scenario.id}|${this.canvas.width}x${this.canvas.height}|${this.zoom.toFixed(3)}|${this.camX.toFixed(2)}|${this.camY.toFixed(2)}`;
+    this.cachedCamKey = `${world.scenario.id}|${this.canvas.width}x${this.canvas.height}|${this.zoom.toFixed(3)}|${this.camX.toFixed(2)}|${this.camY.toFixed(2)}|${this.layers.roadHierarchy ? 1 : 0}`;
   }
 
   drawStaticWorld(ctx, world) {
@@ -197,7 +225,7 @@ export class SimulationRenderer {
     ctx.fillRect(0, 0, this.worldWidth, this.worldHeight);
     ctx.strokeStyle = 'rgba(148, 163, 184, 0.06)';
     ctx.lineWidth = 0.25;
-    const gridStep = this.worldWidth > 200 ? 20 : 15;
+    const gridStep = this.worldWidth > 600 ? 40 : this.worldWidth > 200 ? 20 : 15;
     for (let x = 0; x <= this.worldWidth; x += gridStep) {
       ctx.beginPath();
       ctx.moveTo(x, 0);
@@ -224,19 +252,64 @@ export class SimulationRenderer {
       }
     }
 
-    // 1. Curbs / outer road borders
+    // 1. Unified ground curbs/borders (roads + L0 transition open edges + elevation-graded L0 ramp guardrails)
+    const ramps = world.scenario.ramps || [];
+    const rampTransitions = world.scenario.rampTransitions || [];
+    const goreZones = world.scenario.goreZones || [];
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
     ctx.fillStyle = '#334155';
+    ctx.strokeStyle = '#475569';
+    ctx.lineWidth = 0.72;
     for (let i = 0; i < roadPolygons.length; i++) {
       this.fillPolygon(ctx, roadPolygons[i]);
-      ctx.strokeStyle = '#475569';
-      ctx.lineWidth = 0.72;
       ctx.stroke();
     }
+    for (let i = 0; i < rampTransitions.length; i++) {
+      const tr = rampTransitions[i];
+      if (!tr || (tr.level || 0) !== 0) continue;
+      if (tr.flareOuterEdge) this.strokePolyline(ctx, tr.flareOuterEdge);
+      if (tr.goreBullnoseEdge) this.strokePolyline(ctx, tr.goreBullnoseEdge);
+    }
+    for (let i = 0; i < ramps.length; i++) {
+      const segs = ramps[i].groundEdgeSegments;
+      if (segs && segs.length > 0) {
+        for (let s = 0; s < segs.length; s++) {
+          const st = this.getRampParapetStyle(segs[s].uMid);
+          ctx.strokeStyle = st.color;
+          ctx.lineWidth = st.width;
+          this.strokePolyline(ctx, segs[s].points);
+        }
+      } else if (ramps[i].groundEdgePolylines) {
+        ctx.strokeStyle = this.layers.roadHierarchy ? 'rgba(129, 140, 248, 0.72)' : '#64748b';
+        ctx.lineWidth = 0.72;
+        this.strokePolyline(ctx, ramps[i].groundEdgePolylines[0]);
+        this.strokePolyline(ctx, ramps[i].groundEdgePolylines[1]);
+      }
+    }
 
-    // 2. Asphalt surface
+    // 2. Unified ground asphalt surface (roads + L0 flares/gore decks + elevation-graded L0 ramp strips)
     ctx.fillStyle = '#1e293b';
     for (let i = 0; i < roadPolygons.length; i++) {
       this.fillPolygon(ctx, roadPolygons[i]);
+    }
+    for (let i = 0; i < rampTransitions.length; i++) {
+      const tr = rampTransitions[i];
+      if (!tr || (tr.level || 0) !== 0) continue;
+      if (tr.auxiliaryPolygon) this.fillPolygon(ctx, tr.auxiliaryPolygon);
+      if (tr.goreDeckPolygon) this.fillPolygon(ctx, tr.goreDeckPolygon);
+    }
+    for (let i = 0; i < ramps.length; i++) {
+      const strips = ramps[i].groundVisualStrips;
+      if (strips && strips.length > 0) {
+        for (let s = 0; s < strips.length; s++) {
+          ctx.fillStyle = this.getRampAsphaltColor(strips[s].uMid);
+          this.fillPolygon(ctx, strips[s].poly);
+        }
+      } else if (ramps[i].groundVisualPolygon || ramps[i].groundPolygon) {
+        ctx.fillStyle = '#202d42';
+        this.fillPolygon(ctx, ramps[i].groundVisualPolygon || ramps[i].groundPolygon);
+      }
     }
 
     // Open intersections / plazas / roundabout ring
@@ -293,8 +366,8 @@ export class SimulationRenderer {
         ctx.restore();
       }
 
-      // Dashed yield arcs at the 4 road mouths (H1 & V1)
-      ctx.strokeStyle = 'rgba(248, 250, 252, 0.72)';
+      // Dashed yield arcs & inverted yield triangles at the 4 road mouths
+      ctx.strokeStyle = 'rgba(248, 250, 252, 0.78)';
       ctx.lineWidth = 0.42;
       ctx.setLineDash([1.1, 0.9]);
       for (const deg of [0, 90, 180, 270]) {
@@ -304,6 +377,17 @@ export class SimulationRenderer {
         ctx.stroke();
       }
       ctx.setLineDash([]);
+      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        // Incoming right-hand approach center toward roundabout
+        const inX = -dx;
+        const inY = -dy;
+        const rInX = -inY;
+        const rInY = inX;
+        const baseD = rb.outerRadius + 3.2;
+        const tx = rb.x + dx * baseD + rInX * 3.8;
+        const ty = rb.y + dy * baseD + rInY * 3.8;
+        this.drawYieldTriangle(ctx, tx, ty, inX, inY);
+      }
 
       // Curbed landscaped central island (shadow -> stone curb -> emerald park -> inner ring)
       ctx.save();
@@ -361,51 +445,125 @@ export class SimulationRenderer {
       }
     }
 
-    // 3. Soft lane dividers (outside open zones): double-yellow + dashed white for 4-lane boulevards!
+    // 3. Complete road markings (outside open zones): yellow/white solid & dashed, generic N-lane
+    const allMergeLines = world.scenario.mergeLines || [];
     for (let i = 0; i < lanes.length; i++) {
       const l = lanes[i];
+      if ((l.level || 0) !== 0) continue;
       const rx = -l.dirY;
       const ry = l.dirX;
-      if ((l.lanesPerDir || 1) >= 2) {
-        // Double solid yellow centerline
-        ctx.strokeStyle = 'rgba(250, 204, 21, 0.82)';
+      const cls = l.roadClass || 0;
+      const meta = this.layers.roadHierarchy && cls ? ROAD_CLASS_META[cls] : null;
+      const hw = l.width * 0.5;
+      const lpd = Math.max(1, l.lanesPerDir || 1);
+      const len = Math.hypot(l.x2 - l.x1, l.y2 - l.y1);
+
+      // Curbside edge stripes: break cleanly across L0 ramp merge/diverge openings & gore wedges
+      if (cls !== ROAD_CLASS.RAMP) {
+        ctx.strokeStyle = meta ? meta.color : 'rgba(241, 245, 249, 0.55)';
+        ctx.globalAlpha = meta
+          ? (cls === ROAD_CLASS.ARTERIAL ? 0.58 : cls === ROAD_CLASS.LOCAL ? 0.30 : 0.40)
+          : 0.45;
+        ctx.lineWidth = cls === ROAD_CLASS.ARTERIAL ? 0.34 : 0.24;
+        ctx.setLineDash([]);
+        for (const side of [-1, 1]) {
+          const eOff = side * (hw - 0.24);
+          const curbGaps = this.collectEdgeGaps(l, len, rx, ry, side * hw, allMergeLines, goreZones, 0, true);
+          this.strokeOffsetLineWithGaps(ctx, l, len, rx, ry, eOff, curbGaps);
+        }
+        ctx.globalAlpha = 1.0;
+        // Inner crisp white edge line on multi-lane arterials (breaks across L0 mergeLines so dashed merge takes over!)
+        if (meta && cls === ROAD_CLASS.ARTERIAL && lpd >= 2) {
+          ctx.strokeStyle = 'rgba(248, 250, 252, 0.48)';
+          ctx.lineWidth = 0.22;
+          for (const side of [-1, 1]) {
+            const eOff = side * (hw - 0.65);
+            const wGaps = this.collectEdgeGaps(l, len, rx, ry, side * hw, allMergeLines, null, 0, false);
+            this.strokeOffsetLineWithGaps(ctx, l, len, rx, ry, eOff, wGaps);
+          }
+        }
+      }
+
+      if (l.isOneWay) {
+        // Solid yellow inner (left) edge & white outer (right) edge on one-way multi-lane roads
+        ctx.setLineDash([]);
+        ctx.strokeStyle = 'rgba(250, 204, 21, 0.72)';
+        ctx.lineWidth = 0.24;
+        ctx.beginPath();
+        ctx.moveTo(l.x1 - rx * (hw - 0.28), l.y1 - ry * (hw - 0.28));
+        ctx.lineTo(l.x2 - rx * (hw - 0.28), l.y2 - ry * (hw - 0.28));
+        ctx.stroke();
+        ctx.strokeStyle = 'rgba(248, 250, 252, 0.62)';
+        const owGaps = this.collectEdgeGaps(l, len, rx, ry, hw, allMergeLines, null, 0, false);
+        this.strokeOffsetLineWithGaps(ctx, l, len, rx, ry, hw - 0.28, owGaps);
+
+        if (lpd >= 2) {
+          const laneW = l.width / lpd;
+          ctx.strokeStyle = 'rgba(241, 245, 249, 0.62)';
+          ctx.lineWidth = 0.22;
+          ctx.setLineDash([2.0, 2.0]);
+          for (let k = 1; k < lpd; k++) {
+            const off = -hw + k * laneW;
+            ctx.beginPath();
+            ctx.moveTo(l.x1 + rx * off, l.y1 + ry * off);
+            ctx.lineTo(l.x2 + rx * off, l.y2 + ry * off);
+            ctx.stroke();
+          }
+          ctx.setLineDash([]);
+        }
+      } else if (lpd >= 2) {
+        // Double solid yellow centerline separating opposing traffic (4 / 6 / 8 lanes)
+        ctx.strokeStyle = 'rgba(250, 204, 21, 0.86)';
         ctx.lineWidth = 0.24;
         ctx.setLineDash([]);
-        for (const off of [-0.24, 0.24]) {
+        for (const off of [-0.26, 0.26]) {
           ctx.beginPath();
           ctx.moveTo(l.x1 + rx * off, l.y1 + ry * off);
           ctx.lineTo(l.x2 + rx * off, l.y2 + ry * off);
           ctx.stroke();
         }
-        // Dashed white separators between same-direction inner & outer lanes
-        const sepOff = l.width * 0.25;
-        ctx.strokeStyle = 'rgba(226, 232, 240, 0.52)';
-        ctx.lineWidth = 0.2;
-        ctx.setLineDash([1.6, 1.8]);
-        for (const off of [-sepOff, sepOff]) {
-          ctx.beginPath();
-          ctx.moveTo(l.x1 + rx * off, l.y1 + ry * off);
-          ctx.lineTo(l.x2 + rx * off, l.y2 + ry * off);
-          ctx.stroke();
+        // Generic N-lane dashed white separators between same-direction lanes
+        const laneW = hw / lpd;
+        ctx.strokeStyle = 'rgba(241, 245, 249, 0.58)';
+        ctx.lineWidth = 0.22;
+        ctx.setLineDash([1.8, 2.0]);
+        for (let k = 1; k < lpd; k++) {
+          const sepOff = k * laneW;
+          for (const off of [-sepOff, sepOff]) {
+            ctx.beginPath();
+            ctx.moveTo(l.x1 + rx * off, l.y1 + ry * off);
+            ctx.lineTo(l.x2 + rx * off, l.y2 + ry * off);
+            ctx.stroke();
+          }
         }
         ctx.setLineDash([]);
       } else {
+        // 2-lane two-way centerline: yellow solid or yellow dashed (GB 5768 standard)
         ctx.beginPath();
         ctx.moveTo(l.x1, l.y1);
         ctx.lineTo(l.x2, l.y2);
         if (l.isDividerSolid) {
-          ctx.strokeStyle = 'rgba(250, 204, 21, 0.78)';
-          ctx.lineWidth = 0.34;
+          ctx.strokeStyle = 'rgba(250, 204, 21, 0.82)';
+          ctx.lineWidth = 0.32;
           ctx.setLineDash([]);
         } else {
-          ctx.strokeStyle = 'rgba(226, 232, 240, 0.38)';
-          ctx.lineWidth = 0.24;
-          ctx.setLineDash([1.6, 1.8]);
+          ctx.strokeStyle = cls === ROAD_CLASS.LOCAL ? 'rgba(250, 204, 21, 0.45)' : 'rgba(250, 204, 21, 0.65)';
+          ctx.lineWidth = cls === ROAD_CLASS.LOCAL ? 0.20 : 0.26;
+          ctx.setLineDash([1.8, 2.0]);
         }
         ctx.stroke();
         ctx.setLineDash([]);
       }
     }
+
+    // Ground ramp merge/diverge dashed lines, chevron gore hatching & ramp arrows
+    this.drawGoreZonesAndMergeLines(ctx, world.scenario, 0);
+    for (let i = 0; i < ramps.length; i++) {
+      this.drawRampArrows(ctx, ramps[i], 0.0, 0.44, 'rgba(224, 231, 255, 0.62)');
+    }
+
+    // 3a. Junction approach channelization (solid white lines, unsignalized stop/yield lines, turn arrows)
+    this.drawJunctionMarkings(ctx, world);
 
     // 3b. Crosswalk zebra stripes (from structured crosswalks when available) & white stop lines
     const hasStructuredCrosswalks = Boolean(crosswalks && crosswalks.length > 0);
@@ -492,6 +650,685 @@ export class SimulationRenderer {
     }
   }
 
+  mixRgb(c0, c1, t) {
+    const k = Math.max(0, Math.min(1, t));
+    const r = Math.round(c0[0] + (c1[0] - c0[0]) * k);
+    const g = Math.round(c0[1] + (c1[1] - c0[1]) * k);
+    const b = Math.round(c0[2] + (c1[2] - c0[2]) * k);
+    return `rgb(${r}, ${g}, ${b})`;
+  }
+
+  getRampAsphaltColor(uElev) {
+    // Smooth continuous tone from L0 road (#1e293b) through midpoint to L1 viaduct (#24344d)
+    const t = Math.max(0, Math.min(1, uElev / 0.88));
+    return this.mixRgb([30, 41, 59], [36, 52, 77], t);
+  }
+
+  getRampParapetStyle(uElev) {
+    const u = Math.max(0, Math.min(1, uElev));
+    if (!this.layers.roadHierarchy) {
+      if (u <= 0.5) {
+        const t = u / 0.5;
+        return { color: this.mixRgb([71, 85, 105], [148, 163, 184], t), width: 0.72 + 0.36 * t };
+      }
+      const t = Math.min(1, (u - 0.5) / 0.38);
+      return { color: this.mixRgb([148, 163, 184], [203, 213, 225], t), width: 1.08 + 0.37 * t };
+    }
+    // Hierarchy ON: L0 curb #475569 (0.72m) -> midpoint #818cf8 (1.08m) -> L1 parapet #38bdf8 (1.45m)
+    if (u <= 0.5) {
+      const t = u / 0.5;
+      return {
+        color: this.mixRgb([71, 85, 105], [129, 140, 248], t),
+        width: 0.72 + 0.36 * t,
+      };
+    }
+    const t = Math.min(1, (u - 0.5) / 0.36);
+    return {
+      color: this.mixRgb([129, 140, 248], [56, 189, 248], t),
+      width: 1.08 + 0.37 * t,
+    };
+  }
+
+  collectEdgeGaps(lane, len, rx, ry, edgeLat, mergeLines, goreZones, level, includeGore = false) {
+    const gaps = [];
+    if (mergeLines) {
+      for (let mi = 0; mi < mergeLines.length; mi++) {
+        const ml = mergeLines[mi];
+        if ((ml.level || 0) !== level) continue;
+        const mdx = ml.x2 - ml.x1;
+        const mdy = ml.y2 - ml.y1;
+        const mLen = Math.hypot(mdx, mdy) || 1;
+        if (Math.abs((mdx / mLen) * lane.dirX + (mdy / mLen) * lane.dirY) < 0.92) continue;
+        const midX = (ml.x1 + ml.x2) * 0.5;
+        const midY = (ml.y1 + ml.y2) * 0.5;
+        const lat = (midX - lane.x1) * rx + (midY - lane.y1) * ry;
+        if (Math.abs(lat - edgeLat) > 1.8) continue;
+        const s0 = (ml.x1 - lane.x1) * lane.dirX + (ml.y1 - lane.y1) * lane.dirY;
+        const s1 = (ml.x2 - lane.x1) * lane.dirX + (ml.y2 - lane.y1) * lane.dirY;
+        const pad = includeGore ? 1.8 : 0.45;
+        const gA = Math.max(0, Math.min(s0, s1) - pad);
+        const gB = Math.min(len, Math.max(s0, s1) + pad);
+        if (gB > gA) gaps.push([gA, gB]);
+      }
+    }
+    if (includeGore && goreZones) {
+      for (let gi = 0; gi < goreZones.length; gi++) {
+        const gz = goreZones[gi];
+        if (!gz || (gz.level || 0) !== level || !gz.polygon || gz.polygon.length < 3) continue;
+        if (Math.abs((gz.dirX ?? 0) * lane.dirX + (gz.dirY ?? 0) * lane.dirY) < 0.92) continue;
+        let minS = Infinity;
+        let maxS = -Infinity;
+        let minLatDist = Infinity;
+        for (let k = 0; k < gz.polygon.length; k++) {
+          const px = gz.polygon[k][0];
+          const py = gz.polygon[k][1];
+          const s = (px - lane.x1) * lane.dirX + (py - lane.y1) * lane.dirY;
+          const lat = (px - lane.x1) * rx + (py - lane.y1) * ry;
+          if (s < minS) minS = s;
+          if (s > maxS) maxS = s;
+          const ld = Math.abs(lat - edgeLat);
+          if (ld < minLatDist) minLatDist = ld;
+        }
+        if (minLatDist > 2.0) continue;
+        const gA = Math.max(0, minS - 1.5);
+        const gB = Math.min(len, maxS + 3.2);
+        if (gB > gA) gaps.push([gA, gB]);
+      }
+    }
+    gaps.sort((a, b) => a[0] - b[0]);
+    return gaps;
+  }
+
+  strokeOffsetLineWithGaps(ctx, lane, len, rx, ry, off, gaps) {
+    if (!gaps || gaps.length === 0) {
+      ctx.beginPath();
+      ctx.moveTo(lane.x1 + rx * off, lane.y1 + ry * off);
+      ctx.lineTo(lane.x2 + rx * off, lane.y2 + ry * off);
+      ctx.stroke();
+      return;
+    }
+    let segS = 0;
+    for (let gi = 0; gi < gaps.length; gi++) {
+      const [gA, gB] = gaps[gi];
+      if (gA > segS + 0.4) {
+        ctx.beginPath();
+        ctx.moveTo(lane.x1 + lane.dirX * segS + rx * off, lane.y1 + lane.dirY * segS + ry * off);
+        ctx.lineTo(lane.x1 + lane.dirX * gA + rx * off, lane.y1 + lane.dirY * gA + ry * off);
+        ctx.stroke();
+      }
+      segS = Math.max(segS, gB);
+    }
+    if (len > segS + 0.4) {
+      ctx.beginPath();
+      ctx.moveTo(lane.x1 + lane.dirX * segS + rx * off, lane.y1 + lane.dirY * segS + ry * off);
+      ctx.lineTo(lane.x1 + lane.dirX * len + rx * off, lane.y1 + lane.dirY * len + ry * off);
+      ctx.stroke();
+    }
+  }
+
+  drawRampArrows(ctx, ramp, uMin, uMax, color) {
+    const cl = ramp.centerline;
+    if (!cl || cl.length < 4) return;
+    const iStart = Math.max(1, ramp.arrowStartIdx ?? 2);
+    const iEnd = Math.min(cl.length - 2, ramp.arrowEndIdx ?? (cl.length - 3));
+    ctx.fillStyle = color;
+    let lastDrawnS = -999;
+    let accumS = 0;
+    for (let i = 1; i <= iEnd; i++) {
+      accumS += Math.hypot(cl[i].x - cl[i - 1].x, cl[i].y - cl[i - 1].y);
+      if (i < iStart) continue;
+      if (cl[i].uElev < uMin || cl[i].uElev > uMax) continue;
+      if (accumS - lastDrawnS < 22.0) continue;
+      lastDrawnS = accumS;
+      ctx.save();
+      ctx.translate(cl[i].x, cl[i].y);
+      ctx.rotate(Math.atan2(cl[i].dy, cl[i].dx));
+      ctx.beginPath();
+      ctx.moveTo(1.7, 0);
+      ctx.lineTo(-0.8, -1.0);
+      ctx.lineTo(-0.2, 0);
+      ctx.lineTo(-0.8, 1.0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  drawElevatedWorld(ctx, world) {
+    const elevPolys = world.scenario.elevatedRoadPolygons || [];
+    const ramps = world.scenario.ramps || [];
+    const rampTransitions = world.scenario.rampTransitions || [];
+    const piers = world.scenario.bridgePiers || [];
+    const lanes = world.scenario.lanes || [];
+    const goreZones = world.scenario.goreZones || [];
+    const mergeLines = world.scenario.mergeLines || [];
+
+    // 1. Concrete piers supporting elevated deck
+    for (let i = 0; i < piers.length; i++) {
+      const p = piers[i];
+      ctx.fillStyle = 'rgba(2, 6, 23, 0.52)';
+      ctx.beginPath();
+      ctx.arc(p.x + 1.0, p.y + 1.3, p.r || 1.4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#475569';
+      ctx.strokeStyle = '#64748b';
+      ctx.lineWidth = 0.25;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.r || 1.4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // 2. Ground cast shadows: continuous smoothly-lifted ramp shadow polygons (zero seam or staircase!)
+    ctx.fillStyle = 'rgba(2, 6, 23, 0.50)';
+    for (let i = 0; i < ramps.length; i++) {
+      if (ramps[i].elevatedShadowPolygon) {
+        this.fillPolygon(ctx, ramps[i].elevatedShadowPolygon);
+      } else if (ramps[i].elevatedVisualPolygon || ramps[i].elevatedPolygon) {
+        ctx.save();
+        ctx.translate(2.6, 3.4);
+        this.fillPolygon(ctx, ramps[i].elevatedVisualPolygon || ramps[i].elevatedPolygon);
+        ctx.restore();
+      }
+    }
+    ctx.save();
+    ctx.translate(2.6, 3.4);
+    ctx.fillStyle = 'rgba(2, 6, 23, 0.52)';
+    for (let i = 0; i < elevPolys.length; i++) {
+      this.fillPolygon(ctx, elevPolys[i]);
+    }
+    for (let i = 0; i < rampTransitions.length; i++) {
+      const tr = rampTransitions[i];
+      if (!tr || (tr.level || 0) !== 1) continue;
+      if (tr.auxiliaryPolygon) this.fillPolygon(ctx, tr.auxiliaryPolygon);
+      if (tr.goreDeckPolygon) this.fillPolygon(ctx, tr.goreDeckPolygon);
+    }
+    ctx.restore();
+
+    // 3 & 4. Unified seamless 2-pass elevated bridge deck:
+    // Pass A: unbroken exterior parapets (mainline decks + open C1 flare & U-fillet bullnose + elevation-graded ramp guardrails)
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    const mainParapetColor = this.layers.roadHierarchy ? '#38bdf8' : '#cbd5e1';
+    ctx.strokeStyle = mainParapetColor;
+    ctx.lineWidth = 1.45;
+    ctx.fillStyle = '#64748b';
+    for (let i = 0; i < elevPolys.length; i++) {
+      this.fillPolygon(ctx, elevPolys[i]);
+      ctx.stroke();
+    }
+    ctx.strokeStyle = mainParapetColor;
+    ctx.lineWidth = 1.45;
+    for (let i = 0; i < rampTransitions.length; i++) {
+      const tr = rampTransitions[i];
+      if (!tr || (tr.level || 0) !== 1) continue;
+      if (tr.flareOuterEdge) this.strokePolyline(ctx, tr.flareOuterEdge);
+      if (tr.goreBullnoseEdge) this.strokePolyline(ctx, tr.goreBullnoseEdge);
+    }
+    for (let i = 0; i < ramps.length; i++) {
+      const segs = ramps[i].elevatedEdgeSegments;
+      if (segs && segs.length > 0) {
+        for (let s = 0; s < segs.length; s++) {
+          const st = this.getRampParapetStyle(segs[s].uMid);
+          ctx.strokeStyle = st.color;
+          ctx.lineWidth = st.width;
+          this.strokePolyline(ctx, segs[s].points);
+        }
+      } else if (ramps[i].elevatedEdgePolylines) {
+        ctx.strokeStyle = this.layers.roadHierarchy ? '#818cf8' : '#94a3b8';
+        ctx.lineWidth = 1.2;
+        this.strokePolyline(ctx, ramps[i].elevatedEdgePolylines[0]);
+        this.strokePolyline(ctx, ramps[i].elevatedEdgePolylines[1]);
+      }
+    }
+
+    // Pass B: unified asphalt deck fill erases every internal seam across straights, curves, flares, gore decks & ramps!
+    ctx.fillStyle = '#24344d';
+    for (let i = 0; i < elevPolys.length; i++) {
+      this.fillPolygon(ctx, elevPolys[i]);
+    }
+    for (let i = 0; i < rampTransitions.length; i++) {
+      const tr = rampTransitions[i];
+      if (!tr || (tr.level || 0) !== 1) continue;
+      if (tr.auxiliaryPolygon) this.fillPolygon(ctx, tr.auxiliaryPolygon);
+      if (tr.goreDeckPolygon) this.fillPolygon(ctx, tr.goreDeckPolygon);
+    }
+    for (let i = 0; i < ramps.length; i++) {
+      const strips = ramps[i].elevatedVisualStrips;
+      if (strips && strips.length > 0) {
+        for (let s = 0; s < strips.length; s++) {
+          ctx.fillStyle = this.getRampAsphaltColor(strips[s].uMid);
+          this.fillPolygon(ctx, strips[s].poly);
+        }
+      } else if (ramps[i].elevatedVisualPolygon || ramps[i].elevatedPolygon) {
+        ctx.fillStyle = '#24344d';
+        this.fillPolygon(ctx, ramps[i].elevatedVisualPolygon || ramps[i].elevatedPolygon);
+      }
+    }
+
+    // 5. Expansion joints & lane markings on elevated deck
+    const elevCenterlines = world.scenario.elevatedCenterlines || [];
+    if (elevCenterlines.length > 0) {
+      for (let i = 0; i < elevCenterlines.length; i++) {
+        const cl = elevCenterlines[i];
+        const pts = cl.points;
+        if (!pts || pts.length < 2) continue;
+        ctx.strokeStyle = cl.color || 'rgba(241, 245, 249, 0.70)';
+        ctx.lineWidth = cl.lineWidth || 0.24;
+        if (cl.dashed === false) ctx.setLineDash([]);
+        else ctx.setLineDash([2.4, 2.2]);
+        ctx.beginPath();
+        ctx.moveTo(pts[0][0], pts[0][1]);
+        for (let j = 1; j < pts.length; j++) {
+          ctx.lineTo(pts[j][0], pts[j][1]);
+        }
+        ctx.stroke();
+      }
+      ctx.setLineDash([]);
+    }
+
+    for (let i = 0; i < lanes.length; i++) {
+      const l = lanes[i];
+      if ((l.level || 0) !== 1) continue;
+      const rx = -l.dirY;
+      const ry = l.dirX;
+      const hw = l.width * 0.5;
+      const len = Math.hypot(l.x2 - l.x1, l.y2 - l.y1);
+      if (len < 12) continue;
+
+      // Subtle concrete expansion joints every 26m
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.16)';
+      ctx.lineWidth = 0.22;
+      for (let s = 18; s < len; s += 26) {
+        const px = l.x1 + l.dirX * s;
+        const py = l.y1 + l.dirY * s;
+        ctx.beginPath();
+        ctx.moveTo(px - rx * hw, py - ry * hw);
+        ctx.lineTo(px + rx * hw, py + ry * hw);
+        ctx.stroke();
+      }
+
+      // Express carriageway edge lines: yellow solid inner (median) edge + white solid outer edge
+      // Outer white edge breaks collinearly across L1 mergeLines so dashed merge/diverge & gore V-frame flow seamlessly!
+      ctx.setLineDash([]);
+      ctx.strokeStyle = 'rgba(250, 204, 21, 0.76)';
+      ctx.lineWidth = 0.26;
+      ctx.beginPath();
+      ctx.moveTo(l.x1 - rx * (hw - 0.35), l.y1 - ry * (hw - 0.35));
+      ctx.lineTo(l.x2 - rx * (hw - 0.35), l.y2 - ry * (hw - 0.35));
+      ctx.stroke();
+
+      const gaps = this.collectEdgeGaps(l, len, rx, ry, hw, mergeLines, null, 1, false);
+      ctx.strokeStyle = 'rgba(248, 250, 252, 0.65)';
+      ctx.lineWidth = 0.26;
+      this.strokeOffsetLineWithGaps(ctx, l, len, rx, ry, hw - 0.35, gaps);
+
+      // Dashed white lane dividers for 2-lane / 3-lane one-way deck
+      const lpd = Math.max(1, l.lanesPerDir || 1);
+      if (lpd >= 2) {
+        const laneW = l.width / lpd;
+        ctx.strokeStyle = 'rgba(241, 245, 249, 0.72)';
+        ctx.lineWidth = 0.24;
+        ctx.setLineDash([2.4, 2.2]);
+        for (let k = 1; k < lpd; k++) {
+          const off = -hw + k * laneW;
+          ctx.beginPath();
+          ctx.moveTo(l.x1 + rx * off, l.y1 + ry * off);
+          ctx.lineTo(l.x2 + rx * off, l.y2 + ry * off);
+          ctx.stroke();
+        }
+        ctx.setLineDash([]);
+      }
+
+      // One-way directional arrows across lanes every 48m
+      const laneW = l.width / lpd;
+      for (let s = 28; s < len - 14; s += 48) {
+        const px = l.x1 + l.dirX * s;
+        const py = l.y1 + l.dirY * s;
+        const ang = Math.atan2(l.dirY, l.dirX);
+        for (let k = 0; k < lpd; k++) {
+          const off = -hw + (k + 0.5) * laneW;
+          this.drawTurnArrowGlyph(ctx, px + rx * off, py + ry * off, ang, 'S', 0.92, 'rgba(224, 242, 254, 0.52)');
+        }
+      }
+    }
+
+    // 6. Elevated gore chevron hatching, dashed merge/diverge lines & ramp arrows (cleanly clear of mainline & midpoint seam)
+    this.drawGoreZonesAndMergeLines(ctx, world.scenario, 1);
+    for (let i = 0; i < ramps.length; i++) {
+      this.drawRampArrows(ctx, ramps[i], 0.56, 1.0, 'rgba(224, 231, 255, 0.72)');
+    }
+  }
+
+  drawTurnArrowGlyph(ctx, x, y, angle, turnCode, scale = 1.0, color = 'rgba(241, 245, 249, 0.76)') {
+    if (!turnCode) return;
+    const hasS = turnCode.includes('S');
+    const hasL = turnCode.includes('L');
+    const hasR = turnCode.includes('R');
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(angle);
+    ctx.scale(scale, scale);
+    ctx.strokeStyle = color;
+    ctx.fillStyle = color;
+    ctx.lineCap = 'butt';
+    ctx.lineJoin = 'round';
+    ctx.setLineDash([]);
+
+    const drawHead = (hx, hy, dirAng, sz = 0.62) => {
+      ctx.save();
+      ctx.translate(hx, hy);
+      ctx.rotate(dirAng);
+      ctx.beginPath();
+      ctx.moveTo(sz * 1.15, 0);
+      ctx.lineTo(-sz * 0.55, -sz * 0.72);
+      ctx.lineTo(-sz * 0.25, 0);
+      ctx.lineTo(-sz * 0.55, sz * 0.72);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    };
+
+    ctx.lineWidth = 0.34;
+    if (hasS) {
+      // Main straight stem
+      ctx.beginPath();
+      ctx.moveTo(-1.75, 0);
+      ctx.lineTo(1.05, 0);
+      ctx.stroke();
+      drawHead(1.45, 0, 0, 0.66);
+      if (hasL) {
+        // Left branch (-y in y-down coords)
+        ctx.lineWidth = 0.30;
+        ctx.beginPath();
+        ctx.moveTo(-0.35, 0);
+        ctx.quadraticCurveTo(0.25, 0, 0.25, -0.82);
+        ctx.stroke();
+        drawHead(0.25, -1.08, -Math.PI * 0.5, 0.56);
+      }
+      if (hasR) {
+        // Right branch (+y in y-down coords)
+        ctx.lineWidth = 0.30;
+        ctx.beginPath();
+        ctx.moveTo(-0.35, 0);
+        ctx.quadraticCurveTo(0.25, 0, 0.25, 0.82);
+        ctx.stroke();
+        drawHead(0.25, 1.08, Math.PI * 0.5, 0.56);
+      }
+    } else if (hasL && hasR) {
+      // Forking left + right
+      ctx.beginPath();
+      ctx.moveTo(-1.55, 0);
+      ctx.lineTo(-0.15, 0);
+      ctx.stroke();
+      ctx.lineWidth = 0.30;
+      ctx.beginPath();
+      ctx.moveTo(-0.15, 0);
+      ctx.quadraticCurveTo(0.45, 0, 0.45, -0.82);
+      ctx.stroke();
+      drawHead(0.45, -1.08, -Math.PI * 0.5, 0.58);
+      ctx.beginPath();
+      ctx.moveTo(-0.15, 0);
+      ctx.quadraticCurveTo(0.45, 0, 0.45, 0.82);
+      ctx.stroke();
+      drawHead(0.45, 1.08, Math.PI * 0.5, 0.58);
+    } else if (hasL) {
+      // Dedicated left-turn arrow
+      ctx.beginPath();
+      ctx.moveTo(-1.55, 0.25);
+      ctx.lineTo(0.05, 0.25);
+      ctx.quadraticCurveTo(0.65, 0.25, 0.65, -0.58);
+      ctx.stroke();
+      drawHead(0.65, -0.95, -Math.PI * 0.5, 0.66);
+    } else if (hasR) {
+      // Dedicated right-turn arrow
+      ctx.beginPath();
+      ctx.moveTo(-1.55, -0.25);
+      ctx.lineTo(0.05, -0.25);
+      ctx.quadraticCurveTo(0.65, -0.25, 0.65, 0.58);
+      ctx.stroke();
+      drawHead(0.65, 0.95, Math.PI * 0.5, 0.66);
+    }
+    ctx.restore();
+  }
+
+  drawYieldTriangle(ctx, x, y, dirX, dirY) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(Math.atan2(dirY, dirX));
+    ctx.strokeStyle = 'rgba(248, 250, 252, 0.82)';
+    ctx.lineWidth = 0.26;
+    ctx.setLineDash([]);
+    // Hollow inverted triangle pointing back toward approaching traffic (-x)
+    ctx.beginPath();
+    ctx.moveTo(-1.15, 0);
+    ctx.lineTo(0.75, -0.85);
+    ctx.lineTo(0.75, 0.85);
+    ctx.closePath();
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  drawGoreZonesAndMergeLines(ctx, scenario, level) {
+    const mergeLines = scenario.mergeLines || [];
+    if (mergeLines.length > 0) {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(248, 250, 252, 0.88)';
+      ctx.lineWidth = 0.30;
+      ctx.setLineDash([1.6, 1.4]);
+      for (let i = 0; i < mergeLines.length; i++) {
+        const ml = mergeLines[i];
+        if ((ml.level || 0) !== level) continue;
+        ctx.beginPath();
+        ctx.moveTo(ml.x1, ml.y1);
+        ctx.lineTo(ml.x2, ml.y2);
+        ctx.stroke();
+      }
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+
+    const goreZones = scenario.goreZones || [];
+    for (let i = 0; i < goreZones.length; i++) {
+      const gz = goreZones[i];
+      if (!gz || (gz.level || 0) !== level || !gz.polygon || gz.polygon.length < 3) continue;
+      const poly = gz.polygon;
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      for (let k = 0; k < poly.length; k++) {
+        if (poly[k][0] < minX) minX = poly[k][0];
+        if (poly[k][0] > maxX) maxX = poly[k][0];
+        if (poly[k][1] < minY) minY = poly[k][1];
+        if (poly[k][1] > maxY) maxY = poly[k][1];
+      }
+      const cx = (minX + maxX) * 0.5;
+      const cy = (minY + maxY) * 0.5;
+      const span = Math.hypot(maxX - minX, maxY - minY) + 4;
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(poly[0][0], poly[0][1]);
+      for (let k = 1; k < poly.length; k++) ctx.lineTo(poly[k][0], poly[k][1]);
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.34)';
+      ctx.fill();
+
+      // Clipped diagonal white chevron hatching (斑马导流线 — cuts cleanly across the V-wedge!)
+      ctx.save();
+      ctx.clip();
+      const baseAng = Math.atan2(gz.dirY ?? 0, gz.dirX ?? 1);
+      const hatchAng = baseAng + (gz.kind === 'merge' ? Math.PI * 0.25 : -Math.PI * 0.25);
+      const hx = Math.cos(hatchAng);
+      const hy = Math.sin(hatchAng);
+      const nx = -hy;
+      const ny = hx;
+      ctx.strokeStyle = 'rgba(248, 250, 252, 0.82)';
+      ctx.lineWidth = 0.34;
+      ctx.setLineDash([]);
+      for (let s = -span * 0.6; s <= span * 0.6; s += 1.15) {
+        const px = cx + nx * s;
+        const py = cy + ny * s;
+        ctx.beginPath();
+        ctx.moveTo(px - hx * span, py - hy * span);
+        ctx.lineTo(px + hx * span, py + hy * span);
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      // Rebuild V-frame outline path (ctx.restore does NOT restore current path!)
+      ctx.beginPath();
+      ctx.moveTo(poly[0][0], poly[0][1]);
+      for (let k = 1; k < poly.length; k++) ctx.lineTo(poly[k][0], poly[k][1]);
+      ctx.closePath();
+      ctx.strokeStyle = 'rgba(248, 250, 252, 0.92)';
+      ctx.lineWidth = 0.28;
+      ctx.setLineDash([]);
+      ctx.lineJoin = 'round';
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  drawJunctionMarkings(ctx, world) {
+    const junctions = world.scenario.junctions || [];
+    if (junctions.length === 0) return;
+    const lights = world.scenario.trafficLights || [];
+    const costmap = world.costmap;
+    const hasHierarchy = Boolean(costmap && costmap.hasRoadHierarchy);
+
+    for (let ji = 0; ji < junctions.length; ji++) {
+      const j = junctions[ji];
+      if ((j.level || 0) !== 0 || !j.legs || j.legs.length === 0) continue;
+
+      let signalized = false;
+      for (let li = 0; li < lights.length; li++) {
+        if ((lights[li].level || 0) === 0 && Math.hypot(lights[li].x - j.x, lights[li].y - j.y) <= 4.0) {
+          signalized = true;
+          break;
+        }
+      }
+
+      let maxLegPrio = 0;
+      if (hasHierarchy) {
+        for (let li = 0; li < j.legs.length; li++) {
+          const p = ROAD_CLASS_META[j.legs[li].roadClass]?.priority ?? 2;
+          if (p > maxLegPrio) maxLegPrio = p;
+        }
+      }
+
+      for (let li = 0; li < j.legs.length; li++) {
+        const leg = j.legs[li];
+        if (leg.allowIn === false) continue;
+
+        const inDirX = -leg.dirX;
+        const inDirY = -leg.dirY;
+        const rInX = -inDirY;
+        const rInY = inDirX;
+        const lpd = Math.max(1, leg.lanesPerDir || 1);
+        const hw = leg.halfRoad || 5.7;
+        const stopD = (leg.mouthDist || 8.0) + 1.6;
+        const laneW = leg.isOneWay ? (2 * hw) / lpd : hw / lpd;
+
+        const pt = (s, off) => [j.x + leg.dirX * s + rInX * off, j.y + leg.dirY * s + rInY * off];
+
+        // 1. Solid white approach channelization lines (路口实线导向车道线, 14m before stop line)
+        if (lpd >= 2) {
+          const solidEnd = stopD + 14.0;
+          const midCheck = pt(stopD + 7.0, leg.isOneWay ? 0 : hw * 0.5);
+          if (!costmap || costmap.isWalkableWorld(midCheck[0], midCheck[1], 0)) {
+            ctx.save();
+            ctx.strokeStyle = 'rgba(248, 250, 252, 0.78)';
+            ctx.lineWidth = 0.24;
+            ctx.setLineDash([]);
+            for (let k = 1; k < lpd; k++) {
+              const off = leg.isOneWay ? -hw + k * laneW : k * laneW;
+              const p0 = pt(stopD + 0.3, off);
+              const p1 = pt(solidEnd, off);
+              ctx.beginPath();
+              ctx.moveTo(p0[0], p0[1]);
+              ctx.lineTo(p1[0], p1[1]);
+              ctx.stroke();
+            }
+            ctx.restore();
+          }
+        }
+
+        // 2. Unsignalized junction stop line / hierarchical yield double-dashed line + triangles
+        if (!signalized) {
+          const legPrio = hasHierarchy ? (ROAD_CLASS_META[leg.roadClass]?.priority ?? 2) : 2;
+          const isMinorYield = hasHierarchy && legPrio < maxLegPrio;
+          const offA = leg.isOneWay ? -hw + 0.3 : 0.35;
+          const offB = hw - 0.3;
+          ctx.save();
+          if (isMinorYield) {
+            // Double white dashed yield line (双白虚线减速让行线)
+            ctx.strokeStyle = 'rgba(248, 250, 252, 0.85)';
+            ctx.lineWidth = 0.34;
+            ctx.setLineDash([0.85, 0.7]);
+            for (const ds of [0, 0.65]) {
+              const a = pt(stopD + ds, offA);
+              const b = pt(stopD + ds, offB);
+              ctx.beginPath();
+              ctx.moveTo(a[0], a[1]);
+              ctx.lineTo(b[0], b[1]);
+              ctx.stroke();
+            }
+            ctx.setLineDash([]);
+            // Inverted yield triangles centered in each lane
+            for (let k = 0; k < lpd; k++) {
+              const laneOff = leg.isOneWay ? -hw + (k + 0.5) * laneW : (k + 0.5) * laneW;
+              const tp = pt(stopD + 2.8, laneOff);
+              if (!costmap || costmap.isWalkableWorld(tp[0], tp[1], 0)) {
+                this.drawYieldTriangle(ctx, tp[0], tp[1], inDirX, inDirY);
+              }
+            }
+          } else {
+            // Equal-rank unsignalized white stop/limit line
+            const a = pt(stopD, offA);
+            const b = pt(stopD, offB);
+            ctx.strokeStyle = 'rgba(248, 250, 252, 0.64)';
+            ctx.lineWidth = 0.38;
+            ctx.setLineDash([]);
+            ctx.beginPath();
+            ctx.moveTo(a[0], a[1]);
+            ctx.lineTo(b[0], b[1]);
+            ctx.stroke();
+          }
+          ctx.restore();
+        }
+
+        // 3. Per-lane directional arrow markings (路口按车道转向箭头标线)
+        const laneTurns = getLegLaneTurns(j, li);
+        const arrowAng = Math.atan2(inDirY, inDirX);
+        const arrowDists = lpd >= 2 ? [stopD + 6.6, stopD + 19.5] : [stopD + 6.4];
+        const arrowScale = laneW >= 3.2 ? 0.96 : 0.80;
+        for (let di = 0; di < arrowDists.length; di++) {
+          const s = arrowDists[di];
+          for (let k = 0; k < lpd; k++) {
+            const laneOff = leg.isOneWay ? -hw + (k + 0.5) * laneW : (k + 0.5) * laneW;
+            const ap = pt(s, laneOff);
+            if (costmap) {
+              if (!costmap.isWalkableWorld(ap[0], ap[1], 0)) continue;
+              const gx = Math.floor(ap[0] / costmap.cellSize);
+              const gy = Math.floor(ap[1] / costmap.cellSize);
+              if (costmap.inBounds(gx, gy) && costmap.isOpenZone[costmap.idx(gx, gy, 0)] === 1) continue;
+            }
+            this.drawTurnArrowGlyph(ctx, ap[0], ap[1], arrowAng, laneTurns[k], arrowScale);
+          }
+        }
+      }
+    }
+  }
+
+  strokePolyline(ctx, pts) {
+    if (!pts || pts.length < 2) return;
+    ctx.beginPath();
+    ctx.moveTo(pts[0][0], pts[0][1]);
+    for (let i = 1; i < pts.length; i++) {
+      ctx.lineTo(pts[i][0], pts[i][1]);
+    }
+    ctx.stroke();
+  }
+
   fillPolygon(ctx, poly) {
     if (!poly || poly.length < 3) return;
     ctx.beginPath();
@@ -518,7 +1355,7 @@ export class SimulationRenderer {
     this.syncViewport(world);
     if (this.viewW < 10 || this.viewH < 10) return;
 
-    const camKey = `${world.scenario.id}|${this.canvas.width}x${this.canvas.height}|${this.zoom.toFixed(3)}|${this.camX.toFixed(2)}|${this.camY.toFixed(2)}`;
+    const camKey = `${world.scenario.id}|${this.canvas.width}x${this.canvas.height}|${this.zoom.toFixed(3)}|${this.camX.toFixed(2)}|${this.camY.toFixed(2)}|${this.layers.roadHierarchy ? 1 : 0}`;
     if (
       this.cachedScenarioId !== world.scenario.id ||
       this.cachedW !== world.costmap.worldWidth ||
@@ -530,38 +1367,36 @@ export class SimulationRenderer {
     }
 
     const ctx = this.ctx;
+    // Pass 1: Ground static layer
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.drawImage(this.bgCanvas, 0, 0);
 
+    const inspected = world.getInspectedAgent();
+    const inspectedZ = inspected.vehicle.z !== undefined ? inspected.vehicle.z : (inspected.vehicle.level || 0);
+    const inspectedElevated = inspectedZ >= 0.35;
+    const allAgents = world.getAllAgents();
+    const vb = this.getVisibleWorldBounds(12);
+    const fastMode = allAgents.length > 60;
+    const multiLevel = (world.scenario.numLevels || 1) > 1;
+    const visIds = inspected.lastPerception.visibleIds;
+    const goalLv = inspected.flowField.goalLevel || 0;
+
+    // Pass 2: Ground dynamic layer (underneath overpass!)
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     ctx.save();
     ctx.translate(this.offsetX, this.offsetY);
     ctx.scale(this.scale, this.scale);
 
-    const inspected = world.getInspectedAgent();
-    const allAgents = world.getAllAgents();
-    const vb = this.getVisibleWorldBounds(12);
-    const fastMode = allAgents.length > 60;
-
-    // 1. Optional Flow Field vector arrows (for inspected agent's goal)
-    if (this.layers.flowField) {
-      this.drawFlowField(ctx, inspected.flowField, world.costmap);
+    if (!inspectedElevated) {
+      if (this.layers.flowField) this.drawFlowField(ctx, inspected.flowField, world.costmap, 0);
+      if (this.layers.dsf) this.drawDsfHeatmap(ctx, world, inspected, 0);
+      if (this.layers.perception) this.drawPerception(ctx, inspected.lastPerception);
     }
 
-    // 2. Optional DSF dynamic risk heatmap (from inspected agent's perception)
-    if (this.layers.dsf) {
-      this.drawDsfHeatmap(ctx, world, inspected);
+    if (!multiLevel || goalLv === 0) {
+      this.drawGoal(ctx, inspected.flowField, world.simTime, inspected.isEgo, multiLevel ? 'L0' : '');
     }
 
-    // 3. Optional Visibility Polygon & Blind-Corner Phantoms (for inspected agent)
-    if (this.layers.perception) {
-      this.drawPerception(ctx, inspected.lastPerception);
-    }
-
-    // 4. Goal pulsing beacon (inspected agent's goal)
-    this.drawGoal(ctx, inspected.flowField, world.simTime, inspected.isEgo);
-
-    // 4b. Live Traffic Lights & glowing stop-line status bars
     if (world.trafficLights && world.trafficLights.enabled) {
       this.drawTrafficLights(ctx, world.trafficLights, world.simTime);
       if (world.scenario.crosswalks && world.scenario.crosswalks.length > 0) {
@@ -569,23 +1404,17 @@ export class SimulationRenderer {
       }
     }
 
-    // 5. Optional historical trail of inspected agent
-    if (this.layers.trail) {
+    if (this.layers.trail && !inspectedElevated) {
       this.drawTrail(ctx, inspected.vehicle.trail, inspected.isEgo ? '#38bdf8' : inspected.vehicle.color);
     }
-
-    // 6. Optional planned trajectory polylines for ALL background agents
     if (this.layers.allPlans) {
-      this.drawAllAgentPlans(ctx, allAgents, inspected.vehicle.id, vb);
+      this.drawAllAgentPlans(ctx, allAgents, inspected.vehicle.id, vb, 0);
     }
-
-    // 7. Optional full MPPI rollout fan + chosen trajectory + Hybrid A* path for inspected agent
-    if (this.layers.mppi) {
+    if (this.layers.mppi && !inspectedElevated) {
       this.drawMppiTrajectories(ctx, inspected);
     }
 
-    // 8. Selection ring around inspected vehicle when inspecting a background agent
-    if (!inspected.isEgo) {
+    if (!inspected.isEgo && !inspectedElevated) {
       const v = inspected.vehicle;
       ctx.save();
       ctx.strokeStyle = '#fef08a';
@@ -596,15 +1425,17 @@ export class SimulationRenderer {
       ctx.restore();
     }
 
-    // 9. Vehicles & Pedestrians: Stalled -> Background Agents -> Pedestrians -> Ego (always crisp on top)
     for (let i = 0; i < world.stalledCars.length; i++) {
-      this.drawVehicle(ctx, world.stalledCars[i], world.simTime, true, 1.0, fastMode);
+      const sc = world.stalledCars[i];
+      if (multiLevel && (sc.z !== undefined ? sc.z : (sc.level || 0)) >= 0.35) continue;
+      this.drawVehicle(ctx, sc, world.simTime, true, 1.0, fastMode);
     }
-    const visIds = inspected.lastPerception.visibleIds;
     for (let i = 0; i < allAgents.length; i++) {
       const a = allAgents[i];
       if (a.isEgo) continue;
       const v = a.vehicle;
+      const vz = v.z !== undefined ? v.z : (v.level || 0);
+      if (multiLevel && vz >= 0.35) continue;
       if (v.x < vb.minX || v.x > vb.maxX || v.y < vb.minY || v.y > vb.maxY) continue;
       const isSelf = v.id === inspected.vehicle.id;
       const alpha = !this.layers.perception || isSelf || visIds.has(v.id) ? 1.0 : 0.46;
@@ -613,13 +1444,82 @@ export class SimulationRenderer {
     if (this.layers.pedestrians && world.pedestrians && world.pedestrians.length > 0) {
       this.drawPedestrians(ctx, world.pedestrians, inspected.lastPerception.visiblePedIds, vb);
     }
-    const egoAlpha = !this.layers.perception || inspected.isEgo || visIds.has('ego') ? 1.0 : 0.55;
-    this.drawVehicle(ctx, world.ego, world.simTime, false, egoAlpha, fastMode);
-
+    if (!multiLevel || (world.ego.z !== undefined ? world.ego.z : (world.ego.level || 0)) < 0.35) {
+      const egoAlpha = !this.layers.perception || inspected.isEgo || visIds.has('ego') ? 1.0 : 0.55;
+      this.drawVehicle(ctx, world.ego, world.simTime, false, egoAlpha, fastMode);
+    }
     ctx.restore();
+
+    // Pass 3 & 4: Elevated bridge deck + elevated dynamic vehicles
+    if (multiLevel && this.bgElevatedCanvas) {
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.save();
+      ctx.globalAlpha = this.layers.transparentOverpass ? 0.58 : 1.0;
+      ctx.drawImage(this.bgElevatedCanvas, 0, 0);
+      ctx.restore();
+
+      ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+      ctx.save();
+      ctx.translate(this.offsetX, this.offsetY);
+      ctx.scale(this.scale, this.scale);
+
+      if (inspectedElevated) {
+        if (this.layers.flowField) this.drawFlowField(ctx, inspected.flowField, world.costmap, 1);
+        if (this.layers.dsf) this.drawDsfHeatmap(ctx, world, inspected, 1);
+        if (this.layers.perception) this.drawPerception(ctx, inspected.lastPerception);
+      }
+
+      if (goalLv === 1) {
+        this.drawGoal(ctx, inspected.flowField, world.simTime, inspected.isEgo, 'L1');
+      }
+
+      if (this.layers.trail && inspectedElevated) {
+        this.drawTrail(ctx, inspected.vehicle.trail, inspected.isEgo ? '#38bdf8' : inspected.vehicle.color);
+      }
+      if (this.layers.allPlans) {
+        this.drawAllAgentPlans(ctx, allAgents, inspected.vehicle.id, vb, 1);
+      }
+      if (this.layers.mppi && inspectedElevated) {
+        this.drawMppiTrajectories(ctx, inspected);
+      }
+
+      if (!inspected.isEgo && inspectedElevated) {
+        const v = inspected.vehicle;
+        ctx.save();
+        ctx.strokeStyle = '#fef08a';
+        ctx.lineWidth = 0.42;
+        ctx.beginPath();
+        ctx.arc(v.x, v.y, 3.8 + 0.35 * Math.sin(world.simTime * 6), 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      for (let i = 0; i < world.stalledCars.length; i++) {
+        const sc = world.stalledCars[i];
+        if ((sc.z !== undefined ? sc.z : (sc.level || 0)) < 0.35) continue;
+        this.drawVehicle(ctx, sc, world.simTime, true, 1.0, fastMode);
+      }
+      for (let i = 0; i < allAgents.length; i++) {
+        const a = allAgents[i];
+        if (a.isEgo) continue;
+        const v = a.vehicle;
+        const vz = v.z !== undefined ? v.z : (v.level || 0);
+        if (vz < 0.35) continue;
+        if (v.x < vb.minX || v.x > vb.maxX || v.y < vb.minY || v.y > vb.maxY) continue;
+        const isSelf = v.id === inspected.vehicle.id;
+        const alpha = !this.layers.perception || isSelf || visIds.has(v.id) ? 1.0 : 0.46;
+        this.drawVehicle(ctx, v, world.simTime, false, alpha, fastMode);
+      }
+      if ((world.ego.z !== undefined ? world.ego.z : (world.ego.level || 0)) >= 0.35) {
+        const egoAlpha = !this.layers.perception || inspected.isEgo || visIds.has('ego') ? 1.0 : 0.55;
+        this.drawVehicle(ctx, world.ego, world.simTime, false, egoAlpha, fastMode);
+      }
+
+      ctx.restore();
+    }
   }
 
-  drawFlowField(ctx, ff, costmap) {
+  drawFlowField(ctx, ff, costmap, level = 0) {
     const step = costmap.worldWidth > 260 ? (this.zoom > 2.0 ? 6 : 10) : costmap.worldWidth > 140 ? 6 : 4;
     const vb = this.getVisibleWorldBounds(step);
     const startX = Math.max(3, Math.floor(vb.minX / step) * step);
@@ -629,8 +1529,8 @@ export class SimulationRenderer {
     ctx.lineWidth = Math.max(0.18, 0.24 / Math.max(1, this.zoom * 0.65));
     for (let y = startY; y <= vb.maxY; y += step) {
       for (let x = startX; x <= vb.maxX; x += step) {
-        if (!costmap.isWalkableWorld(x, y)) continue;
-        const g = ff.sampleGradient(x, y);
+        if (!costmap.isWalkableWorld(x, y, level)) continue;
+        const g = ff.sampleGradient(x, y, false, level);
         const len = step >= 10 ? 3.2 : costmap.worldWidth > 140 ? 2.1 : 1.65;
         const ex = x + g.x * len;
         const ey = y + g.y * len;
@@ -651,7 +1551,7 @@ export class SimulationRenderer {
     }
   }
 
-  drawDsfHeatmap(ctx, world, inspected) {
+  drawDsfHeatmap(ctx, world, inspected, level = 0) {
     const step = world.costmap.worldWidth > 260 ? (this.zoom > 1.8 ? 2.5 : 3.5) : world.costmap.worldWidth > 140 ? 2.5 : 2.0;
     const vb = this.getVisibleWorldBounds(6);
     const gxMin = Math.max(0, Math.floor(vb.minX / step));
@@ -671,7 +1571,7 @@ export class SimulationRenderer {
         if (val < 0.14) continue;
         const wx = gx * step;
         const wy = gy * step;
-        if (!world.costmap.isWalkableWorld(wx + step * 0.5, wy + step * 0.5)) continue;
+        if (!world.costmap.isWalkableWorld(wx + step * 0.5, wy + step * 0.5, level)) continue;
         const alpha = Math.min(0.45, val * 0.34);
         if (val > 0.72) {
           ctx.fillStyle = `rgba(244, 63, 94, ${alpha.toFixed(3)})`;
@@ -783,7 +1683,7 @@ export class SimulationRenderer {
     }
   }
 
-  drawGoal(ctx, ff, simTime, isEgo = true) {
+  drawGoal(ctx, ff, simTime, isEgo = true, badge = '') {
     const gx = ff.goalX;
     const gy = ff.goalY;
     const pulse = 1 + 0.14 * Math.sin(simTime * 4.5);
@@ -809,6 +1709,15 @@ export class SimulationRenderer {
     ctx.beginPath();
     ctx.arc(gx, gy, 0.78, 0, Math.PI * 2);
     ctx.fill();
+
+    if (badge) {
+      ctx.font = 'bold 2.8px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#0f172a';
+      ctx.fillText(badge, gx + 0.15, gy - 5.2 + 0.15);
+      ctx.fillStyle = solid;
+      ctx.fillText(badge, gx, gy - 5.2);
+    }
     ctx.restore();
   }
 
@@ -831,7 +1740,7 @@ export class SimulationRenderer {
     ctx.restore();
   }
 
-  drawAllAgentPlans(ctx, allAgents, inspectedId, vb = null) {
+  drawAllAgentPlans(ctx, allAgents, inspectedId, vb = null, levelFilter = null) {
     ctx.save();
     ctx.lineWidth = 0.28;
     ctx.lineCap = 'round';
@@ -839,6 +1748,11 @@ export class SimulationRenderer {
     for (let i = 0; i < allAgents.length; i++) {
       const agent = allAgents[i];
       if (agent.vehicle.id === inspectedId) continue;
+      if (levelFilter !== null) {
+        const vz = agent.vehicle.z !== undefined ? agent.vehicle.z : (agent.vehicle.level || 0);
+        if (levelFilter === 0 && vz >= 0.35) continue;
+        if (levelFilter === 1 && vz < 0.35) continue;
+      }
       const best = agent.mppi && agent.mppi.lastBestTraj;
       if (!best || best.length < 2) continue;
       if (vb) {
@@ -981,14 +1895,17 @@ export class SimulationRenderer {
   drawVehicle(ctx, v, simTime, isStalled = false, alpha = 1.0, fastMode = false) {
     const hl = v.length * 0.5;
     const hw = v.width * 0.5;
+    const vz = v.z !== undefined ? v.z : (v.level || 0);
+    const elevScale = vz > 0.05 ? 1 + 0.055 * vz : 1.0;
 
     ctx.save();
     ctx.globalAlpha = alpha;
     ctx.translate(v.x, v.y);
     ctx.rotate(v.theta);
+    if (elevScale > 1.001) ctx.scale(elevScale, elevScale);
 
-    ctx.fillStyle = 'rgba(2, 6, 23, 0.5)';
-    this.roundRect(ctx, -hl + 0.25, -hw + 0.3, v.length, v.width, 0.55);
+    ctx.fillStyle = vz > 0.25 ? 'rgba(2, 6, 23, 0.58)' : 'rgba(2, 6, 23, 0.5)';
+    this.roundRect(ctx, -hl + 0.25 + vz * 0.35, -hw + 0.3 + vz * 0.45, v.length, v.width, 0.55);
     ctx.fill();
 
     // Turning front wheels

@@ -15,6 +15,7 @@ class MinHeap {
   constructor() {
     this.nodes = [];
     this.costs = [];
+    this.lastCost = 0;
   }
 
   get size() {
@@ -40,6 +41,7 @@ class MinHeap {
     const n = this.nodes.length;
     if (n === 0) return -1;
     const topNode = this.nodes[0];
+    this.lastCost = this.costs[0];
     const lastNode = this.nodes.pop();
     const lastCost = this.costs.pop();
     if (n > 1) {
@@ -77,8 +79,9 @@ function allocFloat32(len, useShared) {
   return new Float32Array(len);
 }
 
-export function flowFieldCacheKey(goalX, goalY, goalRadius = 4.5) {
-  return `${Math.round(goalX)},${Math.round(goalY)},${Math.round(goalRadius * 10)}`;
+export function flowFieldCacheKey(goalX, goalY, goalRadius = 4.5, goalLevel = 0) {
+  const base = `${Math.round(goalX)},${Math.round(goalY)},${Math.round(goalRadius * 10)}`;
+  return goalLevel > 0 ? `${base},L${goalLevel}` : base;
 }
 
 export class FlowField {
@@ -88,10 +91,13 @@ export class FlowField {
       const d = options.hydrated;
       this.gridW = d.gridW;
       this.gridH = d.gridH;
+      this.numLevels = d.numLevels || costmap.numLevels || 1;
+      this.layerSize = this.gridW * this.gridH;
       this.cellSize = d.cellSize;
       this.goalX = d.goalX;
       this.goalY = d.goalY;
       this.goalRadius = d.goalRadius;
+      this.goalLevel = d.goalLevel || 0;
       this.dist = d.dist;
       this.undirDist = d.undirDist;
       this.gradX = d.gradX;
@@ -105,15 +111,18 @@ export class FlowField {
 
     this.gridW = costmap.gridW;
     this.gridH = costmap.gridH;
+    this.numLevels = costmap.numLevels || 1;
+    this.layerSize = this.gridW * this.gridH;
     this.cellSize = costmap.cellSize;
     this.goalX = goalX;
     this.goalY = goalY;
     this.goalRadius = goalRadius;
+    this.goalLevel = clamp(options && options.goalLevel ? options.goalLevel : 0, 0, this.numLevels - 1);
     const useShared = Boolean(
       (options && options.useSharedBuffer !== undefined ? options.useSharedBuffer : costmap.useSharedBuffer) &&
         typeof SharedArrayBuffer !== 'undefined'
     );
-    const n = this.gridW * this.gridH;
+    const n = this.layerSize * this.numLevels;
     this.dist = allocFloat32(n, useShared);
     this.undirDist = allocFloat32(n, useShared);
     this.gradX = allocFloat32(n, useShared);
@@ -127,13 +136,15 @@ export class FlowField {
 
   serialize(cacheKey = null) {
     return {
-      cacheKey: cacheKey || flowFieldCacheKey(this.goalX, this.goalY, this.goalRadius),
+      cacheKey: cacheKey || flowFieldCacheKey(this.goalX, this.goalY, this.goalRadius, this.goalLevel),
       gridW: this.gridW,
       gridH: this.gridH,
+      numLevels: this.numLevels,
       cellSize: this.cellSize,
       goalX: this.goalX,
       goalY: this.goalY,
       goalRadius: this.goalRadius,
+      goalLevel: this.goalLevel,
       dist: this.dist,
       undirDist: this.undirDist,
       gradX: this.gradX,
@@ -150,13 +161,14 @@ export class FlowField {
   }
 
   runDijkstra(distArr, useDirected) {
-    const { gridW: w, gridH: h, cellSize: cs, costmap } = this;
+    const { gridW: w, gridH: h, layerSize: ls, numLevels, cellSize: cs, costmap } = this;
     distArr.fill(Infinity);
 
     const heap = new MinHeap();
     const rCells = Math.max(1, Math.ceil(this.goalRadius / cs));
     const gcx = clamp(Math.floor(this.goalX / cs), 0, w - 1);
     const gcy = clamp(Math.floor(this.goalY / cs), 0, h - 1);
+    const goalBase = this.goalLevel * ls;
 
     let seeded = 0;
     for (let dy = -rCells; dy <= rCells; dy++) {
@@ -164,7 +176,7 @@ export class FlowField {
         const gx = gcx + dx;
         const gy = gcy + dy;
         if (!costmap.inBounds(gx, gy)) continue;
-        const i = gy * w + gx;
+        const i = goalBase + gy * w + gx;
         if (!costmap.walkable[i]) continue;
         const wx = (gx + 0.5) * cs;
         const wy = (gy + 0.5) * cs;
@@ -177,24 +189,29 @@ export class FlowField {
       }
     }
     if (seeded === 0) {
-      const i = gcy * w + gcx;
+      const i = goalBase + gcy * w + gcx;
       distArr[i] = 0;
       heap.push(i, 0);
     }
 
+    const portalArr = numLevels > 1 ? costmap.rampPortalDir : null;
     let maxD = 1;
     while (heap.size > 0) {
       const curr = heap.pop();
       const cd = distArr[curr];
-      const cx = curr % w;
-      const cy = (curr / w) | 0;
+      if (heap.lastCost > cd) continue;
+      const lv = curr >= ls ? 1 : 0;
+      const base = lv * ls;
+      const local = curr - base;
+      const cx = local % w;
+      const cy = (local / w) | 0;
       if (cd > maxD && Number.isFinite(cd)) maxD = cd;
 
       for (let k = 0; k < 8; k++) {
         const nx = cx + DIRS_8[k][0];
         const ny = cy + DIRS_8[k][1];
         if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
-        const ni = ny * w + nx;
+        const ni = base + ny * w + nx;
         if (!costmap.walkable[ni]) continue;
 
         const wd = costmap.wallDist[ni];
@@ -204,13 +221,32 @@ export class FlowField {
           const invLen = 1 / DIRS_8[k][2];
           const moveDx = (cx - nx) * invLen;
           const moveDy = (cy - ny) * invLen;
-          dirFactor = costmap.getDirectedStepFactor(nx, ny, moveDx, moveDy);
+          dirFactor = costmap.getDirectedStepFactor(nx, ny, moveDx, moveDy, lv);
         }
         const stepCost = DIRS_8[k][2] * cs * (1.0 + curbPenalty) * dirFactor;
-        const nd = cd + stepCost;
+        const nd = Math.fround(cd + stepCost);
         if (nd < distArr[ni]) {
           distArr[ni] = nd;
           heap.push(ni, nd);
+        }
+      }
+
+      // Vertical ramp portal seam relaxation (reverse edge: forward travel goes otherLv -> lv)
+      if (portalArr && portalArr[curr] !== 0) {
+        const pDir = portalArr[curr];
+        const otherLv = 1 - lv;
+        const oi = otherLv * ls + local;
+        if (costmap.walkable[oi]) {
+          const legal =
+            (lv === 1 && (pDir === 1 || pDir === 2)) ||
+            (lv === 0 && (pDir === -1 || pDir === 2));
+          if (!useDirected || legal) {
+            const nd = Math.fround(cd + 0.05);
+            if (nd < distArr[oi]) {
+              distArr[oi] = nd;
+              heap.push(oi, nd);
+            }
+          }
         }
       }
     }
@@ -218,90 +254,98 @@ export class FlowField {
   }
 
   computeGradients(distArr, outGX, outGY) {
-    const { gridW: w, gridH: h, cellSize: cs, costmap } = this;
-    for (let y = 0; y < h; y++) {
-      for (let x = 0; x < w; x++) {
-        const i = y * w + x;
-        if (!costmap.walkable[i] || !Number.isFinite(distArr[i])) continue;
-        const c = distArr[i];
-        let gx = 0;
-        let gy = 0;
-        // Downhill-only 8-neighbor descent (ignores +22x centerline ridges & curb walls)
-        for (let k = 0; k < 8; k++) {
-          const dx = DIRS_8[k][0];
-          const dy = DIRS_8[k][1];
-          const nx = x + dx;
-          const ny = y + dy;
-          if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
-          const ni = ny * w + nx;
-          if (!costmap.walkable[ni] || !Number.isFinite(distArr[ni])) continue;
-          const drop = c - distArr[ni];
-          if (drop <= 1e-4) continue;
-          const invL = 1 / DIRS_8[k][2];
-          const weight = drop * invL;
-          gx += dx * invL * weight;
-          gy += dy * invL * weight;
-        }
-        const len = Math.hypot(gx, gy);
-        if (len > 1e-6) {
-          outGX[i] = gx / len;
-          outGY[i] = gy / len;
-        } else {
-          const dx = this.goalX - (x + 0.5) * cs;
-          const dy = this.goalY - (y + 0.5) * cs;
-          const dl = Math.hypot(dx, dy) || 1;
-          outGX[i] = dx / dl;
-          outGY[i] = dy / dl;
-        }
-      }
-    }
+    const { gridW: w, gridH: h, layerSize: ls, numLevels, cellSize: cs, costmap } = this;
+    const tmpX = new Float32Array(ls);
+    const tmpY = new Float32Array(ls);
 
-    // Single lightweight 3x3 direction-agreeing smoothing pass
-    const n = w * h;
-    const tmpX = new Float32Array(n);
-    const tmpY = new Float32Array(n);
-    for (let y = 0; y < h; y++) {
-      for (let x = 0; x < w; x++) {
-        const i = y * w + x;
-        if (!costmap.walkable[i] || !Number.isFinite(distArr[i])) continue;
-        const cx = outGX[i];
-        const cy = outGY[i];
-        let sx = cx * 2.0;
-        let sy = cy * 2.0;
-        for (let oy = -1; oy <= 1; oy++) {
-          const ny = y + oy;
-          if (ny < 0 || ny >= h) continue;
-          for (let ox = -1; ox <= 1; ox++) {
-            if (ox === 0 && oy === 0) continue;
-            const nx = x + ox;
-            if (nx < 0 || nx >= w) continue;
-            const ni = ny * w + nx;
+    for (let lv = 0; lv < numLevels; lv++) {
+      const base = lv * ls;
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const i = base + y * w + x;
+          if (!costmap.walkable[i] || !Number.isFinite(distArr[i])) continue;
+          const c = distArr[i];
+          let gx = 0;
+          let gy = 0;
+          // Downhill-only 8-neighbor descent (ignores +22x centerline ridges & curb walls)
+          for (let k = 0; k < 8; k++) {
+            const dx = DIRS_8[k][0];
+            const dy = DIRS_8[k][1];
+            const nx = x + dx;
+            const ny = y + dy;
+            if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+            const ni = base + ny * w + nx;
             if (!costmap.walkable[ni] || !Number.isFinite(distArr[ni])) continue;
-            const gx = outGX[ni];
-            const gy = outGY[ni];
-            if (gx * cx + gy * cy > 0.35) {
-              sx += gx;
-              sy += gy;
-            }
+            const drop = c - distArr[ni];
+            if (drop <= 1e-4) continue;
+            const invL = 1 / DIRS_8[k][2];
+            const weight = drop * invL;
+            gx += dx * invL * weight;
+            gy += dy * invL * weight;
+          }
+          const len = Math.hypot(gx, gy);
+          if (len > 1e-6) {
+            outGX[i] = gx / len;
+            outGY[i] = gy / len;
+          } else {
+            const dx = this.goalX - (x + 0.5) * cs;
+            const dy = this.goalY - (y + 0.5) * cs;
+            const dl = Math.hypot(dx, dy) || 1;
+            outGX[i] = dx / dl;
+            outGY[i] = dy / dl;
           }
         }
-        const len = Math.hypot(sx, sy);
-        if (len > 1e-6) {
-          tmpX[i] = sx / len;
-          tmpY[i] = sy / len;
-        } else {
-          tmpX[i] = cx;
-          tmpY[i] = cy;
+      }
+
+      // Single lightweight 3x3 direction-agreeing smoothing pass (per level)
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const local = y * w + x;
+          const i = base + local;
+          if (!costmap.walkable[i] || !Number.isFinite(distArr[i])) {
+            tmpX[local] = 0;
+            tmpY[local] = 0;
+            continue;
+          }
+          const cx = outGX[i];
+          const cy = outGY[i];
+          let sx = cx * 2.0;
+          let sy = cy * 2.0;
+          for (let oy = -1; oy <= 1; oy++) {
+            const ny = y + oy;
+            if (ny < 0 || ny >= h) continue;
+            for (let ox = -1; ox <= 1; ox++) {
+              if (ox === 0 && oy === 0) continue;
+              const nx = x + ox;
+              if (nx < 0 || nx >= w) continue;
+              const ni = base + ny * w + nx;
+              if (!costmap.walkable[ni] || !Number.isFinite(distArr[ni])) continue;
+              const gx = outGX[ni];
+              const gy = outGY[ni];
+              if (gx * cx + gy * cy > 0.35) {
+                sx += gx;
+                sy += gy;
+              }
+            }
+          }
+          const len = Math.hypot(sx, sy);
+          if (len > 1e-6) {
+            tmpX[local] = sx / len;
+            tmpY[local] = sy / len;
+          } else {
+            tmpX[local] = cx;
+            tmpY[local] = cy;
+          }
         }
       }
+      outGX.set(tmpX, base);
+      outGY.set(tmpY, base);
     }
-    outGX.set(tmpX);
-    outGY.set(tmpY);
   }
 
   compute() {
     const { costmap } = this;
-    const snapped = costmap.getNearestWalkable(this.goalX, this.goalY, 12) || {
+    const snapped = costmap.getNearestWalkable(this.goalX, this.goalY, 12, this.goalLevel) || {
       x: this.goalX,
       y: this.goalY,
     };
@@ -318,9 +362,11 @@ export class FlowField {
     this.computeGradients(this.undirDist, this.undirGradX, this.undirGradY);
   }
 
-  _sampleGrid(distArr, maxFinite, x, y) {
+  _sampleGrid(distArr, maxFinite, x, y, level = 0) {
     const w = this.gridW;
     const h = this.gridH;
+    const lv = level > 0 && this.numLevels > 1 ? 1 : 0;
+    const base = lv * this.layerSize;
     const fx = clamp(x / this.cellSize - 0.5, 0, w - 1.001);
     const fy = clamp(y / this.cellSize - 0.5, 0, h - 1.001);
     const x0 = Math.floor(fx);
@@ -328,7 +374,7 @@ export class FlowField {
     const tx = fx - x0;
     const ty = fy - y0;
 
-    const i00 = y0 * w + x0;
+    const i00 = base + y0 * w + x0;
     const i10 = i00 + 1;
     const i01 = i00 + w;
     const i11 = i01 + 1;
@@ -359,17 +405,19 @@ export class FlowField {
     return top + (bot - top) * ty;
   }
 
-  sampleDist(x, y) {
-    return this._sampleGrid(this.dist, this.maxFiniteDist, x, y);
+  sampleDist(x, y, level = 0) {
+    return this._sampleGrid(this.dist, this.maxFiniteDist, x, y, level);
   }
 
-  sampleUndirectedDist(x, y) {
-    return this._sampleGrid(this.undirDist, this.maxFiniteUndirDist, x, y);
+  sampleUndirectedDist(x, y, level = 0) {
+    return this._sampleGrid(this.undirDist, this.maxFiniteUndirDist, x, y, level);
   }
 
-  sampleGradient(x, y, useUndirected = false) {
+  sampleGradient(x, y, useUndirected = false, level = 0) {
     const w = this.gridW;
     const h = this.gridH;
+    const lv = level > 0 && this.numLevels > 1 ? 1 : 0;
+    const base = lv * this.layerSize;
     const gxArr = useUndirected ? this.undirGradX : this.gradX;
     const gyArr = useUndirected ? this.undirGradY : this.gradY;
     const fx = clamp(x / this.cellSize - 0.5, 0, w - 1.001);
@@ -379,7 +427,7 @@ export class FlowField {
     const tx = fx - x0;
     const ty = fy - y0;
 
-    const i00 = y0 * w + x0;
+    const i00 = base + y0 * w + x0;
     const i10 = i00 + 1;
     const i01 = i00 + w;
     const i11 = i01 + 1;
@@ -404,8 +452,8 @@ export class FlowField {
   }
 }
 
-export function buildFlowField(costmap, goalX, goalY, goalRadius = 4.0) {
-  return new FlowField(costmap, goalX, goalY, goalRadius);
+export function buildFlowField(costmap, goalX, goalY, goalRadius = 4.0, goalLevel = 0) {
+  return new FlowField(costmap, goalX, goalY, goalRadius, { goalLevel });
 }
 
 export function registerCachedFlowField(costmap, key, ff) {
@@ -413,18 +461,18 @@ export function registerCachedFlowField(costmap, key, ff) {
     costmap.flowFieldCache = new Map();
   }
   if (key) costmap.flowFieldCache.set(key, ff);
-  costmap.flowFieldCache.set(flowFieldCacheKey(ff.goalX, ff.goalY, ff.goalRadius), ff);
+  costmap.flowFieldCache.set(flowFieldCacheKey(ff.goalX, ff.goalY, ff.goalRadius, ff.goalLevel || 0), ff);
   return ff;
 }
 
-export function getCachedFlowField(costmap, goalX, goalY, goalRadius = 4.5) {
+export function getCachedFlowField(costmap, goalX, goalY, goalRadius = 4.5, goalLevel = 0) {
   if (!costmap.flowFieldCache) {
     costmap.flowFieldCache = new Map();
   }
-  const key = flowFieldCacheKey(goalX, goalY, goalRadius);
+  const key = flowFieldCacheKey(goalX, goalY, goalRadius, goalLevel);
   let ff = costmap.flowFieldCache.get(key);
   if (!ff) {
-    ff = new FlowField(costmap, goalX, goalY, goalRadius);
+    ff = new FlowField(costmap, goalX, goalY, goalRadius, { goalLevel });
     registerCachedFlowField(costmap, key, ff);
   }
   return ff;

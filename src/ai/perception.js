@@ -1,6 +1,6 @@
 import { clamp, polygonEdges, raySegmentIntersect, createRng, randn, wrapAngle, angleDiff } from '../core/math.js';
 import { getObbCorners } from '../core/math.js';
-import { RULE_GEOMETRY } from '../core/presets.js';
+import { RULE_GEOMETRY, ROAD_CLASS } from '../core/presets.js';
 
 export class HumanPerception {
   constructor(costmap, seed = 42) {
@@ -115,8 +115,12 @@ export class HumanPerception {
   }
 
   update(simTime, dt, ego, npcs, stalledCars, driverParams, trafficLights = null, spatialGrid = null, pedestrians = null, pedSpatialGrid = null) {
+    const egoLevel = ego.level || 0;
+    const egoZ = ego.z !== undefined ? ego.z : egoLevel;
+    const elevSep = RULE_GEOMETRY.elevationSep;
     const eye = this.getEyePosition(ego);
-    const buildingSegs = this.collectLocalBuildingSegments(eye.x, eye.y, this.maxRange);
+    const buildingSegs =
+      egoLevel >= 1 && egoZ >= 0.7 ? [] : this.collectLocalBuildingSegments(eye.x, eye.y, this.maxRange);
     const halfFov = this.fovRad * 0.5;
     const rayData = [];
     const polygon = [];
@@ -154,6 +158,8 @@ export class HumanPerception {
       for (let i = 0; i < list.length; i++) {
         const v = list[i];
         if (v.id === ego.id) continue;
+        const vz = v.z !== undefined ? v.z : (v.level || 0);
+        if (Math.abs(vz - egoZ) >= elevSep) continue;
         const dx = v.x - eye.x;
         const dy = v.y - eye.y;
         const distSq = dx * dx + dy * dy;
@@ -181,6 +187,8 @@ export class HumanPerception {
             circleRadius: v.circleRadius !== undefined ? v.circleRadius : 1.0,
             isPhantom: false,
             turnSignal: v.turnSignal || 0,
+            level: v.level || 0,
+            z: vz,
             dist,
           });
         }
@@ -191,7 +199,7 @@ export class HumanPerception {
     // 2b. Determine currently visible pedestrians (same FOV + building occlusion, kept strictly out of stationaryMemory)
     const nowVisiblePeds = new Map();
     const visiblePedIds = new Set();
-    const hasPeds = Boolean((pedestrians && pedestrians.length > 0) || pedSpatialGrid);
+    const hasPeds = egoZ < elevSep && Boolean((pedestrians && pedestrians.length > 0) || pedSpatialGrid);
     if (hasPeds) {
       const pedList = pedSpatialGrid
         ? pedSpatialGrid.queryRadius(eye.x, eye.y, this.pedMaxRange + 0.5, this._nearbyPedBuf)
@@ -380,7 +388,10 @@ export class HumanPerception {
     // 4. Detect blind-corner building occlusions -> Phantom risk emitters
     const phantoms = [];
     const phantomWeight = driverParams.phantomWeight !== undefined ? driverParams.phantomWeight : 1.0;
-    if (phantomWeight > 0.05) {
+    const egoRoadCls = this.costmap.sampleRoadClass ? this.costmap.sampleRoadClass(ego.x, ego.y, egoLevel) : 0;
+    const skipPhantoms =
+      egoLevel >= 1 || egoRoadCls === ROAD_CLASS.EXPRESSWAY || egoRoadCls === ROAD_CLASS.RAMP;
+    if (phantomWeight > 0.05 && !skipPhantoms) {
       const candidates = [];
       const egoFx = Math.cos(ego.theta);
       const egoFy = Math.sin(ego.theta);
@@ -420,7 +431,7 @@ export class HumanPerception {
         for (let t = 0; t < testPts.length; t++) {
           const tx = testPts[t][0];
           const ty = testPts[t][1];
-          if (this.costmap.isWalkableWorld(tx, ty)) {
+          if (this.costmap.isWalkableWorld(tx, ty, egoLevel)) {
             valid = [tx, ty];
             break;
           }

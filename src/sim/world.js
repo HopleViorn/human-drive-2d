@@ -1,5 +1,5 @@
 import { obbIntersect, obbCircleIntersect, twoCircleMinDist } from '../core/math.js';
-import { DRIVER_PRESETS } from '../core/presets.js';
+import { DRIVER_PRESETS, RULE_GEOMETRY } from '../core/presets.js';
 import { SpatialGrid } from '../core/spatialGrid.js';
 import { createScenario } from '../map/scenarios.js';
 import { CostMap } from '../map/costmap.js';
@@ -57,6 +57,8 @@ export class SimulationWorld {
       x: c.x,
       y: c.y,
       theta: c.theta || 0,
+      level: c.level || 0,
+      z: c.z !== undefined ? c.z : this.costmap.sampleElevation(c.x, c.y, c.level || 0),
       v: 0,
       length: c.length || 4.4,
       width: c.width || 1.95,
@@ -65,18 +67,23 @@ export class SimulationWorld {
       maxTrail: 1,
     }));
 
+    const egoStartLv = this.scenario.egoStart.level || 0;
+    const egoStartZ = this.costmap.sampleElevation(this.scenario.egoStart.x, this.scenario.egoStart.y, egoStartLv);
     const egoVeh = new Vehicle({
       id: 'ego',
       x: this.scenario.egoStart.x,
       y: this.scenario.egoStart.y,
       theta: this.scenario.egoStart.theta,
-      v: 2.2,
+      level: egoStartLv,
+      z: egoStartZ,
+      v: this.costmap.hasRoadHierarchy && egoStartLv > 0 ? 8.5 : 2.2,
       color: '#38bdf8',
       isEgo: true,
       maxTrail: 260,
     });
 
     const goalRadius = this.scenario.goal.radius || 4.5;
+    const goalLevel = this.scenario.goal.level || 0;
     this.egoController = new AgentController({
       vehicle: egoVeh,
       isEgo: true,
@@ -85,8 +92,8 @@ export class SimulationWorld {
       seed: this.seed,
       planSlot: 0,
       costmap: this.costmap,
-      goal: { x: this.scenario.goal.x, y: this.scenario.goal.y, radius: goalRadius },
-      flowField: getCachedFlowField(this.costmap, this.scenario.goal.x, this.scenario.goal.y, goalRadius),
+      goal: { x: this.scenario.goal.x, y: this.scenario.goal.y, radius: goalRadius, level: goalLevel },
+      flowField: getCachedFlowField(this.costmap, this.scenario.goal.x, this.scenario.goal.y, goalRadius, goalLevel),
       initialVehicles: [],
       stalledCars: this.stalledCars,
     });
@@ -222,12 +229,15 @@ export class SimulationWorld {
   findAnyAgentAt(x, y, maxDist = 3.6) {
     let best = null;
     let bestD = maxDist;
+    let bestLv = -1;
     const all = this.getAllAgents();
     for (let i = 0; i < all.length; i++) {
       const v = all[i].vehicle;
       const d = Math.hypot(x - v.x, y - v.y);
-      if (d < bestD) {
+      const lv = v.level || 0;
+      if (d < maxDist && (lv > bestLv || (lv === bestLv && d < bestD))) {
         bestD = d;
+        bestLv = lv;
         best = all[i];
       }
     }
@@ -283,24 +293,32 @@ export class SimulationWorld {
     }
   }
 
-  setGoal(x, y, radius = 4.5) {
-    const ok = this.egoController.setGoal(this.costmap, x, y, radius, this.simTime, -1, true);
+  setGoal(x, y, radius = 4.5, level = 0) {
+    const ok = this.egoController.setGoal(this.costmap, x, y, radius, this.simTime, -1, true, level);
     if (!ok) return false;
-    this.scenario.goal = { x: this.egoController.goal.x, y: this.egoController.goal.y, radius };
+    this.scenario.goal = { x: this.egoController.goal.x, y: this.egoController.goal.y, radius, level };
     this.stats.goalReached = false;
     this.goalHoldTimer = 0;
     return true;
   }
 
-  addStalledCar(x, y, theta = this.ego.theta) {
-    const snapped = this.costmap.getNearestWalkable(x, y, 4);
+  addStalledCar(x, y, theta = this.ego.theta, level = 0) {
+    const snapped = this.costmap.getNearestWalkable(x, y, 4, level);
     if (!snapped) return null;
-    if (Math.hypot(snapped.x - this.ego.x, snapped.y - this.ego.y) < 3.5) return null;
+    const z = this.costmap.sampleElevation(snapped.x, snapped.y, level);
+    if (
+      Math.abs((this.ego.z !== undefined ? this.ego.z : (this.ego.level || 0)) - z) < RULE_GEOMETRY.elevationSep &&
+      Math.hypot(snapped.x - this.ego.x, snapped.y - this.ego.y) < 3.5
+    ) {
+      return null;
+    }
     const car = new Vehicle({
       id: `user-stall-${this.userStallSeq++}`,
       x: snapped.x,
       y: snapped.y,
       theta,
+      level,
+      z,
       v: 0,
       length: 4.4,
       width: 1.95,
@@ -315,10 +333,12 @@ export class SimulationWorld {
   moveStalledCar(id, x, y) {
     const car = this.stalledCars.find((c) => c.id === id);
     if (!car) return false;
-    const snapped = this.costmap.getNearestWalkable(x, y, 3);
+    const lv = car.level || 0;
+    const snapped = this.costmap.getNearestWalkable(x, y, 3, lv);
     if (!snapped) return false;
     car.x = snapped.x;
     car.y = snapped.y;
+    car.z = this.costmap.sampleElevation(snapped.x, snapped.y, lv);
     return true;
   }
 
@@ -350,11 +370,15 @@ export class SimulationWorld {
       else this.pairCooldowns.set(k, cd - dt);
     }
 
+    const elevSep = RULE_GEOMETRY.elevationSep;
+    const egoZ = this.ego.z !== undefined ? this.ego.z : (this.ego.level || 0);
     // 1. Ego vs stalled + curb
     if (this.egoCooldown <= 0) {
       let egoHit = false;
       for (let i = 0; i < this.stalledCars.length; i++) {
-        if (obbIntersect(this.ego, this.stalledCars[i])) {
+        const sc = this.stalledCars[i];
+        if (Math.abs((sc.z !== undefined ? sc.z : (sc.level || 0)) - egoZ) >= elevSep) continue;
+        if (obbIntersect(this.ego, sc)) {
           egoHit = true;
           this.stats.collisions++;
           this.stats.allAgentCollisions++;
@@ -362,7 +386,7 @@ export class SimulationWorld {
           break;
         }
       }
-      if (!egoHit && this.costmap.sampleWallDist(this.ego.x, this.ego.y) < 0.55) {
+      if (!egoHit && this.costmap.sampleWallDist(this.ego.x, this.ego.y, this.ego.level || 0) < 0.55) {
         this.stats.wallContacts++;
         this.stats.collisions++;
         this.stats.allAgentCollisions++;
@@ -374,10 +398,12 @@ export class SimulationWorld {
     this.spatialGrid.rebuild(allVehicles);
     for (let i = 0; i < allVehicles.length; i++) {
       const a = allVehicles[i];
+      const aZ = a.z !== undefined ? a.z : (a.level || 0);
       const nearby = this.spatialGrid.queryRadius(a.x, a.y, 5.5, this._queryBuf);
       for (let j = 0; j < nearby.length; j++) {
         const b = nearby[j];
         if (!(a.id < b.id)) continue;
+        if (Math.abs(aZ - (b.z !== undefined ? b.z : (b.level || 0))) >= elevSep) continue;
         const dx = a.x - b.x;
         const dy = a.y - b.y;
         if (dx * dx + dy * dy > 26) continue;
@@ -394,11 +420,12 @@ export class SimulationWorld {
       }
     }
 
-    // 3. Vehicle (OBB) vs Pedestrian (circle) collision checks
+    // 3. Vehicle (OBB) vs Pedestrian (circle) collision checks (ground level only)
     const peds = this.pedestrianManager ? this.pedestrianManager.pedestrians : [];
     if (peds.length > 0) {
       for (let i = 0; i < allVehicles.length; i++) {
         const v = allVehicles[i];
+        if ((v.z !== undefined ? v.z : (v.level || 0)) >= elevSep) continue;
         const nearPeds = this.pedSpatialGrid.queryRadius(v.x, v.y, 4.0, this._pedQueryBuf);
         for (let j = 0; j < nearPeds.length; j++) {
           const p = nearPeds[j];
@@ -443,7 +470,9 @@ export class SimulationWorld {
     );
     this.stats.distToGoal = distGoal;
     const goalRadius = this.scenario.goal.radius || 4.5;
-    if (distGoal <= goalRadius) {
+    const goalLevelOk =
+      Math.abs((this.ego.z !== undefined ? this.ego.z : (this.ego.level || 0)) - (this.egoFlowField.goalLevel || 0)) < 0.45;
+    if (distGoal <= goalRadius && goalLevelOk) {
       if (!this.stats.goalReached) {
         this.stats.goalReached = true;
         this.stats.goalsReached++;
@@ -559,12 +588,15 @@ export class SimulationWorld {
     const goalRadius = this.scenario.networkNodes ? 5.0 : 4.8;
     let chosen = null;
 
+    const egoLv = this.ego.level || 0;
     for (let attempt = 0; attempt < exits.length; attempt++) {
       const idx = (this.goalExitCursor + 1 + attempt) % exits.length;
       const cand = exits[idx];
       if (Math.hypot(cand.x - this.ego.x, cand.y - this.ego.y) <= minDist) continue;
-      const ff = getCachedFlowField(this.costmap, cand.x, cand.y, goalRadius);
-      const g = ff.sampleGradient(this.ego.x, this.ego.y);
+      const ff = getCachedFlowField(this.costmap, cand.x, cand.y, goalRadius, cand.level || 0);
+      const d = ff.sampleDist(this.ego.x, this.ego.y, egoLv);
+      if (!Number.isFinite(d) || d >= ff.maxFiniteDist + 50) continue;
+      const g = ff.sampleGradient(this.ego.x, this.ego.y, false, egoLv);
       if (g.x * fx + g.y * fy > 0.35) {
         this.goalExitCursor = idx;
         chosen = cand;
@@ -582,7 +614,7 @@ export class SimulationWorld {
       }
     }
     if (!chosen) chosen = exits[(this.goalExitCursor + 1) % exits.length];
-    this.setGoal(chosen.x, chosen.y, goalRadius);
+    this.setGoal(chosen.x, chosen.y, goalRadius, chosen.level || 0);
   }
 
   getClearanceToNearestObstacle() {

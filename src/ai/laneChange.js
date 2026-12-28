@@ -132,13 +132,14 @@ export class LaneChangeManager {
     return false;
   }
 
-  _isNearJunctionApproach(obs, costmap) {
+  _isNearJunctionApproach(obs, costmap, level = 0) {
     const junctions = costmap && costmap.junctions;
     if (!junctions || junctions.length === 0) return false;
     const oCos = Math.cos(obs.theta);
     const oSin = Math.sin(obs.theta);
     for (let i = 0; i < junctions.length; i++) {
       const j = junctions[i];
+      if ((j.level || 0) !== level) continue;
       const maxR = (j.boxRadius || 10.0) + 18.0;
       const dx = j.x - obs.x;
       const dy = j.y - obs.y;
@@ -149,9 +150,9 @@ export class LaneChangeManager {
     return false;
   }
 
-  _isQueuedTraffic(obs, list, costmap, trafficLights, simTime, isMultiLane) {
+  _isQueuedTraffic(obs, list, costmap, trafficLights, simTime, isMultiLane, level = 0) {
     if (this._isAtRedStopLine(obs, trafficLights, simTime)) return true;
-    if (!isMultiLane && this._isNearJunctionApproach(obs, costmap)) return true;
+    if (!isMultiLane && this._isNearJunctionApproach(obs, costmap, level)) return true;
 
     // Follow same-direction stopped queue chain up to 4 cars ahead
     let curX = obs.x;
@@ -178,7 +179,7 @@ export class LaneChangeManager {
       }
       if (!bestLead) break;
       if (this._isAtRedStopLine(bestLead, trafficLights, simTime)) return true;
-      if (!isMultiLane && this._isNearJunctionApproach(bestLead, costmap)) return true;
+      if (!isMultiLane && this._isNearJunctionApproach(bestLead, costmap, level)) return true;
       curX = bestLead.x;
       curY = bestLead.y;
       curTheta = bestLead.theta;
@@ -193,6 +194,7 @@ export class LaneChangeManager {
     const patienceRelief = opts.patienceRelief || 0;
     const targetLanePreference =
       opts.targetLanePreference !== undefined ? opts.targetLanePreference : null;
+    const allowedLaneIndices = opts.allowedLaneIndices || null;
     const activeStopLines = opts.activeStopLines || null;
     const waitingAtRedLight = Boolean(opts.waitingAtRedLight);
     const hasYieldStop = Boolean(opts.hasYieldStop);
@@ -210,10 +212,11 @@ export class LaneChangeManager {
 
     this.cooldownTimer = Math.max(0, this.cooldownTimer - dt);
 
+    const egoLevel = ego.level || 0;
     const hasLaneFn = Boolean(costmap && costmap.sampleLaneInfo);
     const egoLane = this._egoLane;
     if (hasLaneFn) {
-      costmap.sampleLaneInfo(ego.x, ego.y, ego.theta, egoLane);
+      costmap.sampleLaneInfo(ego.x, ego.y, ego.theta, egoLane, undefined, undefined, egoLevel);
     } else {
       egoLane.onRoad = false;
     }
@@ -249,16 +252,17 @@ export class LaneChangeManager {
     }
 
     const desiredSign = egoLane.desiredSign;
+    const isOneWay = Boolean(egoLane.isOneWay);
     const hw = egoLane.halfWidth;
     const laneCount = Math.max(1, egoLane.laneCount || egoLane.lanesPerDir || 1);
-    const laneWidth = egoLane.laneWidth || hw / laneCount;
+    const laneWidth = egoLane.laneWidth || (isOneWay ? (2 * hw) / laneCount : hw / laneCount);
     const curIdx = clamp(egoLane.laneIndex || 0, 0, laneCount - 1);
     const rdx = egoLane.dirX;
     const rdy = egoLane.dirY;
     const fx = Math.cos(ego.theta);
     const fy = Math.sin(ego.theta);
     const isMultiLane = laneCount >= 2;
-    const alreadyInOncoming = egoLane.signedOff * desiredSign < -0.15;
+    const alreadyInOncoming = !isOneWay && egoLane.signedOff * desiredSign < -0.15;
 
     if (this.lastDesiredSign !== 0 && this.lastDesiredSign !== desiredSign) {
       this.state = 'KEEP';
@@ -270,7 +274,7 @@ export class LaneChangeManager {
 
     const lockedIdx =
       this.state === 'COMMITTED' ? clamp(this.targetLaneIdx, 0, laneCount - 1) : curIdx;
-    const lockedOff = getLaneCenterOffset(lockedIdx, desiredSign, hw, laneCount);
+    const lockedOff = getLaneCenterOffset(lockedIdx, desiredSign, hw, laneCount, isOneWay);
     const obsLane = this._obsLane;
     const list = perceived || [];
 
@@ -293,7 +297,7 @@ export class LaneChangeManager {
 
       // Stationary blockage check using observed duration + not waiting at red light
       if (o.v < statSpeed) {
-        costmap.sampleLaneInfo(o.x, o.y, ego.theta, obsLane);
+        costmap.sampleLaneInfo(o.x, o.y, ego.theta, obsLane, undefined, undefined, o.level ?? egoLevel);
         const sameCorridor =
           obsLane.onRoad && Math.abs(obsLane.dirX * rdx + obsLane.dirY * rdy) > 0.72;
         const obsStatSec = o.observedStationarySec || 0;
@@ -304,7 +308,7 @@ export class LaneChangeManager {
           let inOwn = false;
           if (isMultiLane) {
             inOwn =
-              obsLane.signedOff * obsLane.desiredSign > 0 &&
+              (isOneWay || obsLane.signedOff * obsLane.desiredSign > 0) &&
               Math.abs(obsLane.signedOff - lockedOff) < Math.max(1.9, laneWidth * 0.6) &&
               roadAlong > -2.5 &&
               roadAlong < 22.0;
@@ -312,13 +316,13 @@ export class LaneChangeManager {
             const obsSide = obsLane.signedOff * desiredSign;
             const obsLatErr = Math.abs(obsLane.signedOff - lockedOff);
             inOwn =
-              obsSide > -0.25 &&
+              (isOneWay || obsSide > -0.25) &&
               obsLatErr < 3.4 &&
               (alreadyInOncoming
                 ? roadAlong > -6.5 && roadAlong < 18.0
                 : roadAlong > -5.5 && roadAlong < 26.0);
           }
-          if (inOwn && !this._isQueuedTraffic(o, list, costmap, trafficLights, simTime, isMultiLane)) {
+          if (inOwn && !this._isQueuedTraffic(o, list, costmap, trafficLights, simTime, isMultiLane, egoLevel)) {
             blockageAhead = true;
             if (roadAlong > -1.0 && roadAlong < nearestBlockAlong) {
               nearestBlockAlong = roadAlong;
@@ -351,7 +355,7 @@ export class LaneChangeManager {
     // 2. Multi-lane same-direction lane change state machine (generic N lanes)
     if (isMultiLane) {
       const checkTargetLane = (candIdx, isMandatory) => {
-        const candOff = getLaneCenterOffset(candIdx, desiredSign, hw, laneCount);
+        const candOff = getLaneCenterOffset(candIdx, desiredSign, hw, laneCount, isOneWay);
         let minFrontLeadV = Infinity;
         let emergencyConflict = false;
         let safe = true;
@@ -364,10 +368,12 @@ export class LaneChangeManager {
           const along = dx * fx + dy * fy;
           if (along < -30.0 || along > 28.0) continue;
 
-          costmap.sampleLaneInfo(o.x, o.y, ego.theta, obsLane);
+          costmap.sampleLaneInfo(o.x, o.y, ego.theta, obsLane, undefined, undefined, o.level ?? egoLevel);
           if (
             !obsLane.onRoad ||
+            Boolean(obsLane.isOneWay) !== isOneWay ||
             obsLane.desiredSign !== desiredSign ||
+            (isOneWay && obsLane.dirX * rdx + obsLane.dirY * rdy <= 0.72) ||
             Math.abs(obsLane.signedOff - candOff) >= Math.max(1.8, laneWidth * 0.55)
           ) {
             continue;
@@ -425,7 +431,7 @@ export class LaneChangeManager {
 
       if (this.state === 'COMMITTED') {
         const tgtIdx = clamp(this.targetLaneIdx, 0, laneCount - 1);
-        const tgtOff = getLaneCenterOffset(tgtIdx, desiredSign, hw, laneCount);
+        const tgtOff = getLaneCenterOffset(tgtIdx, desiredSign, hw, laneCount, isOneWay);
         const err = Math.abs(egoLane.signedOff - tgtOff);
         if (err < 0.35) {
           this.state = 'KEEP';
@@ -436,7 +442,7 @@ export class LaneChangeManager {
             'KEEP',
             curIdx,
             curIdx,
-            getLaneCenterOffset(curIdx, desiredSign, hw, laneCount),
+            getLaneCenterOffset(curIdx, desiredSign, hw, laneCount, isOneWay),
             hasYieldStop || slowLeadInLane || hasActiveRedStop ? 1.0 : 0.0,
             false,
             false,
@@ -457,7 +463,7 @@ export class LaneChangeManager {
             this.desiredLaneIdx = -1;
             this.prepareTimer = 0;
             this.cooldownTimer = 1.0;
-            const curOff = getLaneCenterOffset(curIdx, desiredSign, hw, laneCount);
+            const curOff = getLaneCenterOffset(curIdx, desiredSign, hw, laneCount, isOneWay);
             return this._writeDirective(
               'KEEP',
               curIdx,
@@ -502,6 +508,16 @@ export class LaneChangeManager {
         if (curIdx - 1 >= 0) cands.push(curIdx - 1); // prefer inner/left overtake first
         if (curIdx + 1 < laneCount) cands.push(curIdx + 1);
         for (let i = 0; i < cands.length; i++) {
+          if (
+            !mandatory &&
+            costmap.hasRoadHierarchy &&
+            allowedLaneIndices &&
+            allowedLaneIndices.length > 0 &&
+            distToJunctionEntry < 48.0 &&
+            !allowedLaneIndices.includes(cands[i])
+          ) {
+            continue;
+          }
           if (checkTargetLane(cands[i], mandatory).safe) return cands[i];
         }
         return -1;
@@ -526,6 +542,7 @@ export class LaneChangeManager {
         slowLeadInLane &&
         !hasActiveRedStop &&
         !hasYieldStop &&
+        !(costmap.hasRoadHierarchy && distToJunctionEntry < 14.0) &&
         this.cooldownTimer <= 0 &&
         ((slowLeadV < 1.6 && this.slowLeadTimer >= 0.45) ||
           (patienceRelief > 0.15 && slowLeadV < targetSpeed * 0.6))
@@ -549,7 +566,7 @@ export class LaneChangeManager {
           this.targetLaneIdx = wantIdx;
           this.desiredLaneIdx = wantIdx;
           this.prepareTimer = 0;
-          const tgtOff = getLaneCenterOffset(wantIdx, desiredSign, hw, laneCount);
+          const tgtOff = getLaneCenterOffset(wantIdx, desiredSign, hw, laneCount, isOneWay);
           return this._writeDirective(
             'COMMITTED',
             curIdx,
@@ -567,7 +584,7 @@ export class LaneChangeManager {
           );
         }
 
-        const curOff = getLaneCenterOffset(curIdx, desiredSign, hw, laneCount);
+        const curOff = getLaneCenterOffset(curIdx, desiredSign, hw, laneCount, isOneWay);
         return this._writeDirective(
           'PREPARE',
           curIdx,
@@ -588,12 +605,32 @@ export class LaneChangeManager {
       this.state = 'KEEP';
       this.desiredLaneIdx = -1;
       this.prepareTimer = 0;
-      const curOff = getLaneCenterOffset(curIdx, desiredSign, hw, laneCount);
+      const curOff = getLaneCenterOffset(curIdx, desiredSign, hw, laneCount, isOneWay);
       return this._writeDirective(
         'KEEP',
         curIdx,
         curIdx,
         curOff,
+        hasYieldStop || slowLeadInLane || hasActiveRedStop ? 1.0 : 0.0,
+        false,
+        false,
+        false,
+        blockageAhead,
+        Infinity,
+        0,
+        nearestBlockAlong,
+        slowLeadInLane
+      );
+    }
+
+    // 2b. Single-lane one-way road (e.g. overpass ramp): never borrow oncoming lane
+    if (isOneWay) {
+      this.state = 'KEEP';
+      return this._writeDirective(
+        'KEEP',
+        0,
+        0,
+        0,
         hasYieldStop || slowLeadInLane || hasActiveRedStop ? 1.0 : 0.0,
         false,
         false,

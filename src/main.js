@@ -1,4 +1,4 @@
-import { DRIVER_PRESETS, SLIDER_META } from './core/presets.js';
+import { DRIVER_PRESETS, SLIDER_META, ROAD_CLASS, getRoadClassMeta } from './core/presets.js';
 import { getScenarioMeta } from './map/scenarios.js';
 import { SimulationWorld } from './sim/world.js';
 import { MAX_MANUAL_WORKERS, ParallelSimulationWorld } from './parallel/parallelWorld.js';
@@ -12,6 +12,7 @@ const descEl = document.getElementById('scenarioDesc');
 
 const telMode = document.getElementById('telMode');
 const telTarget = document.getElementById('telTarget');
+const telRoadClass = document.getElementById('telRoadClass');
 const telEngine = document.getElementById('telEngine');
 const telAgents = document.getElementById('telAgents');
 const telPeds = document.getElementById('telPeds');
@@ -45,6 +46,7 @@ const agentCountVal = document.getElementById('agentCountVal');
 const pedCountSlider = document.getElementById('pedCountSlider');
 const pedCountVal = document.getElementById('pedCountVal');
 const toolButtonsEl = document.getElementById('toolButtons');
+const editLevelSelect = document.getElementById('editLevelSelect');
 const layerTogglesEl = document.getElementById('layerToggles');
 const presetButtonsEl = document.getElementById('presetButtons');
 const presetNoteEl = document.getElementById('presetNote');
@@ -175,6 +177,11 @@ function syncScenarioUi() {
     pedCountSlider.disabled = maxP <= 0;
     pedCountVal.textContent = maxP <= 0 ? '0 (非城市)' : String(curP);
   }
+  if (editLevelSelect) {
+    const isMulti = (world.scenario.numLevels || 1) > 1;
+    editLevelSelect.disabled = !isMulti;
+    if (!isMulti) editLevelSelect.value = '0';
+  }
 }
 
 function buildPresetButtons() {
@@ -283,6 +290,9 @@ toolButtonsEl.querySelectorAll('.seg-btn').forEach((btn) => {
 layerTogglesEl.querySelectorAll('input[data-layer]').forEach((chk) => {
   chk.addEventListener('change', () => {
     renderer.layers[chk.dataset.layer] = chk.checked;
+    if (chk.dataset.layer === 'roadHierarchy') {
+      renderer.cachedCamKey = '';
+    }
   });
 });
 
@@ -416,14 +426,24 @@ btnClearStalls.addEventListener('click', () => {
   showToast(n > 0 ? `已清除 ${n} 辆障碍车` : '当前没有障碍车');
 });
 
+function resolveClickLevel(wx, wy) {
+  if ((world.scenario.numLevels || 1) <= 1) return 0;
+  const sel = editLevelSelect ? editLevelSelect.value : 'auto';
+  if (sel === '0') return 0;
+  if (sel === '1') return 1;
+  if (world.costmap.isWalkableWorld(wx, wy, 1)) return 1;
+  return 0;
+}
+
 async function handleTapAction(clientX, clientY) {
   if (!world || loadingScenario) return;
   const p = renderer.screenToWorld(clientX, clientY);
   if (p.x < 0 || p.y < 0 || p.x > world.costmap.worldWidth || p.y > world.costmap.worldHeight) return;
 
   if (activeTool === 'goal') {
-    const ok = await world.setGoal(p.x, p.y, world.scenario.networkNodes?.length ? 5.5 : 4.5);
-    showToast(ok ? '已更新主车目标并重算 2D 流场' : '此处为建筑/中心岛，请选择道路');
+    const lv = resolveClickLevel(p.x, p.y);
+    const ok = await world.setGoal(p.x, p.y, world.scenario.networkNodes?.length ? 5.5 : 4.5, lv);
+    showToast(ok ? `已更新目标 (L${lv}) 并重算流场` : `此处为障碍/非道路 (L${lv})`);
     return;
   }
 
@@ -440,8 +460,9 @@ async function handleTapAction(clientX, clientY) {
   }
 
   if (activeTool === 'place') {
-    const car = world.addStalledCar(p.x, p.y, world.ego.theta);
-    showToast(car ? '已放置障碍故障车' : '无法在此放置（离自车过近或非道路）');
+    const lv = resolveClickLevel(p.x, p.y);
+    const car = world.addStalledCar(p.x, p.y, world.ego.theta, lv);
+    showToast(car ? `已放置障碍故障车 (L${lv})` : '无法在此放置（离自车过近或非道路）');
     return;
   }
 
@@ -609,11 +630,25 @@ function updateTelemetry() {
     inspected.mode === '转弯让直' ||
     inspected.mode === '防堵等待' ||
     inspected.mode === '让速等待' ||
-    inspected.mode === '礼让行人'
+    inspected.mode === '礼让行人' ||
+    inspected.mode === '匝道汇入' ||
+    inspected.mode === '主路让行'
   ) telMode.classList.add('warn');
   else if (inspected.mode === '到达目标') telMode.classList.add('ok');
 
   telTarget.textContent = inspected.isEgo ? '主车' : inspected.vehicle.id;
+  if (telRoadClass) {
+    const lv = inspected.vehicle.level || 0;
+    const z = inspected.vehicle.z !== undefined ? inspected.vehicle.z : lv;
+    const cls =
+      inspected.roadClass !== undefined && inspected.roadClass > 0
+        ? inspected.roadClass
+        : world.costmap.sampleRoadClass(inspected.vehicle.x, inspected.vehicle.y, lv);
+    const meta = getRoadClassMeta(cls);
+    const lvTag = (world.scenario.numLevels || 1) > 1 ? `L${lv} ` : '';
+    const rampArrow = cls === ROAD_CLASS.RAMP && z > 0.08 && z < 0.92 ? ` (${z.toFixed(1)})` : '';
+    telRoadClass.textContent = `${lvTag}${meta ? meta.label : '路口'}${rampArrow}`;
+  }
   if (telEngine) {
     const label = s.engineLabel || '1T';
     const stepMs = s.lastStepWallMs !== undefined ? s.lastStepWallMs : s.framePlanMs;
@@ -691,7 +726,7 @@ async function initApp() {
     // Default to automatic selection when browser storage is unavailable.
   }
 
-  const options = { scenarioId: 'urban_grid', presetId: 'balanced', autoRotateGoal: true, seed: 2026 };
+  const options = { scenarioId: 'metropolis_ring', presetId: 'balanced', autoRotateGoal: true, seed: 2026 };
   if (workerCountSetting) {
     try {
       world = await ParallelSimulationWorld.create({ ...options, workerCount: Number(workerCountSetting) });

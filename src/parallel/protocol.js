@@ -1,8 +1,8 @@
-export const VEH_STRIDE = 16;
+export const VEH_STRIDE = 18;
 export const RES_STRIDE = 16;
 export const TRAJ_MAX_PTS = 10;
 export const TRAJ_STRIDE = TRAJ_MAX_PTS * 2;
-export const STALL_STRIDE = 8;
+export const STALL_STRIDE = 10;
 export const MAX_STALLED = 64;
 export const PED_STRIDE = 8;
 export const MAX_PEDESTRIANS = 256;
@@ -35,6 +35,8 @@ export const MODE_NAMES = [
   '让速等待',
   '礼让行人',
   'Hybrid A* 脱困',
+  '匝道汇入',
+  '主路让行',
 ];
 
 const MODE_TO_ID = new Map();
@@ -104,6 +106,8 @@ export function writeVehicleToBuf(buf, slotIdx, veh, flags = 0) {
   buf[o + 13] = veh.circleRadius;
   buf[o + 14] = veh.turnSignal || 0;
   buf[o + 15] = flags;
+  buf[o + 16] = veh.z !== undefined ? veh.z : (veh.level || 0);
+  buf[o + 17] = veh.level || 0;
 }
 
 export function readVehicleFromBuf(buf, slotIdx, outObj) {
@@ -123,6 +127,8 @@ export function readVehicleFromBuf(buf, slotIdx, outObj) {
   outObj.circleOffset = buf[o + 12];
   outObj.circleRadius = buf[o + 13];
   outObj.turnSignal = buf[o + 14];
+  outObj.z = buf[o + 16];
+  outObj.level = buf[o + 17] | 0;
   return buf[o + 15];
 }
 
