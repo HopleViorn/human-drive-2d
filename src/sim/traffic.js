@@ -389,6 +389,13 @@ export class TrafficManager {
       if (this.isPortalMode) {
         if (distGoal < 6.0 && goalLevelMatch) {
           this.tripsCompleted++;
+          const goalPortal = this.scenario.exitPortals[a.goalNodeIndex];
+          if (goalPortal && goalPortal.continueLoop) {
+            const pick = this.pickForwardExit(v.x, v.y, v.theta, null, vLv);
+            a.setGoal(this.costmap, pick.node.x, pick.node.y, 5.2, simTime, pick.index, true, pick.node.level || 0);
+            survivors.push(a);
+            continue;
+          }
           continue; // Cleanly exit the city; respawn enters from an edge portal
         }
         if (offRoad || a.stuckTotalSec > 18.0) {

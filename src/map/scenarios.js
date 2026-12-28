@@ -1,6 +1,7 @@
 import { rectanglePolygon } from '../core/math.js';
 import { buildGridPedestrianMap, buildUrbanGridPedestrianMap } from './pedestrianMap.js';
 import { buildHierarchicalCityScenario, buildCloverleafScenario } from './overpassBuilder.js';
+import { buildMetropolisRingScenario } from './metropolisBuilder.js';
 
 export const WORLD_WIDTH = 120;
 export const WORLD_HEIGHT = 80;
@@ -1293,6 +1294,7 @@ function buildPlazaChaosScenario() {
 }
 
 export const SCENARIO_LIST = [
+  buildMetropolisRingScenario,
   buildHierarchicalCityScenario,
   buildCloverleafScenario,
   buildUrbanGridScenario,
@@ -1306,6 +1308,9 @@ export const SCENARIO_LIST = [
 export function createScenario(id = 'five_way') {
   let s;
   switch (id) {
+    case 'metropolis_ring':
+      s = buildMetropolisRingScenario();
+      break;
     case 'hierarchical_city':
       s = buildHierarchicalCityScenario();
       break;

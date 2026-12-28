@@ -440,3 +440,141 @@ test('ParallelSimulationWorld dynamic worker scaling (2 -> 4 -> 1) stays bit-exa
     assert.deepEqual(snap(world), snap(ref));
   }
 });
+
+test('metropolis_ring topology, dual-level FlowField reachability, and pedestrian invariants', () => {
+  const s = createScenario('metropolis_ring');
+  assert.equal(s.worldWidth, 960);
+  assert.equal(s.worldHeight, 640);
+  assert.equal(s.numLevels, 2);
+  assert.equal(s.enableRoadHierarchy, true);
+  assert.equal(s.ramps.length, 20, 'Expected 3 diamonds (12) + 1 cloverleaf (8) = 20 ramps');
+
+  const cm = new CostMap(s, { useSharedBuffer: true });
+  assert.equal(cm.numLevels, 2);
+  assert.equal(cm.hasRoadHierarchy, true);
+  assert.equal(cm.gridW, 768);
+  assert.equal(cm.gridH, 512);
+
+  // All 4 straight sides of both L1 loops are continuously walkable
+  for (let x = 226; x <= 734; x += 4) {
+    assert.equal(cm.isWalkableWorld(x, 152, 1), true, `Outer N WB gap at x=${x}`);
+    assert.equal(cm.isWalkableWorld(x, 164, 1), true, `Inner N EB gap at x=${x}`);
+    assert.equal(cm.isWalkableWorld(x, 488, 1), true, `Outer S EB gap at x=${x}`);
+    assert.equal(cm.isWalkableWorld(x, 476, 1), true, `Inner S WB gap at x=${x}`);
+  }
+  for (let y = 194; y <= 446; y += 4) {
+    assert.equal(cm.isWalkableWorld(184, y, 1), true, `Outer W SB gap at y=${y}`);
+    assert.equal(cm.isWalkableWorld(196, y, 1), true, `Inner W NB gap at y=${y}`);
+    assert.equal(cm.isWalkableWorld(776, y, 1), true, `Outer E NB gap at y=${y}`);
+    assert.equal(cm.isWalkableWorld(764, y, 1), true, `Inner E SB gap at y=${y}`);
+  }
+  // All 4 curved corner arcs on both loops are continuously walkable
+  for (const [cx, cy, a0, a1] of [
+    [226, 194, -Math.PI * 0.5, -Math.PI],
+    [226, 446, Math.PI, Math.PI * 0.5],
+    [734, 446, Math.PI * 0.5, 0],
+    [734, 194, 0, -Math.PI * 0.5],
+  ]) {
+    for (let k = 0; k <= 16; k++) {
+      const a = a0 + ((a1 - a0) * k) / 16;
+      assert.equal(cm.isWalkableWorld(cx + Math.cos(a) * 42, cy + Math.sin(a) * 42, 1), true, `Outer arc gap at (${cx},${cy}) k=${k}`);
+      assert.equal(cm.isWalkableWorld(cx + Math.cos(a) * 30, cy + Math.sin(a) * 30, 1), true, `Inner arc gap at (${cx},${cy}) k=${k}`);
+    }
+  }
+
+  // East cloverleaf grade separation: H_MID (L0) & East Ring (L1) both walkable & classified
+  assert.equal(cm.isWalkableWorld(770, 320, 0), true);
+  assert.equal(cm.isWalkableWorld(776, 320, 1), true);
+  assert.equal(cm.sampleRoadClass(776, 250, 1), ROAD_CLASS.EXPRESSWAY);
+  assert.equal(cm.sampleRoadClass(880, 325.7, 0), ROAD_CLASS.ARTERIAL);
+
+  // Cross-network FlowField reachability
+  const ffEastRing = new FlowField(cm, 777.9, 214, 6.5, { goalLevel: 1 });
+  assert.ok(Number.isFinite(ffEastRing.sampleDist(485.7, 560, 0)), 'L0 V_MID must reach L1 East Ring');
+  assert.ok(Number.isFinite(ffEastRing.sampleDist(18, 325.7, 0)), 'L0 West H_MID must reach L1 East Ring');
+  const ffEastExit = new FlowField(cm, 944, 323.8, 5.2, { goalLevel: 0 });
+  assert.ok(Number.isFinite(ffEastExit.sampleDist(400, 489.9, 1)), 'L1 South Ring EB must reach L0 East H_MID via cloverleaf');
+  const ffNorthExit = new FlowField(cm, 483.8, 16, 5.2, { goalLevel: 0 });
+  assert.ok(Number.isFinite(ffNorthExit.sampleDist(400, 489.9, 1)), 'L1 South Ring EB must reach L0 North V_MID via diamond');
+
+  // Pedestrian graph invariants: 100% connected, off ground roads, off buildings
+  const g = s.sidewalkGraph;
+  assert.ok(g && g.nodes.length > 100);
+  const visited = new Set([0]);
+  const q = [0];
+  while (q.length > 0) {
+    const u = q.shift();
+    for (const a of g.nodes[u].adj) {
+      if (!visited.has(a.to)) {
+        visited.add(a.to);
+        q.push(a.to);
+      }
+    }
+  }
+  assert.equal(visited.size, g.nodes.length, `metropolis_ring sidewalkGraph must be connected (${visited.size}/${g.nodes.length})`);
+  for (const n of g.nodes) {
+    assert.equal(cm.isWalkableWorld(n.x, n.y, 0), false, `Ped node ${n.id} (${n.x},${n.y}) must not be on roadway`);
+    const gx = Math.floor(n.x / cm.cellSize);
+    const gy = Math.floor(n.y / cm.cellSize);
+    assert.equal(cm.isBuilding[cm.idx(gx, gy, 0)], 0, `Ped node ${n.id} (${n.x},${n.y}) must not be inside building`);
+  }
+});
+
+test('metropolis_ring: Ego climbs South Diamond onto L1 Ring, curves SE viaduct, and reaches East Ring goal', () => {
+  const world = new SimulationWorld({
+    scenarioId: 'metropolis_ring',
+    agentCount: 1,
+    pedestrianCount: 0,
+    autoRotateGoal: false,
+    seed: 2026,
+  });
+  world.setTrafficLightsEnabled(false);
+
+  let reachedL1 = false;
+  let curvedSE = false;
+  for (let i = 0; i < 60 * 70; i++) {
+    world.step();
+    if (world.ego.level === 1) reachedL1 = true;
+    if (world.ego.level === 1 && world.ego.x > 760) curvedSE = true;
+    if (world.stats.goalReached) break;
+  }
+  assert.equal(world.stats.allAgentCollisions, 0, 'Ego ring tour must have 0 collisions');
+  assert.equal(reachedL1, true, `Expected Ego to climb onto L1 Ring (pos=${world.ego.x.toFixed(1)},${world.ego.y.toFixed(1)},L${world.ego.level})`);
+  assert.equal(curvedSE, true, `Expected Ego to round SE viaduct arc (pos=${world.ego.x.toFixed(1)},${world.ego.y.toFixed(1)},L${world.ego.level})`);
+  assert.equal(world.stats.goalReached, true, `Expected Ego to reach L1 East Ring goal, ended at (${world.ego.x.toFixed(1)},${world.ego.y.toFixed(1)},L${world.ego.level})`);
+});
+
+test('metropolis_ring (80 cars + 50 peds, 4 workers SAB) circulates 55s across L0 and L1 smoothly', async () => {
+  const world = await ParallelSimulationWorld.create({
+    scenarioId: 'metropolis_ring',
+    agentCount: 80,
+    pedestrianCount: 50,
+    workerCount: 4,
+    useSharedBuffer: true,
+    seed: 2026,
+    exportAllPlans: false,
+    exportInspectedOverlay: false,
+  });
+  try {
+    world.setTrafficLightsEnabled(true);
+    const monitor = new JunctionFlowMonitor(world.scenario, { lightsEnabled: true });
+    for (let step = 0; step < 55 * 60; step++) {
+      await world.step();
+      if (step % 15 === 0) {
+        monitor.sample(world.getAllAgents(), 0.25, true, world.simTime, world.trafficLights);
+      }
+    }
+    const summary = monitor.getSummary({ jamThresholdSec: 8.5 });
+    const agents = world.getAllAgents();
+    const l0Count = agents.filter((a) => (a.vehicle.level || 0) === 0).length;
+    const l1Count = agents.filter((a) => (a.vehicle.level || 0) === 1).length;
+    assert.equal(world.stats.pedestrianCollisions, 0, `Expected 0 ped collisions, got ${world.stats.pedestrianCollisions}`);
+    assert.equal(summary.deadlockedCount, 0, `Expected 0 deadlocks, got ${summary.deadlockedCount}: ${JSON.stringify(summary.junctions.filter((j) => j.deadlocked))}`);
+    assert.ok(l0Count >= 20, `Expected active L0 traffic >= 20, got ${l0Count}`);
+    assert.ok(l1Count >= 8, `Expected active L1 ring traffic >= 8, got ${l1Count}`);
+    assert.ok(world.stats.npcTripsCompleted >= 6, `Expected >= 6 trips completed, got ${world.stats.npcTripsCompleted}`);
+    assert.ok(world.stats.fleetWrongWayPct < 3.5, `Expected wrong-way < 3.5%, got ${world.stats.fleetWrongWayPct.toFixed(2)}%`);
+  } finally {
+    await world.destroy();
+  }
+});

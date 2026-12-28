@@ -1249,6 +1249,28 @@ export class ParallelSimulationWorld {
       if (tm.isPortalMode) {
         if (distGoal < 6.0 && goalLevelMatch) {
           tm.tripsCompleted++;
+          const goalPortal = this.scenario.exitPortals[m.goalNodeIndex];
+          if (goalPortal && goalPortal.continueLoop) {
+            const pick = tm.pickForwardExit(v.x, v.y, v.theta, null, vLv);
+            const gLv = pick.node.level || 0;
+            const ffKey = flowFieldCacheKey(pick.node.x, pick.node.y, 5.2, gLv);
+            const ff = this.costmap.flowFieldCache.get(ffKey);
+            m.goal = { x: pick.node.x, y: pick.node.y, radius: 5.2, level: gLv };
+            m.goalNodeIndex = pick.index;
+            m.flowField = ff;
+            this._pendingOps[m.workerId].push({
+              kind: 'setGoal',
+              slotIdx: m.slotIdx,
+              x: ff.goalX,
+              y: ff.goalY,
+              radius: 5.2,
+              goalLevel: gLv,
+              goalNodeIndex: pick.index,
+              flowFieldKey: ffKey,
+              simTime: this.simTime,
+            });
+            continue;
+          }
           toRemove.push(m);
           continue;
         }

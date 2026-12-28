@@ -44,6 +44,7 @@ export class SimulationRenderer {
       this.worldWidth = world.costmap.worldWidth;
       this.worldHeight = world.costmap.worldHeight;
     }
+    this.maxZoom = Math.max(6.0, this.worldWidth / 75);
     this.zoom = 1.0;
     this.camX = this.worldWidth * 0.5;
     this.camY = this.worldHeight * 0.5;
@@ -116,6 +117,7 @@ export class SimulationRenderer {
         this.zoom = 1.0;
         this.followInspected = false;
       }
+      this.maxZoom = Math.max(6.0, this.worldWidth / 75);
     }
     const rect = this.canvas.getBoundingClientRect();
     if (rect.width < 10 || rect.height < 10) return;
@@ -222,7 +224,7 @@ export class SimulationRenderer {
     ctx.fillRect(0, 0, this.worldWidth, this.worldHeight);
     ctx.strokeStyle = 'rgba(148, 163, 184, 0.06)';
     ctx.lineWidth = 0.25;
-    const gridStep = this.worldWidth > 200 ? 20 : 15;
+    const gridStep = this.worldWidth > 600 ? 40 : this.worldWidth > 200 ? 20 : 15;
     for (let x = 0; x <= this.worldWidth; x += gridStep) {
       ctx.beginPath();
       ctx.moveTo(x, 0);
@@ -634,31 +636,55 @@ export class SimulationRenderer {
     }
     ctx.restore();
 
-    // 3. Elevated ramp visual halves (parapet + deck)
+    // 3. Elevated ramp visual halves (seamless 2-pass parapet border + deck fill)
+    ctx.strokeStyle = this.layers.roadHierarchy ? '#818cf8' : '#94a3b8';
+    ctx.lineWidth = 0.72;
+    ctx.fillStyle = '#475569';
     for (let i = 0; i < ramps.length; i++) {
       const poly = ramps[i].elevatedVisualPolygon || ramps[i].elevatedPolygon;
       if (!poly) continue;
-      ctx.fillStyle = '#475569';
       this.fillPolygon(ctx, poly);
-      ctx.strokeStyle = this.layers.roadHierarchy ? '#818cf8' : '#94a3b8';
-      ctx.lineWidth = 0.72;
       ctx.stroke();
-      ctx.fillStyle = '#25354e';
+    }
+    ctx.fillStyle = '#25354e';
+    for (let i = 0; i < ramps.length; i++) {
+      const poly = ramps[i].elevatedVisualPolygon || ramps[i].elevatedPolygon;
+      if (!poly) continue;
       this.fillPolygon(ctx, poly);
     }
 
-    // 4. Main elevated expressway concrete parapets & asphalt decks
+    // 4. Main elevated expressway concrete parapets & asphalt decks (seamless 2-pass)
+    ctx.strokeStyle = this.layers.roadHierarchy ? '#38bdf8' : '#cbd5e1';
+    ctx.lineWidth = 1.4;
+    ctx.fillStyle = '#64748b';
     for (let i = 0; i < elevPolys.length; i++) {
-      ctx.fillStyle = '#64748b';
       this.fillPolygon(ctx, elevPolys[i]);
-      ctx.strokeStyle = this.layers.roadHierarchy ? '#38bdf8' : '#cbd5e1';
-      ctx.lineWidth = 0.85;
       ctx.stroke();
-      ctx.fillStyle = '#24344d';
+    }
+    ctx.fillStyle = '#24344d';
+    for (let i = 0; i < elevPolys.length; i++) {
       this.fillPolygon(ctx, elevPolys[i]);
     }
 
     // 5. Expansion joints & lane markings on elevated deck
+    const elevCenterlines = world.scenario.elevatedCenterlines || [];
+    if (elevCenterlines.length > 0) {
+      ctx.strokeStyle = 'rgba(241, 245, 249, 0.68)';
+      ctx.lineWidth = 0.24;
+      ctx.setLineDash([2.4, 2.2]);
+      for (let i = 0; i < elevCenterlines.length; i++) {
+        const pts = elevCenterlines[i].points;
+        if (!pts || pts.length < 2) continue;
+        ctx.beginPath();
+        ctx.moveTo(pts[0][0], pts[0][1]);
+        for (let j = 1; j < pts.length; j++) {
+          ctx.lineTo(pts[j][0], pts[j][1]);
+        }
+        ctx.stroke();
+      }
+      ctx.setLineDash([]);
+    }
+
     for (let i = 0; i < lanes.length; i++) {
       const l = lanes[i];
       if ((l.level || 0) !== 1) continue;
@@ -666,6 +692,7 @@ export class SimulationRenderer {
       const ry = l.dirX;
       const hw = l.width * 0.5;
       const len = Math.hypot(l.x2 - l.x1, l.y2 - l.y1);
+      if (len < 12) continue;
 
       // Subtle concrete expansion joints every 26m
       ctx.strokeStyle = 'rgba(148, 163, 184, 0.16)';

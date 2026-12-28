@@ -726,7 +726,7 @@ async function initApp() {
     // Default to automatic selection when browser storage is unavailable.
   }
 
-  const options = { scenarioId: 'hierarchical_city', presetId: 'balanced', autoRotateGoal: true, seed: 2026 };
+  const options = { scenarioId: 'metropolis_ring', presetId: 'balanced', autoRotateGoal: true, seed: 2026 };
   if (workerCountSetting) {
     try {
       world = await ParallelSimulationWorld.create({ ...options, workerCount: Number(workerCountSetting) });
