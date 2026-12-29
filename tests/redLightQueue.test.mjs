@@ -567,3 +567,158 @@ test('6. Left-turning car starting in rightmost lane 2 merges to lane 0 and lane
     await pw.destroy();
   }
 });
+
+test('7. Single left-turn lane queues stay disciplined without spurious recovery, cut-in, or oncoming borrow', () => {
+  // 7a. 8-lane arterial single dedicated left-turn lane (lane 0) with bus + cars across red / straight-green / left-green phases
+  const wA = new SimulationWorld({
+    scenarioId: 'metropolis_ring',
+    agentCount: 1,
+    pedestrianCount: 0,
+    autoRotateGoal: false,
+    seed: 2026,
+  });
+  wA.stalledCars = [];
+  wA.setTrafficLightsEnabled(true);
+  const light = wA.scenario.trafficLights.find(
+    (l) => (l.ewLanesPerDir || 0) === 4 && l.x > 250 && l.x < 700
+  );
+  assert.ok(light, 'Expected an interior 8-lane signalized junction');
+  const app = light.approaches.find((a) => a.axis === 'ew' && a.nx < -0.5);
+  assert.ok(app, 'Expected WB approach');
+  let tStart = 0;
+  for (let t = 0; t < 30; t += 0.2) {
+    const st = wA.trafficLights.getLightState(light, t);
+    if (st.ewDir.left === 'red' && st.ewDir.straight === 'green') {
+      tStart = t + 0.1;
+      break;
+    }
+  }
+  wA.simTime = tStart;
+  const roadY = light.y;
+  const hw = app.halfWidth * 2;
+  const lY = (idx) => roadY + getLaneCenterOffset(idx, -1, hw, 4, false);
+  const goalL = { x: light.x - 5.4, y: light.y + 80, radius: 5.2, level: 0 };
+  const goalS = { x: light.x - 100, y: lY(1), radius: 5.2, level: 0 };
+  const specsA = [
+    { id: 'Q1', x: app.x + 5, y: lY(0), v: 0, type: 'car', goal: goalL },
+    { id: 'Q2', x: app.x + 12, y: lY(0), v: 0, type: 'car', goal: goalL },
+    { id: 'Q3', x: app.x + 19, y: lY(0), v: 0, type: 'car', goal: goalL },
+    { id: 'Q4', x: app.x + 28, y: lY(0), v: 0, type: 'bus', goal: goalL },
+    { id: 'In1-car', x: app.x + 58, y: lY(1), v: 7.0, type: 'car', goal: goalL },
+    { id: 'In2-bus', x: app.x + 76, y: lY(1), v: 6.5, type: 'bus', goal: goalL },
+    { id: 'In3-car', x: app.x + 92, y: lY(2), v: 7.5, type: 'car', goal: goalL },
+    { id: 'In4-semi', x: app.x + 112, y: lY(1), v: 6.5, type: 'semi_truck', goal: goalL },
+    { id: 'S1', x: app.x + 42, y: lY(1), v: 7.0, type: 'car', goal: goalS },
+  ];
+  const agentsA = specsA.map((sp, i) =>
+    makeAgent(sp.id, sp.x, sp.y, Math.PI, sp.v, sp.goal.x, sp.goal.y, wA.costmap, {
+      isEgo: i === 0,
+      vehicleType: sp.type,
+      seed: 300 + i,
+    })
+  );
+  const vehsA = agentsA.map((a) => a.vehicle);
+  let blkA = 0;
+  let cutInA = 0;
+  let hybridA = 0;
+  let wrongSideA = 0;
+  let borrowA = 0;
+  for (let step = 0; step < 30 * 60; step++) {
+    const dt = 1 / 60;
+    wA.simTime += dt;
+    if (step % 4 === 0) {
+      for (const a of agentsA) {
+        a.planStep(wA.simTime, dt * 4, wA.costmap, vehsA, [], { trafficLights: wA.trafficLights });
+        const ld = a.lastLaneDirective;
+        if (ld?.blockageAhead) blkA++;
+        if (ld?.reason === 'junction_cut_in' && ld?.state === 'COMMITTED') cutInA++;
+        if (a.mode === 'Hybrid A* 脱困') hybridA++;
+        if (a.vehicle.y > roadY + 0.15 && a.vehicle.x > app.x) wrongSideA++;
+        if (a.mode === '借道绕行') borrowA++;
+      }
+    }
+    for (const a of agentsA) {
+      a.physicsStep(dt, wA.costmap, vehsA, [], null, {
+        trafficLights: wA.trafficLights,
+        simTime: wA.simTime,
+        costmap: wA.costmap,
+      });
+    }
+  }
+  assert.equal(blkA, 0, `Single left-turn queue must not trigger blockageAhead, got ${blkA}`);
+  assert.equal(cutInA, 0, `Must not force tight junction_cut_in into queued left lane, got ${cutInA}`);
+  assert.equal(hybridA, 0, `Must not trigger Hybrid A* recovery while queuing, got ${hybridA}`);
+  assert.equal(wrongSideA, 0, `Must not cross double-yellow into oncoming lanes, got ${wrongSideA}`);
+  assert.equal(borrowA, 0, `Must not trigger oncoming borrow in left-turn queue, got ${borrowA}`);
+  assert.ok(agentsA[0].vehicle.y > roadY + 40, 'Front left-turning car should discharge on green');
+
+  // 7b. Single-lane-per-direction two-way road left-turn queue yielding to oncoming traffic
+  const wB = new SimulationWorld({
+    scenarioId: 'metropolis_ring',
+    agentCount: 1,
+    pedestrianCount: 0,
+    autoRotateGoal: false,
+    seed: 2026,
+  });
+  wB.stalledCars = [];
+  wB.setTrafficLightsEnabled(false);
+  const jB = wB.scenario.junctions.find(
+    (j) => !j.level && j.legs.length === 4 && j.legs.some((l) => l.dirX > 0.9 && l.lanesPerDir === 1) && j.legs.some((l) => l.dirY > 0.9)
+  );
+  assert.ok(jB, 'Expected a 4-way junction with 1-lane-per-dir east leg');
+  const eastLeg = jB.legs.find((l) => l.dirX > 0.9);
+  const southLeg = jB.legs.find((l) => l.dirY > 0.9);
+  const yOwn = jB.y - eastLeg.halfRoad * 0.5;
+  const yOpp = jB.y + eastLeg.halfRoad * 0.5;
+  const goalLB = { x: jB.x - southLeg.halfRoad * 0.5, y: jB.y + 45 };
+  const goalOpp = { x: jB.x + 70, y: yOpp };
+  const specsB = [
+    { id: 'B1', x: jB.x + 12, y: yOwn, th: Math.PI, v: 0, type: 'car', goal: goalLB },
+    { id: 'B2', x: jB.x + 20, y: yOwn, th: Math.PI, v: 0, type: 'car', goal: goalLB },
+    { id: 'B3', x: jB.x + 30, y: yOwn, th: Math.PI, v: 2, type: 'bus', goal: goalLB },
+    { id: 'B4', x: jB.x + 44, y: yOwn, th: Math.PI, v: 4, type: 'car', goal: goalLB },
+    { id: 'Opp1', x: jB.x - 18, y: yOpp, th: 0, v: 6, type: 'car', goal: goalOpp },
+    { id: 'Opp2', x: jB.x - 35, y: yOpp, th: 0, v: 6, type: 'car', goal: goalOpp },
+    { id: 'Opp3', x: jB.x - 52, y: yOpp, th: 0, v: 6, type: 'car', goal: goalOpp },
+  ];
+  const agentsB = specsB.map((sp, i) =>
+    makeAgent(sp.id, sp.x, sp.y, sp.th, sp.v, sp.goal.x, sp.goal.y, wB.costmap, {
+      isEgo: i === 0,
+      vehicleType: sp.type,
+      seed: 400 + i,
+    })
+  );
+  const vehsB = agentsB.map((a) => a.vehicle);
+  let blkB = 0;
+  let borrowB = 0;
+  let hybridB = 0;
+  let wrongSideB = 0;
+  for (let step = 0; step < 18 * 60; step++) {
+    const dt = 1 / 60;
+    wB.simTime += dt;
+    if (step % 4 === 0) {
+      for (const a of agentsB) {
+        a.planStep(wB.simTime, dt * 4, wB.costmap, vehsB, [], { trafficLights: wB.trafficLights });
+        if (a.vehicle.id.startsWith('B')) {
+          const ld = a.lastLaneDirective;
+          if (ld?.blockageAhead) blkB++;
+          if (ld?.allowOncomingBorrow || a.mode === '借道绕行') borrowB++;
+          if (a.mode === 'Hybrid A* 脱困') hybridB++;
+          if (a.vehicle.y > jB.y + 0.25 && a.vehicle.x > jB.x + eastLeg.mouthDist) wrongSideB++;
+        }
+      }
+    }
+    for (const a of agentsB) {
+      a.physicsStep(dt, wB.costmap, vehsB, [], null, {
+        trafficLights: wB.trafficLights,
+        simTime: wB.simTime,
+        costmap: wB.costmap,
+      });
+    }
+  }
+  assert.equal(blkB, 0, `Single-lane left-turn queue must not trigger blockageAhead, got ${blkB}`);
+  assert.equal(borrowB, 0, `Single-lane left-turn queue must not borrow oncoming lane, got ${borrowB}`);
+  assert.equal(hybridB, 0, `Single-lane left-turn queue must not trigger Hybrid A* recovery, got ${hybridB}`);
+  assert.equal(wrongSideB, 0, `Single-lane left-turn queue must stay on own side before junction, got ${wrongSideB}`);
+  assert.ok(agentsB[0].vehicle.y > jB.y + 30, 'Front left-turning car should complete left turn after oncoming clears');
+});

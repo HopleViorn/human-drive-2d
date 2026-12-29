@@ -403,19 +403,44 @@ export class MPPIPlanner {
                   laneDirective.reason === 'junction_turn'))
           );
           const isSmoothLC = activeLaneChange && !isUrgentLC && s.v >= 2.0;
-          const kPsi = nearStop ? 1.65 : isSmoothLC ? 1.48 : activeLaneChange ? 1.32 : 1.22;
-          const kCte = isCutInCommit
-            ? -1.45
-            : isSmoothLC
-              ? -0.48
-              : activeLaneChange
-                ? -1.35
-                : lpd >= 2
-                  ? -0.82
-                  : -0.55;
-          const vMinCte = isCutInCommit ? 1.6 : isSmoothLC ? 5.5 : activeLaneChange ? 2.8 : lpd >= 2 ? 3.8 : 4.5;
+          const isHeavyOrInnerCutIn =
+            isCutInCommit &&
+            ((vp.length ?? VEHICLE_PARAMS.length) > 6.5 ||
+              (!isOneWay && laneDirective && laneDirective.targetLaneIdx === 0));
+          const kPsi = nearStop
+            ? 1.65
+            : isHeavyOrInnerCutIn
+              ? 1.55
+              : isSmoothLC
+                ? 1.48
+                : activeLaneChange
+                  ? 1.32
+                  : 1.22;
+          const kCte = isHeavyOrInnerCutIn
+            ? -1.05
+            : isCutInCommit
+              ? -1.45
+              : isSmoothLC
+                ? -0.48
+                : activeLaneChange
+                  ? -1.35
+                  : lpd >= 2
+                    ? -0.82
+                    : -0.55;
+          const vMinCte = isHeavyOrInnerCutIn
+            ? 2.4
+            : isCutInCommit
+              ? 1.6
+              : isSmoothLC
+                ? 5.5
+                : activeLaneChange
+                  ? 2.8
+                  : lpd >= 2
+                    ? 3.8
+                    : 4.5;
           let eCte = Math.atan2(kCte * cteScale * eLat, Math.max(vMinCte, Math.max(0, s.v)));
           if (isSmoothLC) eCte = clamp(eCte, -0.22, 0.22);
+          else if (isHeavyOrInnerCutIn) eCte = clamp(eCte, -0.30, 0.30);
           else if (isUrgentLC) eCte = clamp(eCte, -0.42, 0.42);
           deltaRef = clamp(kPsi * ePsi + eCte, -maxSteer, maxSteer);
           const srTau = isSmoothLC ? 0.52 : activeLaneChange ? 0.24 : 0.34;
@@ -1029,7 +1054,7 @@ export class MPPIPlanner {
     const cmLayerSize = costmap.layerSize || cmGridW * cmGridH;
     const cmNumLevels = costmap.numLevels || 1;
     const wrongLaneTrappedInSolid =
-      startDistToEntry <= 10.0 && (!laneDirective || laneDirective.state === 'KEEP');
+      startDistToEntry <= 12.5 && (!laneDirective || laneDirective.state === 'KEEP');
     const checkWrongTurnLane = Boolean(
       useTurnGuide &&
       !wrongLaneTrappedInSolid &&
@@ -1170,7 +1195,9 @@ export class MPPIPlanner {
                 ? Math.min(rawSc, 8.0)
                 : rawSc;
         cost += effRuleW * sc * (allowReverse ? 0.12 : 0.78);
-        if (rawSc > 38.0 && wd > 1.8 && !isActiveRightReturn && !allowNarrowRightBorrow) borrowedLane = true;
+        if (allowOncomingBorrow && rawSc > 38.0 && wd > 1.8 && !isActiveRightReturn && !allowNarrowRightBorrow) {
+          borrowedLane = true;
+        }
       }
 
       if (longVehicle && wd > hardWallThresh) {
@@ -1444,7 +1471,8 @@ export class MPPIPlanner {
                     if (err < minOffErr) minOffErr = err;
                   }
                   const laneDistCont = Math.max(0.15, minOffErr / Math.max(2.5, lW));
-                  const rampGain = 22.0 + (1.0 - clamp(stepDistToEntry / 45.0, 0, 1)) * 48.0;
+                  const prox = 1.0 - clamp(stepDistToEntry / 45.0, 0, 1);
+                  const rampGain = 70.0 * prox * (0.25 + 0.75 * prox);
                   cost += ruleW * rampGain * laneDistCont;
                 }
               }

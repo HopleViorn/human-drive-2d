@@ -243,11 +243,23 @@ export class LaneChangeManager {
     return d;
   }
 
-  _isAtRedStopLine(obs, trafficLights, simTime) {
+  _isAtRedStopLine(obs, trafficLights, simTime, turnTypeHint = null) {
     if (!trafficLights || !trafficLights.enabled) return false;
-    const sls = trafficLights.getActiveStopLinesForAgent(obs, simTime);
-    for (let i = 0; i < sls.length; i++) {
-      if (sls[i].color === 'red' && sls[i].s0 > -14.0) return true;
+    const hasRedAt = (t, tt) => {
+      const sls = trafficLights.getActiveStopLinesForAgent(obs, t, tt);
+      for (let i = 0; i < sls.length; i++) {
+        if (sls[i].color === 'red' && sls[i].s0 > -31.5) return true;
+      }
+      return false;
+    };
+    if (hasRedAt(simTime, null)) return true;
+    if (turnTypeHint && hasRedAt(simTime, turnTypeHint)) return true;
+    // Green-onset discharge grace: vehicles stopped at a stop line that was red <= 3.5s ago
+    // are waiting for the startup wave to reach them, never stalled breakdown obstacles.
+    if ((obs.v || 0) < 1.2) {
+      const tPrev = simTime - 3.0;
+      if (hasRedAt(tPrev, null)) return true;
+      if (turnTypeHint && hasRedAt(tPrev, turnTypeHint)) return true;
     }
     return false;
   }
@@ -270,36 +282,43 @@ export class LaneChangeManager {
     return false;
   }
 
-  _isQueuedTraffic(obs, list, costmap, trafficLights, simTime, isMultiLane, level = 0) {
-    if (this._isAtRedStopLine(obs, trafficLights, simTime)) return true;
-    if (!isMultiLane && this._isNearJunctionApproach(obs, costmap, level)) return true;
+  _isQueuedTraffic(obs, list, costmap, trafficLights, simTime, isMultiLane, level = 0, qOpts = null) {
+    const turnTypeHint = qOpts && qOpts.turnType ? qOpts.turnType : null;
+    const singleTurnLane = Boolean(qOpts && qOpts.singleTurnLane);
+    if (this._isAtRedStopLine(obs, trafficLights, simTime, turnTypeHint)) return true;
+    if ((!isMultiLane || singleTurnLane) && this._isNearJunctionApproach(obs, costmap, level)) return true;
 
-    // Follow same-direction stopped queue chain up to 4 cars ahead
+    // Follow same-direction queue chain up to 10 vehicles ahead (supports long queues & heavy vehicles)
     let curX = obs.x;
     let curY = obs.y;
     let curTheta = obs.theta;
     let curId = obs.id;
-    for (let hop = 0; hop < 4; hop++) {
+    const visited = new Set([curId]);
+    for (let hop = 0; hop < 10; hop++) {
       const hfx = Math.cos(curTheta);
       const hfy = Math.sin(curTheta);
       let bestLead = null;
       let bestAlong = Infinity;
       for (let i = 0; i < list.length; i++) {
         const c = list[i];
-        if (c.isPhantom || c.id === curId || c.v >= 1.5) continue;
+        if (c.isPhantom || c.id === curId || visited.has(c.id)) continue;
+        if ((c.level || 0) !== level) continue;
         const dx = c.x - curX;
         const dy = c.y - curY;
         const along = dx * hfx + dy * hfy;
         const lat = Math.abs(-dx * hfy + dy * hfx);
         const headingDot = hfx * Math.cos(c.theta) + hfy * Math.sin(c.theta);
-        if (along >= 1.0 && along <= 12.0 && lat < 2.2 && headingDot > 0.65 && along < bestAlong) {
+        if (along >= 1.0 && along <= 18.0 && lat < 2.35 && headingDot > 0.6 && along < bestAlong) {
           bestAlong = along;
           bestLead = c;
         }
       }
       if (!bestLead) break;
-      if (this._isAtRedStopLine(bestLead, trafficLights, simTime)) return true;
-      if (!isMultiLane && this._isNearJunctionApproach(bestLead, costmap, level)) return true;
+      visited.add(bestLead.id);
+      // Moving leader directly ahead of the stopped chain means the queue is actively discharging
+      if (bestLead.v >= 0.45) return true;
+      if (this._isAtRedStopLine(bestLead, trafficLights, simTime, turnTypeHint)) return true;
+      if ((!isMultiLane || singleTurnLane) && this._isNearJunctionApproach(bestLead, costmap, level)) return true;
       curX = bestLead.x;
       curY = bestLead.y;
       curTheta = bestLead.theta;
@@ -322,6 +341,7 @@ export class LaneChangeManager {
     const distToJunctionEntry =
       opts.distToJunctionEntry !== undefined ? opts.distToJunctionEntry : Infinity;
     const upcomingLeftTurn = Boolean(opts.upcomingLeftTurn);
+    const turnType = opts.turnType || null;
     const trafficLights = opts.trafficLights || null;
     const simTime = opts.simTime || 0;
     const heavyKeepRightEnabled =
@@ -432,6 +452,17 @@ export class LaneChangeManager {
     const obsLane = this._obsLane;
     const list = perceived || [];
 
+    const inSingleAllowedTurnLane = Boolean(
+      isMultiLane &&
+        allowedLaneIndices &&
+        allowedLaneIndices.length === 1 &&
+        allowedLaneIndices[0] === curIdx
+    );
+    const queueOpts = {
+      turnType,
+      singleTurnLane: inSingleAllowedTurnLane || (!isMultiLane && turnType === 'left'),
+    };
+
     // 1. Scan own lane for observed stationary blockage (NO isStalled oracle!) and slow moving leaders
     let blockageAhead = false;
     let nearestBlockAlong = Infinity;
@@ -476,7 +507,11 @@ export class LaneChangeManager {
                 ? roadAlong > -6.5 && roadAlong < 18.0
                 : roadAlong > -5.5 && roadAlong < 26.0);
           }
-          if (inOwn && !this._isQueuedTraffic(o, list, costmap, trafficLights, simTime, isMultiLane, egoLevel)) {
+          if (
+            inOwn &&
+            !(o.turnSignal && o.turnSignal !== 0 && distToJunctionEntry < 75.0) &&
+            !this._isQueuedTraffic(o, list, costmap, trafficLights, simTime, isMultiLane, egoLevel, queueOpts)
+          ) {
             blockageAhead = true;
             if (roadAlong > -1.0 && roadAlong < nearestBlockAlong) {
               nearestBlockAlong = roadAlong;
@@ -533,6 +568,8 @@ export class LaneChangeManager {
         const candOff = getLaneCenterOffset(candIdx, desiredSign, hw, laneCount, isOneWay);
         let minFrontLeadV = Infinity;
         let minFrontGap = Infinity;
+        let minRearGap = Infinity;
+        let minRearV = Infinity;
         let emergencyConflict = false;
         let safe = true;
         const roadEgoProj = this._obsProj;
@@ -581,6 +618,10 @@ export class LaneChangeManager {
           if (obsMax <= egoMin - sideMargin) {
             const gap = egoMin - obsMax;
             if (gap > REAR_SCAN_DIST) continue;
+            if (gap < minRearGap) {
+              minRearGap = gap;
+              minRearV = o.v;
+            }
             const vClose = o.v - ego.v;
             const politeRearGap =
               slowCutIn && o.v < 3.0
@@ -599,7 +640,7 @@ export class LaneChangeManager {
             continue;
           }
 
-          // Front vehicle in target lane TTC & forward gain check
+          // Front vehicle in target lane TTC & forward merge-room check
           if (obsMin >= egoMax + sideMargin) {
             const gap = obsMin - egoMax;
             if (gap > FRONT_SCAN_DIST) continue;
@@ -608,11 +649,36 @@ export class LaneChangeManager {
               safe = false;
               if (gap < 1.5 * pairScale || gap / vClose < 0.75 * pairScale) emergencyConflict = true;
             }
+            // Geometric merge-room check: a low-speed vehicle (especially a bus/truck) cannot
+            // laterally swing into a queued lane when a stopped leader sits immediately ahead.
+            if (o.v < 2.2 && (slowCutIn || ego.v < 3.5)) {
+              const minFrontRoom = heavyVehicle
+                ? Math.max(6.2, egoTotalLength * 0.62)
+                : Math.max(2.6, egoTotalLength * 0.58);
+              if (gap < minFrontRoom) {
+                safe = false;
+                if (gap < minFrontRoom * 0.6) emergencyConflict = true;
+              }
+            }
             if (o.v < minFrontLeadV) minFrontLeadV = o.v;
             if (gap < minFrontGap) minFrontGap = gap;
             if (!isMandatory && o.v < statSpeed && (o.observedStationarySec || 0) >= statDur) {
               safe = false;
             }
+          }
+        }
+
+        // Prevent squeezing into a tight queued pocket between two stopped/crawling cars
+        if (
+          safe &&
+          Number.isFinite(minFrontGap) &&
+          Number.isFinite(minRearGap) &&
+          minFrontLeadV < 2.0 &&
+          minRearV < 2.0
+        ) {
+          const minCombinedPocket = heavyVehicle ? 8.5 : 4.2;
+          if (minFrontGap + minRearGap < minCombinedPocket) {
+            safe = false;
           }
         }
 
@@ -696,8 +762,8 @@ export class LaneChangeManager {
         }
 
         // Only abort if mostly still in original lane AND imminent collision
-        if (err > laneWidth * 0.52) {
-          const check = checkTargetLane(tgtIdx, true);
+        if (err > laneWidth * (this.commitReason === 'junction_cut_in' ? 0.45 : 0.52)) {
+          const check = checkTargetLane(tgtIdx, true, this.commitReason === 'junction_cut_in' && ego.v < 2.5);
           if (check.emergencyConflict) {
             this.state = 'KEEP';
             this.desiredLaneIdx = -1;
@@ -906,7 +972,8 @@ export class LaneChangeManager {
         !this._isQueuedTraffic(ego, list, costmap, trafficLights, simTime, isMultiLane, egoLevel);
 
       let pendingTurnSignal = 0;
-      if (blockageAhead) {
+      const suppressSingleTurnBypass = inSingleAllowedTurnLane && distToJunctionEntry < 55.0;
+      if (blockageAhead && !suppressSingleTurnBypass) {
         isMandatory = true;
         wantIdx = pickBestAdjacent(true);
         if (wantIdx !== -1) wantReason = 'blockage';
@@ -929,10 +996,16 @@ export class LaneChangeManager {
             wantReason = distToSolidStart <= 0 ? 'junction_cut_in' : 'junction_turn';
           } else {
             pendingTurnSignal = stepIdx < curIdx ? -1 : 1;
+            const targetClear = measureLaneClearance(stepIdx, 50.0);
+            const targetQueueAhead = targetClear.nearestAhead < 46.0 && targetClear.leadV < 2.2;
             if (inForbiddenTurnLane && distToJunctionEntry < 40.0 && ego.v > 1.0) {
-              gapSeekSpeedScale = clamp(0.28 + (Math.max(0, distToJunctionEntry - 4.0) / 36.0) * 0.40, 0.28, 0.68);
-            } else if ((upcomingLeftTurn || (distToSolidStart > 0 && distToJunctionEntry < 65.0)) && ego.v > 2.2) {
-              gapSeekSpeedScale = clamp(0.45 + (Math.max(0, Math.min(distToJunctionEntry, 65.0)) / 65.0) * 0.25, 0.45, 0.70);
+              gapSeekSpeedScale = targetQueueAhead
+                ? clamp(0.28 + (Math.max(0, distToSolidStart) / 28.0) * 0.22, 0.28, 0.50)
+                : clamp(0.28 + (Math.max(0, distToJunctionEntry - 4.0) / 36.0) * 0.40, 0.28, 0.68);
+            } else if ((upcomingLeftTurn || (distToSolidStart > 0 && distToJunctionEntry < 90.0)) && ego.v > 1.8) {
+              gapSeekSpeedScale = targetQueueAhead
+                ? clamp(0.32 + (Math.max(0, Math.min(distToSolidStart, 60.0)) / 60.0) * 0.28, 0.32, 0.60)
+                : clamp(0.45 + (Math.max(0, Math.min(distToJunctionEntry, 65.0)) / 65.0) * 0.25, 0.45, 0.70);
             }
           }
         } else if (inForbiddenTurnLane) {

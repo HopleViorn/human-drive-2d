@@ -355,13 +355,13 @@ export class AgentController {
       this.stuckTotalSec = 0;
       return;
     }
-    if (
-      !inBoxNow &&
+    const legallyYieldingBeforeBox = Boolean(
       this.lastRuleCtx &&
-      this.lastRuleCtx.hasYieldStop &&
-      (this.lastRuleCtx.egoApproachingJunction ||
-        this.ruleWaitSec < 14.0)
-    ) {
+        this.lastRuleCtx.hasYieldStop &&
+        !this.lastRuleCtx.egoInConflictBox &&
+        (this.lastRuleCtx.egoApproachingJunction || (!this.lastRuleCtx.egoInOpen && this.ruleWaitSec < 14.0))
+    );
+    if (legallyYieldingBeforeBox) {
       this.progressAnchor.t += dt;
       this.stuckTotalSec = 0;
       return;
@@ -499,15 +499,26 @@ export class AgentController {
     const blockedInJunction = Boolean(this.lastRuleCtx?.egoInConflictBox && this.vehicle.v < 0.7 &&
       stuckDur > 3.4 && !this.lastRuleCtx.hasYieldStop);
     const waitingForLaneGap = Boolean(
-      waitingFastTraffic &&
-        this.lastLaneDirective &&
-        (this.lastLaneDirective.state === 'PREPARE' || this.lastLaneDirective.desiredTurnSignal !== 0)
+      this.lastLaneDirective &&
+        !this.lastLaneDirective.blockageAhead &&
+        (this.lastLaneDirective.state === 'PREPARE' || this.lastLaneDirective.desiredTurnSignal !== 0) &&
+        (waitingFastTraffic ||
+          (this.activeStopLines && this.activeStopLines.length > 0) ||
+          (hasNearbySlowObs && this.lastRuleCtx && this.lastRuleCtx.egoApproachingJunction))
     );
+    const laneGapStuckLimit =
+      this.activeStopLines && this.activeStopLines.length > 0
+        ? 22.0
+        : hasNearbySlowObs && this.lastRuleCtx && this.lastRuleCtx.egoApproachingJunction
+          ? 20.0
+          : hasNearbySlowObs
+            ? 10.0
+            : 6.0;
     const openRoadStall =
       this.vehicle.v < 0.35 &&
       stuckDur > (inBoxNow ? 3.6 : 4.0) &&
       (!waitingFastTraffic || stuckDur >= 5.2) &&
-      (!waitingForLaneGap || stuckDur >= 6.0) &&
+      (!waitingForLaneGap || stuckDur >= laneGapStuckLimit) &&
       !this.waitingAtRedLight &&
       !this.queuedBehindRedLight &&
       !this.waitingInQueue &&
@@ -517,6 +528,7 @@ export class AgentController {
       openRoadStall ||
       (stuckDur > stuckLimit &&
         (!waitingFastTraffic || stuckDur >= 5.2) &&
+        (!waitingForLaneGap || stuckDur >= laneGapStuckLimit) &&
         (!boxClearingActive || wallAhead || stuckDur >= 4.2) &&
         (hasNearbySlowObs || facingAway || headingMisaligned || wallDist < 2.2 || wallAhead || inBoxNow))
     ) {
@@ -798,10 +810,18 @@ export class AgentController {
         }
       }
 
-      // Tier 2: tightly queued behind a red-light leader (up to 8 hops, curve-tolerant)
+      // Tier 2: tightly queued behind a red-light leader (up to 11 hops, directional-turn & curve tolerant)
       if (!waitingRed && this.vehicle.v < 1.8 && sameLaneLead && sameLaneLead.v < 1.8 && frontGap <= tightGap) {
-        const leadSls0 = trafficLights.getActiveStopLinesForAgent(sameLaneLead, simTime);
-        if (leadSls0.some((sl) => sl.color === 'red' && sl.s0 > -18.5)) {
+        const isCandAtRed = (cand) => {
+          const slsDefault = trafficLights.getActiveStopLinesForAgent(cand, simTime);
+          if (slsDefault.some((sl) => sl.color === 'red' && sl.s0 > -31.5)) return true;
+          if (egoTurnType === 'left' || egoTurnType === 'right') {
+            const slsTurn = trafficLights.getActiveStopLinesForAgent(cand, simTime, egoTurnType);
+            if (slsTurn.some((sl) => sl.color === 'red' && sl.s0 > -31.5)) return true;
+          }
+          return false;
+        };
+        if (isCandAtRed(sameLaneLead)) {
           queuedRed = true;
         } else {
           let curX = sameLaneLead.x;
@@ -809,7 +829,7 @@ export class AgentController {
           let curTheta = sameLaneLead.theta;
           let curId = sameLaneLead.id;
           const visited = new Set([this.vehicle.id, curId]);
-          for (let hop = 0; hop < 7 && !queuedRed; hop++) {
+          for (let hop = 0; hop < 10 && !queuedRed; hop++) {
             const hfx = Math.cos(curTheta);
             const hfy = Math.sin(curTheta);
             const gHop = hasFlowGrad ? this.flowField.sampleGradient(curX, curY, false, egoLv) : null;
@@ -843,8 +863,7 @@ export class AgentController {
             }
             if (!bestLead) break;
             visited.add(bestLead.id);
-            const leadSls = trafficLights.getActiveStopLinesForAgent(bestLead, simTime);
-            if (leadSls.some((sl) => sl.color === 'red' && sl.s0 > -18.5)) {
+            if (isCandAtRed(bestLead)) {
               queuedRed = true;
               break;
             }
@@ -931,6 +950,32 @@ export class AgentController {
       }
     }
 
+    // If TBT cursor has already advanced onto a ramp edge while vehicle is still on a multi-lane
+    // carriageway approaching the diverge mouth, keep pulling to the outermost exit lane.
+    if (
+      targetLanePreference === null &&
+      !turnGuide &&
+      this.navSession &&
+      this.navSession.route &&
+      this.navSession.roadGraph &&
+      costmap.sampleLaneInfo
+    ) {
+      const curEdgeId = this.navSession.route.edgeIds[this.navSession.edgeCursor];
+      const curEdge = curEdgeId !== undefined ? this.navSession.roadGraph.edges[curEdgeId] : null;
+      if (curEdge && curEdge.roadClass === ROAD_CLASS.RAMP) {
+        const laneTmp = this._ruleScratch.egoLane;
+        costmap.sampleLaneInfo(this.vehicle.x, this.vehicle.y, this.vehicle.theta, laneTmp, undefined, undefined, egoLv);
+        if (
+          laneTmp.onRoad &&
+          laneTmp.roadClass !== ROAD_CLASS.RAMP &&
+          laneTmp.laneCount >= 2 &&
+          laneTmp.laneIndex < laneTmp.laneCount - 1
+        ) {
+          targetLanePreference = laneTmp.laneCount - 1;
+        }
+      }
+    }
+
     // Look ahead on multi-lane one-way carriageways (e.g. elevated expressway) to merge right early for off-ramps
     const goalOnDiffLevel = Boolean(this.goal && (this.goal.level || 0) !== (this.vehicle.level || 0));
     if (
@@ -974,6 +1019,7 @@ export class AgentController {
           navTurnHint.level === egoLv
       ),
       allowedLaneIndices: turnGuide && egoApproachingJunction ? turnGuide.allowedLaneIndices : null,
+      turnType: egoTurnType,
       activeStopLines: this.activeStopLines,
       waitingAtRedLight: this.waitingAtRedLight,
       hasYieldStop: Boolean(this.lastRuleCtx && this.lastRuleCtx.hasYieldStop),

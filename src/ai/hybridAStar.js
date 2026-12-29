@@ -1,5 +1,6 @@
 import { clamp, getTrailerPose, sampleBodyWallClearance, twoCircleMinDist, vehicleObbIntersect, wrapAngle } from '../core/math.js';
 import { VEHICLE_PARAMS } from '../core/presets.js';
+import { SOLID_BIT_YELLOW, SOLID_BIT_GORE } from '../map/costmap.js';
 import { stepTrailerHeading } from '../sim/vehicle.js';
 
 const CELL_RES = 1.5;
@@ -172,6 +173,21 @@ export function planHybridAStar(start, goal, costmap, staticObstacles = [], maxE
 
   const startWd = costmap.sampleWallDist(start.x, start.y, startLevel);
   const minWallDist = startWd < 1.25 ? Math.max(0.75, startWd - 0.12) : 1.15;
+  let guardYellowAndWrongWay = false;
+  if (typeof costmap.sampleLaneInfo === 'function') {
+    const startLane = {};
+    costmap.sampleLaneInfo(start.x, start.y, start.theta, startLane, undefined, undefined, startLevel);
+    if (
+      startLane.onRoad &&
+      !startLane.isOneWay &&
+      (startLane.laneCount || 1) >= 2 &&
+      startLane.signedOff * startLane.desiredSign >= -0.15
+    ) {
+      guardYellowAndWrongWay = true;
+    }
+  }
+  const hasSolidBarrierFn = typeof costmap.sampleSolidBarrier === 'function';
+  const hasWrongWayFn = typeof costmap.isWrongWay === 'function';
   const isStateSafe = (x, y, theta, trailerTheta, level) => {
     const wd = costmap.sampleWallDist(x, y, level);
     if (wd < minWallDist) return false;
@@ -303,8 +319,21 @@ export function planHybridAStar(start, goal, costmap, staticObstacles = [], maxE
       }
       if (!safe) continue;
 
+      let barrierPenalty = 0;
+      if (guardYellowAndWrongWay) {
+        if (hasSolidBarrierFn) {
+          const sb = costmap.sampleSolidBarrier(nx, ny, nl);
+          if (sb && (sb.mask & (SOLID_BIT_YELLOW | SOLID_BIT_GORE)) !== 0) {
+            barrierPenalty += 45.0;
+          }
+        }
+        if (hasWrongWayFn && costmap.isWrongWay(nx, ny, nt, nl)) {
+          barrierPenalty += 35.0;
+        }
+      }
+
       const switchPenalty = cur.parent && cur.dir !== prim.dir ? 3.5 : 0;
-      const ng = cur.g + STEP_LEN * prim.costMul + switchPenalty;
+      const ng = cur.g + STEP_LEN * prim.costMul + switchPenalty + barrierPenalty;
       const trBin = hasTrailerSpec ? articulationBin(nTrailer, nt, maxArt) : -1;
       const key = stateKey(nx, ny, nt, gridW, nl, gridH, trBin);
       const prevG = gBest.get(key);
