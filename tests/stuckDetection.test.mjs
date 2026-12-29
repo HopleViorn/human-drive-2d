@@ -1,6 +1,7 @@
-import test from 'node:test';
+import test, { describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { SimulationWorld } from '../src/sim/world.js';
+import { ParallelSimulationWorld } from '../src/parallel/parallelWorld.js';
 import { Vehicle } from '../src/sim/vehicle.js';
 import { StuckVehicleMonitor } from '../src/sim/stuckMetrics.js';
 import { ROAD_CLASS } from '../src/core/presets.js';
@@ -128,40 +129,50 @@ test('Heavy vehicles descend diamond and cloverleaf off-ramps cleanly without st
   }
 });
 
-test('Multi-scenario mixed-fleet general stuck-detection gate', () => {
+describe('Multi-scenario mixed-fleet general stuck-detection gate', { concurrency: true }, () => {
   for (const cfg of [
     { id: 'hierarchical_city', n: 20, sec: 35 },
     { id: 'metropolis_ring', n: 40, sec: 40 },
   ]) {
-    const w = new SimulationWorld({
-      scenarioId: cfg.id,
-      agentCount: cfg.n,
-      pedestrianCount: 0,
-      presetId: 'balanced',
-      mixedFleetEnabled: true,
-      seed: 2026,
+    test(`mixed-fleet stuck-detection gate: ${cfg.id} (${cfg.n} cars, ${cfg.sec}s)`, async () => {
+      const w = await ParallelSimulationWorld.create({
+        scenarioId: cfg.id,
+        agentCount: cfg.n,
+        pedestrianCount: 0,
+        workerCount: 4,
+        useSharedBuffer: true,
+        presetId: 'balanced',
+        mixedFleetEnabled: true,
+        seed: 2026,
+        exportAllPlans: false,
+        exportInspectedOverlay: false,
+      });
+      try {
+        w.setTrafficLightsEnabled(true);
+        const mon = new StuckVehicleMonitor(w.scenario, w.costmap, { stuckThresholdSec: 10.0 });
+        const steps = cfg.sec * 60;
+        for (let i = 0; i < steps; i++) {
+          await w.step();
+          if (i % 12 === 11) mon.sample(w.getAllAgents(), 0.2, w.simTime);
+        }
+        const sum = mon.getSummary({ stuckThresholdSec: 10.0 });
+        console.log(`[StuckCheck ${cfg.id}]`, JSON.stringify({
+          stuck: sum.stuckVehicleCount,
+          recoveries: sum.recoveryCount,
+          hardStuck: sum.hardStuckCount,
+          activeEnd: sum.activeStuckAtEnd,
+          worstSec: Number(sum.worstStuckSec.toFixed(1)),
+          byType: sum.stuckByVehicleType,
+          byZone: sum.stuckByZone,
+          events: sum.stuckEvents.slice(0, 6),
+          recoveryEvents: sum.recoveryEvents,
+        }));
+        assert.equal(sum.stuckVehicleCount, 0, `${cfg.id}: stuck vehicles detected ${JSON.stringify(sum.stuckEvents)}`);
+        assert.equal(sum.activeStuckAtEnd, 0, `${cfg.id}: vehicles still stuck at end`);
+      } finally {
+        await w.destroy();
+      }
     });
-    w.setTrafficLightsEnabled(true);
-    const mon = w.createStuckMonitor({ stuckThresholdSec: 10.0 });
-    const steps = cfg.sec * 60;
-    for (let i = 0; i < steps; i++) {
-      w.step();
-      if (i % 12 === 11) mon.sample(w.getAllAgents(), 0.2, w.simTime);
-    }
-    const sum = mon.getSummary({ stuckThresholdSec: 10.0 });
-    console.log(`[StuckCheck ${cfg.id}]`, JSON.stringify({
-      stuck: sum.stuckVehicleCount,
-      recoveries: sum.recoveryCount,
-      hardStuck: sum.hardStuckCount,
-      activeEnd: sum.activeStuckAtEnd,
-      worstSec: Number(sum.worstStuckSec.toFixed(1)),
-      byType: sum.stuckByVehicleType,
-      byZone: sum.stuckByZone,
-      events: sum.stuckEvents.slice(0, 6),
-      recoveryEvents: sum.recoveryEvents,
-    }));
-    assert.equal(sum.stuckVehicleCount, 0, `${cfg.id}: stuck vehicles detected ${JSON.stringify(sum.stuckEvents)}`);
-    assert.equal(sum.activeStuckAtEnd, 0, `${cfg.id}: vehicles still stuck at end`);
   }
 });
 

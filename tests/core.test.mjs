@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
+import { heavyTestOptions } from './testConfig.mjs';
 import {
   obbIntersect, twoCircleMinDist, wrapAngle, createRng,
   getVehicleObbParts, vehicleObbIntersect, vehicleObbCircleIntersect,
@@ -438,7 +439,7 @@ test('metropolis_ring 8x6 directional junction: inner-lane right turn promptly e
   );
 });
 
-test('Signalized 8x6 directional junction discharges saturated 24-car queues efficiently without front-row green stalls', () => {
+test('Signalized 8x6 directional junction discharges saturated 24-car queues efficiently without front-row green stalls', heavyTestOptions(), () => {
   const scenario = createScenario('metropolis_ring');
   const { light, junction } = pickDirectionalRingJunction(scenario);
   const setups = buildRingQueueSetups(scenario, light, junction, 6);

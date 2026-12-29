@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SimulationWorld } from '../src/sim/world.js';
+import { ParallelSimulationWorld } from '../src/parallel/parallelWorld.js';
 import { LaneDisciplineMonitor } from '../src/sim/laneDisciplineMetrics.js';
 import { createScenario } from '../src/map/scenarios.js';
 import {
@@ -293,42 +294,50 @@ test('Heavy vehicles and semi-truck complete narrow-junction right turns without
   }
 });
 
-test('Urban network weaving and lane discipline gates (metropolis_ring)', () => {
+test('Urban network weaving and lane discipline gates (metropolis_ring)', async () => {
   for (const cfg of [
     { id: 'metropolis_ring', n: 40, sec: 35, maxWeaveRate: 1.2, maxWrongPct: 10.0, maxGore: 2 },
   ]) {
-    const w = new SimulationWorld({
+    const w = await ParallelSimulationWorld.create({
       scenarioId: cfg.id,
       agentCount: cfg.n,
       pedestrianCount: 0,
+      workerCount: 4,
+      useSharedBuffer: true,
       presetId: 'balanced',
       seed: 2026,
+      exportAllPlans: false,
+      exportInspectedOverlay: false,
     });
-    w.setTrafficLightsEnabled(true);
-    const mon = w.createLaneDisciplineMonitor();
-    const steps = cfg.sec * 60;
-    for (let i = 0; i < steps; i++) {
-      w.step();
-      if (i % 6 === 5) mon.sample(w.getAllAgents(), 0.1, w.simTime);
+    try {
+      w.setTrafficLightsEnabled(true);
+      const mon = new LaneDisciplineMonitor(w.scenario, w.costmap);
+      const steps = cfg.sec * 60;
+      for (let i = 0; i < steps; i++) {
+        await w.step();
+        if (i % 6 === 5) mon.sample(w.getAllAgents(), 0.1, w.simTime);
+      }
+      const sum = mon.getSummary();
+      console.log(`[LaneDiscipline ${cfg.id}]`, JSON.stringify({
+        changes: sum.totalLaneChanges,
+        weave: sum.weavingEvents,
+        severe: sum.severeWeavingEvents,
+        straddle: sum.straddleOscillations,
+        weavePerAgentMin: Number(sum.weavingPerAgentMin.toFixed(2)),
+        byReason: sum.weavingByReason,
+        details: mon.weavingDetails.slice(0, 12),
+        solidW: sum.solidWhiteCrossings,
+        solidY: sum.solidYellowCrossings,
+        gore: sum.goreZoneIntrusions,
+        wrongLn: `${sum.wrongTurnLaneEntries}/${sum.totalJunctionTurns} (${sum.wrongTurnLanePct.toFixed(1)}%)`,
+        penalty: sum.disciplinePenalty,
+      }));
+      assert.ok(sum.weavingPerAgentMin <= cfg.maxWeaveRate, `${cfg.id}: weavingPerAgentMin=${sum.weavingPerAgentMin.toFixed(2)} > ${cfg.maxWeaveRate}`);
+      assert.ok(sum.wrongTurnLanePct <= cfg.maxWrongPct, `${cfg.id}: wrongTurnLanePct=${sum.wrongTurnLanePct.toFixed(1)}% > ${cfg.maxWrongPct}%`);
+      assert.ok(sum.goreZoneIntrusions <= cfg.maxGore, `${cfg.id}: goreZoneIntrusions=${sum.goreZoneIntrusions} > ${cfg.maxGore}`);
+    } finally {
+      await w.destroy();
     }
-    const sum = mon.getSummary();
-    console.log(`[LaneDiscipline ${cfg.id}]`, JSON.stringify({
-      changes: sum.totalLaneChanges,
-      weave: sum.weavingEvents,
-      severe: sum.severeWeavingEvents,
-      straddle: sum.straddleOscillations,
-      weavePerAgentMin: Number(sum.weavingPerAgentMin.toFixed(2)),
-      byReason: sum.weavingByReason,
-      details: mon.weavingDetails.slice(0, 12),
-      solidW: sum.solidWhiteCrossings,
-      solidY: sum.solidYellowCrossings,
-      gore: sum.goreZoneIntrusions,
-      wrongLn: `${sum.wrongTurnLaneEntries}/${sum.totalJunctionTurns} (${sum.wrongTurnLanePct.toFixed(1)}%)`,
-      penalty: sum.disciplinePenalty,
-    }));
-    assert.ok(sum.weavingPerAgentMin <= cfg.maxWeaveRate, `${cfg.id}: weavingPerAgentMin=${sum.weavingPerAgentMin.toFixed(2)} > ${cfg.maxWeaveRate}`);
-    assert.ok(sum.wrongTurnLanePct <= cfg.maxWrongPct, `${cfg.id}: wrongTurnLanePct=${sum.wrongTurnLanePct.toFixed(1)}% > ${cfg.maxWrongPct}%`);
-    assert.ok(sum.goreZoneIntrusions <= cfg.maxGore, `${cfg.id}: goreZoneIntrusions=${sum.goreZoneIntrusions} > ${cfg.maxGore}`);
   }
 });
 

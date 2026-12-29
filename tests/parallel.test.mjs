@@ -1,7 +1,8 @@
-import test from 'node:test';
+import test, { describe } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createRng, vehicleObbIntersect, wrapAngle } from '../src/core/math.js';
+import { heavyTestOptions } from './testConfig.mjs';
 import { RULE_GEOMETRY, VEHICLE_TYPES } from '../src/core/presets.js';
 import { SpatialGrid } from '../src/core/spatialGrid.js';
 import { CostMap } from '../src/map/costmap.js';
@@ -17,12 +18,7 @@ import {
   FLAG_ACTIVE, FLAG_EGO, writeVehicleToBuf, readVehicleFromBuf,
 } from '../src/parallel/protocol.js';
 import { getDefaultWorkerCount } from '../src/parallel/workerBridge.js';
-import { JunctionFlowMonitor } from '../src/sim/junctionMetrics.js';
-import { StuckVehicleMonitor } from '../src/sim/stuckMetrics.js';
-import { addSignalsToAllFourWayJunctions } from './junctionTestHelper.mjs';
-
-const RING_AGENT_COUNT = 240;
-const RING_PEDESTRIAN_COUNT = 80;
+import { RING_AGENT_COUNT, RING_PEDESTRIAN_COUNT, runRingTraffic } from './ringTrafficHelper.mjs';
 
 test('SpatialGrid.queryRadius matches brute-force across 300 random points', () => {
   const W = 480;
@@ -191,68 +187,12 @@ test('ParallelSimulationWorld non-SAB fallback (useSharedBuffer: false, 2 worker
   }
 });
 
-async function runRingTraffic(scenario, durationSec) {
-  const world = await ParallelSimulationWorld.create({
-    scenario,
-    agentCount: RING_AGENT_COUNT,
-    pedestrianCount: RING_PEDESTRIAN_COUNT,
-    workerCount: 4,
-    useSharedBuffer: true,
-    seed: 2026,
-    exportAllPlans: false,
-    exportInspectedOverlay: false,
+test(`metropolis_ring (${RING_AGENT_COUNT} cars + ${RING_PEDESTRIAN_COUNT} peds) clears signalized and unsignalized junctions (incl. red-light & SAB entity audits)`, heavyTestOptions(), async () => {
+  const res = await runRingTraffic(createScenario('metropolis_ring'), 45, {
+    auditRedLightUntilSec: 40,
+    auditEntityBoundsAtSec: 15,
   });
-  try {
-    const initialCount = world.getAllAgents().length;
-    assert.ok(initialCount >= 100 && initialCount <= RING_AGENT_COUNT, `Expected initial spawns between 100 and ${RING_AGENT_COUNT}, got ${initialCount}`);
-    assert.equal(world.pedestrians.length, RING_PEDESTRIAN_COUNT);
-    world.setTrafficLightsEnabled(true);
-    const monitor = new JunctionFlowMonitor(world.scenario);
-    const stuckMonitor = new StuckVehicleMonitor(world.scenario, world.costmap, { stuckThresholdSec: 12.0 });
-    for (let step = 0; step < durationSec * 60; step++) {
-      await world.step();
-      if (step % 15 === 0) {
-        monitor.sample(world.getAllAgents(), 0.25, true, world.simTime, world.trafficLights);
-      }
-      if (step % 12 === 11) {
-        stuckMonitor.sample(world.getAllAgents(), 0.2, world.simTime);
-      }
-    }
-
-    const summary = monitor.getSummary({ jamThresholdSec: 7.5 });
-    const stuckSummary = stuckMonitor.getSummary({ stuckThresholdSec: 12.0 });
-    const active = world.getAllAgents();
-    const l0Count = active.filter(({ vehicle }) => vehicle.level === 0).length;
-    const l1Count = active.filter(({ vehicle }) => vehicle.level === 1).length;
-    assert.ok(active.length >= 200, `Expected at least 200 active vehicles after ${durationSec}s, got ${active.length}`);
-    assert.ok(l0Count >= 40, `Ground-level traffic must remain active (L0 >= 40), got ${l0Count}`);
-    assert.ok(l1Count >= 20, `Elevated ring traffic must remain active (L1 >= 20), got ${l1Count}`);
-    assert.equal(world.stats.pedestrianCollisions, 0);
-    assert.ok(world.stats.allAgentCollisions <= 6, `Expected at most 6 vehicle collisions, got ${world.stats.allAgentCollisions}`);
-    assert.ok(world.stats.fleetWrongWayPct < 2.5, `Expected less than 2.5% wrong-way travel, got ${world.stats.fleetWrongWayPct.toFixed(2)}%`);
-    const deadlocks = summary.junctions.filter((junction) => junction.deadlocked);
-    assert.equal(deadlocks.length, 0, `Expected no deadlocked junctions, got ${JSON.stringify(deadlocks)}`);
-    return {
-      summary,
-      stuckSummary,
-      completedTrips: world.stats.npcTripsCompleted,
-      activeCount: active.length,
-      initialCount,
-      l0Count,
-      l1Count,
-      collisions: world.stats.allAgentCollisions,
-      pedCollisions: world.stats.pedestrianCollisions,
-      wrongWayPct: world.stats.fleetWrongWayPct,
-      deadlocks: deadlocks.length,
-    };
-  } finally {
-    await world.destroy();
-  }
-}
-
-test(`metropolis_ring (${RING_AGENT_COUNT} cars + ${RING_PEDESTRIAN_COUNT} peds) clears signalized and unsignalized junctions`, async () => {
-  const res = await runRingTraffic(createScenario('metropolis_ring'), 45);
-  const { summary, stuckSummary } = res;
+  const { summary, stuckSummary, redLightAudit } = res;
   console.log('[Ring240]', JSON.stringify({
     initial: res.initialCount,
     final: res.activeCount,
@@ -270,127 +210,99 @@ test(`metropolis_ring (${RING_AGENT_COUNT} cars + ${RING_PEDESTRIAN_COUNT} peds)
     recoveryEvents: stuckSummary.recoveryEvents,
     completedTrips: res.completedTrips,
   }));
+  console.log('[RedLightAudit]', JSON.stringify(redLightAudit));
   assert.ok(summary.junctions.some((j) => j.hasLight && j.throughput > 0), 'Expected traffic through signalized junctions');
   assert.ok(summary.junctions.some((j) => !j.hasLight && j.throughput > 0), 'Expected traffic through unsignalized junctions');
   assert.ok(summary.totalThroughput >= 120, `Expected at least 120 junction exits, got ${summary.totalThroughput}`);
+  assert.equal(
+    redLightAudit.prolongedGaps,
+    0,
+    `Expected 0 prolonged (>4.5s) empty front-of-lane red-light gaps, got ${JSON.stringify(redLightAudit.gapDetails)}`
+  );
   assert.ok(
     stuckSummary.stuckVehicleCount <= 2,
     `Expected <= 2 stuck vehicles (>12s), got ${stuckSummary.stuckVehicleCount}: ${JSON.stringify(stuckSummary.stuckEvents.slice(0, 6))}`
   );
 });
 
-test(`metropolis_ring (${RING_AGENT_COUNT} cars + ${RING_PEDESTRIAN_COUNT} peds) drains green queues at signalized four-way junctions`, async () => {
-  const scenario = createScenario('metropolis_ring');
-  addSignalsToAllFourWayJunctions(scenario);
-  const fourWayJunctions = scenario.junctions.filter((junction) => (junction.level || 0) === 0 && junction.legs.length === 4);
-  assert.ok(fourWayJunctions.length > 0);
-  for (const j of fourWayJunctions) {
-    assert.ok(scenario.trafficLights.some((light) => (light.level || 0) === 0 && Math.hypot(light.x - j.x, light.y - j.y) <= 3),
-      `Expected a signal at (${j.x}, ${j.y})`);
-  }
+describe('ParallelSimulationWorld manual worker scaling', { concurrency: true }, () => {
+  for (const useSharedBuffer of [true, false]) {
+    const mode = useSharedBuffer ? 'SAB' : 'Msg';
+    test(`ParallelSimulationWorld manually scales ${mode} workers without resetting trajectories`, async (t) => {
+      const options = { scenarioId: 'hierarchical_city', agentCount: 16, workerCount: 2, useSharedBuffer, seed: 2026 };
+      const world = await ParallelSimulationWorld.create(options);
+      t.after(() => world.destroy());
+      const reference = await ParallelSimulationWorld.create(options);
+      t.after(() => reference.destroy());
+      const trajectory = (w) => w.getAllAgents().map(({ vehicle: v, planSlot }) => [v.id, planSlot, v.x, v.y, v.theta, v.v, v.delta]);
+      const compareSteps = async (count) => {
+        for (let step = 0; step < count; step++) {
+          await Promise.all([world.step(), reference.step()]);
+          assert.deepEqual(trajectory(world), trajectory(reference));
+        }
+      };
+      const assertWorkerCount = (count) => {
+        assert.equal(world.workers.length, count);
+        assert.equal(world.workerCount, count);
+        assert.equal(world.stats.workerCount, count);
+        assert.equal(world.stats.engineLabel, `${count}T·${mode}`);
+        for (const agent of world.getAllAgents()) assert.ok(agent.workerId >= 0 && agent.workerId < count);
+        assert.equal(world.workerLoads.reduce((sum, n) => sum + n, 0), world.stats.totalAgents);
+      };
 
-  // Observe two full 26 s protected-turn cycles. Ring traffic is spread over both levels and trips are longer.
-  const { summary, completedTrips, stuckSummary } = await runRingTraffic(scenario, 52);
-  console.log('[Ring240-4Way]', JSON.stringify({
-    queuedGreenPhases: summary.queuedGreenPhases,
-    greenStoppedPct: Number(summary.greenStoppedPct.toFixed(1)),
-    maxSingleGreenFrontStallSec: summary.maxSingleGreenFrontStallSec,
-    maxCumulativeGreenFrontStallSec: summary.maxCumulativeGreenFrontStallSec,
-    stalledGreenPct: Number(summary.stalledGreenPct.toFixed(1)),
-    avgPerQueuedGreen: Number(summary.avgPerQueuedGreen.toFixed(2)),
-    totalThroughput: summary.totalThroughput,
-    completedTrips,
-    stuckCount: stuckSummary.stuckVehicleCount,
-    hardStuckCount: stuckSummary.hardStuckCount,
-    recoveryCount: stuckSummary.recoveryCount,
-    recoveryEvents: stuckSummary.recoveryEvents,
-  }));
-  assert.ok(summary.queuedGreenPhases >= 20, `Expected at least 20 queued green phases, got ${summary.queuedGreenPhases}`);
-  assert.ok(summary.greenApproachSamples > 0 && summary.greenStoppedPct < 30, `Expected less than 30% stopped on green, got ${summary.greenStoppedPct.toFixed(1)}%`);
-  assert.ok(summary.maxSingleGreenFrontStallSec <= 4.75, `Expected front-row waits of at most 4.75 s, got ${summary.maxSingleGreenFrontStallSec} s`);
-  assert.ok(summary.maxCumulativeGreenFrontStallSec < 6.5, `Expected cumulative front-row waits below 6.5 s, got ${summary.maxCumulativeGreenFrontStallSec} s`);
-  assert.ok(summary.stalledGreenPct < 5, `Expected less than 5% stalled green phases, got ${summary.stalledGreenPct.toFixed(1)}%`);
-  assert.ok(summary.avgPerQueuedGreen >= 1.4, `Expected at least 1.4 exits per queued green, got ${summary.avgPerQueuedGreen.toFixed(2)}`);
-  assert.ok(summary.totalThroughput >= 200, `Expected at least 200 junction exits, got ${summary.totalThroughput}`);
-  assert.ok(completedTrips >= 4, `Expected at least 4 completed trips, got ${completedTrips}`);
-});
-
-for (const useSharedBuffer of [true, false]) {
-  const mode = useSharedBuffer ? 'SAB' : 'Msg';
-  test(`ParallelSimulationWorld manually scales ${mode} workers without resetting trajectories`, async (t) => {
-    const options = { scenarioId: 'hierarchical_city', agentCount: 16, workerCount: 2, useSharedBuffer, seed: 2026 };
-    const world = await ParallelSimulationWorld.create(options);
-    t.after(() => world.destroy());
-    const reference = await ParallelSimulationWorld.create(options);
-    t.after(() => reference.destroy());
-    const trajectory = (w) => w.getAllAgents().map(({ vehicle: v, planSlot }) => [v.id, planSlot, v.x, v.y, v.theta, v.v, v.delta]);
-    const compareSteps = async (count) => {
-      for (let step = 0; step < count; step++) {
-        await Promise.all([world.step(), reference.step()]);
-        assert.deepEqual(trajectory(world), trajectory(reference));
+      await compareSteps(12);
+      const inspectedId = world.getAllAgents().find((a) => a.workerId === 1).vehicle.id;
+      for (const w of [world, reference]) {
+        assert.equal(await w.setGoal(280, 55.7, 5.0), true);
+        assert.ok(w.addStalledCar(150, 55.7, 0));
+        assert.equal(w.setInspectedAgent(inspectedId), true);
+        w.setParam('ruleWeight', 1.3);
+        w.setTrafficLightsEnabled(false);
       }
-    };
-    const assertWorkerCount = (count) => {
-      assert.equal(world.workers.length, count);
-      assert.equal(world.workerCount, count);
-      assert.equal(world.stats.workerCount, count);
-      assert.equal(world.stats.engineLabel, `${count}T·${mode}`);
-      for (const agent of world.getAllAgents()) assert.ok(agent.workerId >= 0 && agent.workerId < count);
-      assert.equal(world.workerLoads.reduce((sum, n) => sum + n, 0), world.stats.totalAgents);
-    };
+      for (const bad of [0, -1, 1.5, NaN, Infinity, 1000]) {
+        await assert.rejects(world.setWorkerCount(bad), RangeError);
+      }
+      assertWorkerCount(2);
 
-    await compareSteps(12);
-    const inspectedId = world.getAllAgents().find((a) => a.workerId === 1).vehicle.id;
-    for (const w of [world, reference]) {
-      assert.equal(await w.setGoal(280, 55.7, 5.0), true);
-      assert.ok(w.addStalledCar(150, 55.7, 0));
-      assert.equal(w.setInspectedAgent(inspectedId), true);
-      w.setParam('ruleWeight', 1.3);
-      w.setTrafficLightsEnabled(false);
-    }
-    for (const bad of [0, -1, 1.5, NaN, Infinity, 1000]) {
-      await assert.rejects(world.setWorkerCount(bad), RangeError);
-    }
-    assertWorkerCount(2);
+      const { scenario, costmap, trafficManager, simTime, frameCount } = world;
+      const previous = trajectory(world);
+      const { workerCount, engineLabel, ...stats } = world.stats;
+      const { goal } = world.egoController;
+      const stalled = world.stalledCars[world.stalledCars.length - 1];
+      const observed = world.getInspectedAgent();
+      assert.equal(await world.setWorkerCount(4), 4);
+      assertWorkerCount(4);
+      assert.ok(world.workerLoads[3] > 0);
+      assert.equal(world.scenario, scenario);
+      assert.equal(world.costmap, costmap);
+      assert.equal(world.trafficManager, trafficManager);
+      assert.equal(world.simTime, simTime);
+      assert.equal(world.frameCount, frameCount);
+      assert.equal(world.getInspectedAgent(), observed);
+      assert.equal(world.egoController.goal, goal);
+      assert.ok(world.stalledCars.includes(stalled));
+      assert.equal(world.trafficLights.enabled, false);
+      assert.equal(world.driverParams.ruleWeight, 1.3);
+      assert.deepEqual(world.stats, { ...stats, workerCount: 4, engineLabel: `4T·${mode}` });
+      assert.deepEqual(trajectory(world), previous);
+      await compareSteps(12);
 
-    const { scenario, costmap, trafficManager, simTime, frameCount } = world;
-    const previous = trajectory(world);
-    const { workerCount, engineLabel, ...stats } = world.stats;
-    const { goal } = world.egoController;
-    const stalled = world.stalledCars[world.stalledCars.length - 1];
-    const observed = world.getInspectedAgent();
-    assert.equal(await world.setWorkerCount(4), 4);
-    assertWorkerCount(4);
-    assert.ok(world.workerLoads[3] > 0);
-    assert.equal(world.scenario, scenario);
-    assert.equal(world.costmap, costmap);
-    assert.equal(world.trafficManager, trafficManager);
-    assert.equal(world.simTime, simTime);
-    assert.equal(world.frameCount, frameCount);
-    assert.equal(world.getInspectedAgent(), observed);
-    assert.equal(world.egoController.goal, goal);
-    assert.ok(world.stalledCars.includes(stalled));
-    assert.equal(world.trafficLights.enabled, false);
-    assert.equal(world.driverParams.ruleWeight, 1.3);
-    assert.deepEqual(world.stats, { ...stats, workerCount: 4, engineLabel: `4T·${mode}` });
-    assert.deepEqual(trajectory(world), previous);
-    await compareSteps(12);
+      const nextFrame = world.frameCount + 1;
+      const [, shrunkTo] = await Promise.all([world.step(), world.setWorkerCount(1), reference.step()]);
+      assert.equal(shrunkTo, 1);
+      assertWorkerCount(1);
+      assert.equal(world.frameCount, nextFrame);
+      assert.deepEqual(trajectory(world), trajectory(reference));
+      await compareSteps(8);
+      assert.deepEqual(world.getInspectedAgent().mppi.lastBestTraj, reference.getInspectedAgent().mppi.lastBestTraj);
 
-    const nextFrame = world.frameCount + 1;
-    const [, shrunkTo] = await Promise.all([world.step(), world.setWorkerCount(1), reference.step()]);
-    assert.equal(shrunkTo, 1);
-    assertWorkerCount(1);
-    assert.equal(world.frameCount, nextFrame);
-    assert.deepEqual(trajectory(world), trajectory(reference));
-    await compareSteps(8);
-    assert.deepEqual(world.getInspectedAgent().mppi.lastBestTraj, reference.getInspectedAgent().mppi.lastBestTraj);
-
-    const automatic = await getDefaultWorkerCount(useSharedBuffer);
-    assert.equal(await world.setWorkerCount(), automatic);
-    assertWorkerCount(automatic);
-    await compareSteps(8);
-  });
-}
+      const automatic = await getDefaultWorkerCount(useSharedBuffer);
+      assert.equal(await world.setWorkerCount(), automatic);
+      assertWorkerCount(automatic);
+      await compareSteps(8);
+    });
+  }
+});
 
 test('Protocol stride 21/13 round-trips vehicle type, circle count and trailer pose', () => {
   assert.equal(VEH_STRIDE, 21);

@@ -1,7 +1,8 @@
-import test from 'node:test';
+import test, { describe } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { DRIVER_PRESETS, ROAD_CLASS } from '../src/core/presets.js';
+import { heavyTestOptions } from './testConfig.mjs';
 import { createScenario } from '../src/map/scenarios.js';
 import { CostMap } from '../src/map/costmap.js';
 import { FlowField, buildFlowField, getCachedFlowField } from '../src/map/flowfield.js';
@@ -362,84 +363,94 @@ test('Ramp merge yield: ramp vehicle slows for approaching fast expressway car',
   assert.ok(world.ego.x > 330, `Expected ramp car to merge and continue east, ended at x=${world.ego.x.toFixed(1)}`);
 });
 
-test('hierarchical_city (30 cars + 24 peds) runs 30s deadlock-free with 0 ped collisions', () => {
-  const world = new SimulationWorld({
-    scenarioId: 'hierarchical_city',
-    agentCount: 30,
-    pedestrianCount: 24,
-    presetId: 'balanced',
-    seed: 2026,
-  });
-  world.setTrafficLightsEnabled(true);
-  const monitor = new JunctionFlowMonitor(world.scenario, { lightsEnabled: true });
-  for (let step = 0; step < 30 * 60; step++) {
-    world.step();
-    if (step % 15 === 0) {
-      monitor.sample(world.getAllAgents(), 0.25, true, world.simTime, world.trafficLights);
+describe('Multi-level network parallel stress tests', { concurrency: true }, () => {
+  test('hierarchical_city (30 cars + 24 peds) runs 30s deadlock-free with 0 ped collisions', async () => {
+    const world = await ParallelSimulationWorld.create({
+      scenarioId: 'hierarchical_city',
+      agentCount: 30,
+      pedestrianCount: 24,
+      workerCount: 4,
+      useSharedBuffer: true,
+      presetId: 'balanced',
+      seed: 2026,
+      exportAllPlans: false,
+      exportInspectedOverlay: false,
+    });
+    try {
+      world.setTrafficLightsEnabled(true);
+      const monitor = new JunctionFlowMonitor(world.scenario, { lightsEnabled: true });
+      for (let step = 0; step < 30 * 60; step++) {
+        await world.step();
+        if (step % 15 === 0) {
+          monitor.sample(world.getAllAgents(), 0.25, true, world.simTime, world.trafficLights);
+        }
+      }
+      const summary = monitor.getSummary({ jamThresholdSec: 8.0 });
+      assert.equal(world.stats.pedestrianCollisions, 0, `Expected 0 ped collisions, got ${world.stats.pedestrianCollisions}`);
+      assert.equal(summary.deadlockedCount, 0, `Expected 0 deadlocks, got ${summary.deadlockedCount}: ${JSON.stringify(summary.junctions.filter((j) => j.deadlocked))}`);
+      assert.ok(world.stats.fleetWrongWayPct < 3.0, `Expected wrong-way < 3%, got ${world.stats.fleetWrongWayPct.toFixed(2)}%`);
+      assert.ok(world.stats.npcTripsCompleted >= 2, `Expected >=2 completed trips, got ${world.stats.npcTripsCompleted}`);
+    } finally {
+      await world.destroy();
     }
-  }
-  const summary = monitor.getSummary({ jamThresholdSec: 8.0 });
-  assert.equal(world.stats.pedestrianCollisions, 0, `Expected 0 ped collisions, got ${world.stats.pedestrianCollisions}`);
-  assert.equal(summary.deadlockedCount, 0, `Expected 0 deadlocks, got ${summary.deadlockedCount}: ${JSON.stringify(summary.junctions.filter((j) => j.deadlocked))}`);
-  assert.ok(world.stats.fleetWrongWayPct < 3.0, `Expected wrong-way < 3%, got ${world.stats.fleetWrongWayPct.toFixed(2)}%`);
-  assert.ok(world.stats.npcTripsCompleted >= 2, `Expected >=2 completed trips, got ${world.stats.npcTripsCompleted}`);
-});
-
-test('cloverleaf_interchange (28 cars, 4 workers SAB) runs 30s smoothly', async () => {
-  const world = await ParallelSimulationWorld.create({
-    scenarioId: 'cloverleaf_interchange',
-    agentCount: 28,
-    workerCount: 4,
-    useSharedBuffer: true,
-    seed: 2026,
-    exportAllPlans: false,
-    exportInspectedOverlay: false,
   });
-  try {
-    for (let step = 0; step < 30 * 60; step++) {
-      await world.step();
+
+  test('cloverleaf_interchange (28 cars, 4 workers SAB) runs 30s smoothly', async () => {
+    const world = await ParallelSimulationWorld.create({
+      scenarioId: 'cloverleaf_interchange',
+      agentCount: 28,
+      workerCount: 4,
+      useSharedBuffer: true,
+      seed: 2026,
+      exportAllPlans: false,
+      exportInspectedOverlay: false,
+    });
+    try {
+      for (let step = 0; step < 30 * 60; step++) {
+        await world.step();
+      }
+      assert.ok(world.stats.npcTripsCompleted >= 6, `Expected >=6 trips completed in cloverleaf, got ${world.stats.npcTripsCompleted}`);
+      assert.ok(world.stats.allAgentCollisions <= 2, `Expected <=2 collisions in cloverleaf, got ${world.stats.allAgentCollisions}`);
+      assert.ok(world.stats.fleetWrongWayPct < 3.0, `Expected wrong-way < 3%, got ${world.stats.fleetWrongWayPct.toFixed(2)}%`);
+    } finally {
+      await world.destroy();
     }
-    assert.ok(world.stats.npcTripsCompleted >= 6, `Expected >=6 trips completed in cloverleaf, got ${world.stats.npcTripsCompleted}`);
-    assert.ok(world.stats.allAgentCollisions <= 2, `Expected <=2 collisions in cloverleaf, got ${world.stats.allAgentCollisions}`);
-    assert.ok(world.stats.fleetWrongWayPct < 3.0, `Expected wrong-way < 3%, got ${world.stats.fleetWrongWayPct.toFixed(2)}%`);
-  } finally {
-    await world.destroy();
-  }
-});
-
-test('ParallelSimulationWorld dynamic worker scaling (2 -> 4 -> 1) stays bit-exact on hierarchical_city', async (t) => {
-  const opts = {
-    scenarioId: 'hierarchical_city',
-    agentCount: 20,
-    pedestrianCount: 16,
-    workerCount: 2,
-    useSharedBuffer: true,
-    seed: 2026,
-  };
-  const world = await ParallelSimulationWorld.create(opts);
-  t.after(() => world.destroy());
-  const ref = await ParallelSimulationWorld.create(opts);
-  t.after(() => ref.destroy());
-
-  const snap = (w) => ({
-    cars: w.getAllAgents().map(({ vehicle: v }) => [v.id, v.x, v.y, v.z, v.level, v.theta, v.v, v.delta]),
-    peds: w.pedestrians.map((p) => [p.id, p.x, p.y, p.vx, p.vy, p.state]),
   });
 
-  for (let i = 0; i < 20; i++) {
-    await Promise.all([world.step(), ref.step()]);
-    assert.deepEqual(snap(world), snap(ref));
-  }
-  await world.setWorkerCount(4);
-  for (let i = 0; i < 20; i++) {
-    await Promise.all([world.step(), ref.step()]);
-    assert.deepEqual(snap(world), snap(ref));
-  }
-  await world.setWorkerCount(1);
-  for (let i = 0; i < 20; i++) {
-    await Promise.all([world.step(), ref.step()]);
-    assert.deepEqual(snap(world), snap(ref));
-  }
+  test('ParallelSimulationWorld dynamic worker scaling (2 -> 4 -> 1) stays bit-exact on hierarchical_city', async (t) => {
+    const opts = {
+      scenarioId: 'hierarchical_city',
+      agentCount: 20,
+      pedestrianCount: 16,
+      workerCount: 2,
+      useSharedBuffer: true,
+      seed: 2026,
+    };
+    const world = await ParallelSimulationWorld.create(opts);
+    t.after(() => world.destroy());
+    const ref = await ParallelSimulationWorld.create(opts);
+    t.after(() => ref.destroy());
+
+    const snap = (w) => ({
+      cars: w.getAllAgents().map(({ vehicle: v }) => [v.id, v.x, v.y, v.z, v.level, v.theta, v.v, v.delta]),
+      peds: w.pedestrians.map((p) => [p.id, p.x, p.y, p.vx, p.vy, p.state]),
+    });
+
+    for (let i = 0; i < 20; i++) {
+      await Promise.all([world.step(), ref.step()]);
+      assert.deepEqual(snap(world), snap(ref));
+    }
+    await world.setWorkerCount(4);
+    for (let i = 0; i < 20; i++) {
+      await Promise.all([world.step(), ref.step()]);
+      assert.deepEqual(snap(world), snap(ref));
+    }
+    await world.setWorkerCount(1);
+    for (let i = 0; i < 20; i++) {
+      await Promise.all([world.step(), ref.step()]);
+      assert.deepEqual(snap(world), snap(ref));
+    }
+  });
 });
 
 test('metropolis_ring topology, 6/8-lane CostMap, gore transitions, reachability, and pedestrian invariants', () => {
@@ -628,7 +639,7 @@ test('metropolis_ring: Ego climbs South Diamond onto L1 Ring, curves SE viaduct,
   assert.equal(world.stats.goalReached, true, `Expected Ego to reach L1 East Ring goal, ended at (${world.ego.x.toFixed(1)},${world.ego.y.toFixed(1)},L${world.ego.level})`);
 });
 
-test('metropolis_ring (80 cars + 50 peds, 4 workers SAB) circulates 60s across L0 and L1 smoothly', async () => {
+test('metropolis_ring (80 cars + 50 peds, 4 workers SAB) circulates 60s across L0 and L1 smoothly', heavyTestOptions(), async () => {
   const world = await ParallelSimulationWorld.create({
     scenarioId: 'metropolis_ring',
     agentCount: 80,

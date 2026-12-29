@@ -1,7 +1,8 @@
-import test from 'node:test';
+import test, { describe } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { DRIVER_PRESETS } from '../src/core/presets.js';
+import { heavyTestOptions } from './testConfig.mjs';
 import { createScenario } from '../src/map/scenarios.js';
 import { CostMap } from '../src/map/costmap.js';
 import { Vehicle } from '../src/sim/vehicle.js';
@@ -430,73 +431,77 @@ test('Vehicle yields smoothly at crosswalk for crossing pedestrian without swerv
   }
 });
 
-for (const useSharedBuffer of [true, false]) {
-  const mode = useSharedBuffer ? 'SAB' : 'Msg';
-  test(`metropolis_ring (240 cars + 80 peds, 4 workers ${mode}) reaches requested scale and stays valid, finite, and deadlock-free`, async () => {
-    const world = await ParallelSimulationWorld.create({
-      scenarioId: 'metropolis_ring',
-      agentCount: 240,
-      pedestrianCount: 80,
-      workerCount: 4,
-      useSharedBuffer,
-      seed: 2026,
-      exportAllPlans: false,
-      exportInspectedOverlay: false,
-    });
-    try {
-      world.setTrafficLightsEnabled(true);
-      const initialCount = world.getAllAgents().length;
-      assert.ok(initialCount >= 100 && initialCount <= 240, `Expected 100..240 spawned agents (${mode}), got ${initialCount}`);
-      assert.equal(world.pedestrians.length, 80, `Expected 80 spawned pedestrians (${mode}), got ${world.pedestrians.length}`);
-      assert.equal(world.stats.totalAgents, initialCount, `Expected stats.totalAgents === initialCount (${mode})`);
-      assert.equal(world.stats.totalPedestrians, 80, `Expected stats.totalPedestrians === 80 (${mode})`);
+// Note: the SAB 240-car + 80-ped bounds/pedestrian audit runs inside tests/parallel.test.mjs's
+// identical 45s metropolis_ring (seed=2026, 4 workers SAB) run; keep the non-SAB (Msg) transport test here.
+describe('metropolis_ring 240-car pedestrian stress tests', { concurrency: true }, () => {
+  for (const useSharedBuffer of [false]) {
+    const mode = useSharedBuffer ? 'SAB' : 'Msg';
+    test(`metropolis_ring (240 cars + 80 peds, 4 workers ${mode}) reaches requested scale and stays valid, finite, and deadlock-free`, heavyTestOptions(), async () => {
+      const world = await ParallelSimulationWorld.create({
+        scenarioId: 'metropolis_ring',
+        agentCount: 240,
+        pedestrianCount: 80,
+        workerCount: 4,
+        useSharedBuffer,
+        seed: 2026,
+        exportAllPlans: false,
+        exportInspectedOverlay: false,
+      });
+      try {
+        world.setTrafficLightsEnabled(true);
+        const initialCount = world.getAllAgents().length;
+        assert.ok(initialCount >= 100 && initialCount <= 240, `Expected 100..240 spawned agents (${mode}), got ${initialCount}`);
+        assert.equal(world.pedestrians.length, 80, `Expected 80 spawned pedestrians (${mode}), got ${world.pedestrians.length}`);
+        assert.equal(world.stats.totalAgents, initialCount, `Expected stats.totalAgents === initialCount (${mode})`);
+        assert.equal(world.stats.totalPedestrians, 80, `Expected stats.totalPedestrians === 80 (${mode})`);
 
-      const monitor = new JunctionFlowMonitor(world.scenario, { lightsEnabled: true });
-      for (let step = 0; step < 15 * 60; step++) {
-        await world.step();
-        if (step % 15 === 0) {
-          monitor.sample(world.getAllAgents(), 0.25, true, world.simTime, world.trafficLights);
+        const monitor = new JunctionFlowMonitor(world.scenario, { lightsEnabled: true });
+        for (let step = 0; step < 15 * 60; step++) {
+          await world.step();
+          if (step % 15 === 0) {
+            monitor.sample(world.getAllAgents(), 0.25, true, world.simTime, world.trafficLights);
+          }
         }
+        const { worldWidth, worldHeight, numLevels, crosswalks } = world.scenario;
+        const agents = world.getAllAgents();
+        assert.ok(agents.length >= 180 && agents.length <= 240, `Expected 180..240 agents after simulation (${mode}), got ${agents.length}`);
+        for (const a of agents) {
+          const v = a.vehicle;
+          assert.ok(
+            Number.isFinite(v.x) && Number.isFinite(v.y) && Number.isFinite(v.theta) &&
+              Number.isFinite(v.v) && Number.isFinite(v.delta) && Number.isFinite(v.level),
+            `Invalid vehicle state for ${v.id} (${mode})`
+          );
+          assert.ok(
+            v.level >= 0 && v.level < Math.max(1, numLevels) &&
+              v.x >= 0 && v.x <= worldWidth && v.y >= 0 && v.y <= worldHeight,
+            `Out-of-range vehicle state for ${v.id} (${mode}): level=${v.level}, x=${v.x}, y=${v.y}`
+          );
+        }
+        const pedestrians = world.pedestrians;
+        assert.equal(pedestrians.length, 80, `Expected 80 pedestrians after simulation (${mode})`);
+        const validPedStates = [PED_STATE_SIDEWALK, PED_STATE_WAIT, PED_STATE_CROSSING];
+        for (const p of pedestrians) {
+          assert.ok(
+            Number.isFinite(p.x) && Number.isFinite(p.y) && Number.isFinite(p.vx) && Number.isFinite(p.vy),
+            `Invalid pedestrian state for ${p.id} (${mode})`
+          );
+          assert.ok(
+            validPedStates.includes(p.state) &&
+              p.activeCrosswalkId >= -1 && p.activeCrosswalkId < crosswalks.length &&
+              p.x >= 0 && p.x <= worldWidth && p.y >= 0 && p.y <= worldHeight,
+            `Out-of-range pedestrian state for ${p.id} (${mode}): state=${p.state}, cw=${p.activeCrosswalkId}, x=${p.x}, y=${p.y}`
+          );
+        }
+        const summary = monitor.getSummary({ jamThresholdSec: 7.5 });
+        assert.equal(world.stats.pedestrianCollisions, 0, `Expected 0 pedestrian collisions (${mode}), got ${world.stats.pedestrianCollisions}`);
+        assert.equal(summary.deadlockedCount, 0, `Expected 0 deadlocked junctions (${mode}), got ${summary.deadlockedCount}`);
+      } finally {
+        await world.destroy();
       }
-      const { worldWidth, worldHeight, numLevels, crosswalks } = world.scenario;
-      const agents = world.getAllAgents();
-      assert.ok(agents.length >= 180 && agents.length <= 240, `Expected 180..240 agents after simulation (${mode}), got ${agents.length}`);
-      for (const a of agents) {
-        const v = a.vehicle;
-        assert.ok(
-          Number.isFinite(v.x) && Number.isFinite(v.y) && Number.isFinite(v.theta) &&
-            Number.isFinite(v.v) && Number.isFinite(v.delta) && Number.isFinite(v.level),
-          `Invalid vehicle state for ${v.id} (${mode})`
-        );
-        assert.ok(
-          v.level >= 0 && v.level < Math.max(1, numLevels) &&
-            v.x >= 0 && v.x <= worldWidth && v.y >= 0 && v.y <= worldHeight,
-          `Out-of-range vehicle state for ${v.id} (${mode}): level=${v.level}, x=${v.x}, y=${v.y}`
-        );
-      }
-      const pedestrians = world.pedestrians;
-      assert.equal(pedestrians.length, 80, `Expected 80 pedestrians after simulation (${mode})`);
-      const validPedStates = [PED_STATE_SIDEWALK, PED_STATE_WAIT, PED_STATE_CROSSING];
-      for (const p of pedestrians) {
-        assert.ok(
-          Number.isFinite(p.x) && Number.isFinite(p.y) && Number.isFinite(p.vx) && Number.isFinite(p.vy),
-          `Invalid pedestrian state for ${p.id} (${mode})`
-        );
-        assert.ok(
-          validPedStates.includes(p.state) &&
-            p.activeCrosswalkId >= -1 && p.activeCrosswalkId < crosswalks.length &&
-            p.x >= 0 && p.x <= worldWidth && p.y >= 0 && p.y <= worldHeight,
-          `Out-of-range pedestrian state for ${p.id} (${mode}): state=${p.state}, cw=${p.activeCrosswalkId}, x=${p.x}, y=${p.y}`
-        );
-      }
-      const summary = monitor.getSummary({ jamThresholdSec: 7.5 });
-      assert.equal(world.stats.pedestrianCollisions, 0, `Expected 0 pedestrian collisions (${mode}), got ${world.stats.pedestrianCollisions}`);
-      assert.equal(summary.deadlockedCount, 0, `Expected 0 deadlocked junctions (${mode}), got ${summary.deadlockedCount}`);
-    } finally {
-      await world.destroy();
-    }
-  });
-}
+    });
+  }
+});
 
 test('ParallelSimulationWorld dynamic worker scaling (2 -> 4 -> 1) stays bit-exact with active pedestrians', async (t) => {
   const opts = {
