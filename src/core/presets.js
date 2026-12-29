@@ -145,6 +145,26 @@ export function getRoadClassMeta(cls) {
   return ROAD_CLASS_META[cls] || null;
 }
 
+export const SVO_RANGE = Object.freeze({ min: -0.25, max: 1.0, default: 0.45 });
+
+export function getSvoMetrics(driverParamsOrSvo) {
+  const raw =
+    typeof driverParamsOrSvo === 'number'
+      ? driverParamsOrSvo
+      : driverParamsOrSvo?.svo;
+  const svo = Math.max(
+    SVO_RANGE.min,
+    Math.min(SVO_RANGE.max, Number.isFinite(raw) ? raw : SVO_RANGE.default)
+  );
+  const angleRad = svo * (Math.PI / 3);
+  const svoPos = Math.max(0, Math.sin(angleRad));
+  const egoScale = 1.0 + 0.25 * Math.max(0, -svo);
+  const gapScale = Math.max(0.68, Math.min(1.30, 1.0 + 0.45 * (svo - SVO_RANGE.default)));
+  const creepScale = Math.max(0.55, Math.min(1.65, 1.0 + 0.65 * svo));
+  const backoffScale = Math.max(0.60, Math.min(1.50, 1.0 + 0.50 * svo));
+  return { svo, angleRad, svoPos, egoScale, gapScale, creepScale, backoffScale };
+}
+
 export const DRIVER_PRESETS = Object.freeze({
   cautious: {
     id: 'cautious',
@@ -155,6 +175,7 @@ export const DRIVER_PRESETS = Object.freeze({
     safetyScale: 1.32,
     comfortWeight: 1.45,
     ruleWeight: 1.45,
+    svo: 0.75,
     phantomWeight: 1.35,
     patienceSec: 3.4,
     noiseLevel: 0.24,
@@ -169,6 +190,7 @@ export const DRIVER_PRESETS = Object.freeze({
     safetyScale: 1.12,
     comfortWeight: 1.0,
     ruleWeight: 1.15,
+    svo: 0.45,
     phantomWeight: 1.0,
     patienceSec: 2.2,
     noiseLevel: 0.14,
@@ -183,6 +205,7 @@ export const DRIVER_PRESETS = Object.freeze({
     safetyScale: 0.94,
     comfortWeight: 0.68,
     ruleWeight: 0.85,
+    svo: 0.05,
     phantomWeight: 0.65,
     patienceSec: 1.3,
     noiseLevel: 0.08,
@@ -196,6 +219,7 @@ export const SLIDER_META = [
   { key: 'safetyScale', label: '安全场缩放', unit: '×', min: 0.65, max: 1.6, step: 0.05 },
   { key: 'comfortWeight', label: '舒适度权重', unit: '×', min: 0.3, max: 2.2, step: 0.05 },
   { key: 'ruleWeight', label: '全城守法度', unit: '×', min: 0.15, max: 2.0, step: 0.05 },
+  { key: 'svo', label: '全城礼让度 SVO', unit: '', min: -0.25, max: 1.0, step: 0.05 },
   { key: 'phantomWeight', label: '盲区警惕度', unit: '×', min: 0.0, max: 2.0, step: 0.05 },
   { key: 'patienceSec', label: '耐心阈值', unit: 's', min: 0.6, max: 4.5, step: 0.1 },
   { key: 'noiseLevel', label: '感知噪声', unit: '', min: 0.0, max: 0.6, step: 0.02 },

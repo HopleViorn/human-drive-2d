@@ -4,7 +4,9 @@ import { isPointInJunctionBox } from '../map/junctionGuides.js';
 const PROGRESS_RESET_DIST = 2.0;
 const TELEPORT_DIST = 12.0;
 const PED_YIELD_GRACE_SEC = 12.0;
-const RED_QUEUE_SCAN_DIST = 9.5;
+const YIELD_WAIT_GRACE_SEC = 10.0;
+const YIELD_WAIT_MODES = new Set(['主路让行', '让速等待', '环岛让行', '转弯让直', '对向礼让', '礼让并线', '借道等待']);
+const RED_QUEUE_SCAN_DIST = 18.0;
 const RED_QUEUE_LAT_DIST = 2.4;
 
 export class StuckVehicleMonitor {
@@ -13,11 +15,17 @@ export class StuckVehicleMonitor {
     this.costmap = costmap || null;
     this.junctions = this.scenario.junctions || [];
     this.stuckThresholdSec = opts.stuckThresholdSec !== undefined ? opts.stuckThresholdSec : 8.0;
+    this.hardStuckThresholdSec =
+      opts.hardStuckThresholdSec !== undefined
+        ? opts.hardStuckThresholdSec
+        : Math.min(this.stuckThresholdSec, 6.0);
     this.isAgentHoldingAtGoal = typeof opts.isAgentHoldingAtGoal === 'function' ? opts.isAgentHoldingAtGoal : null;
 
     this._agents = new Map();
     this._eventsByAgent = new Map();
     this.stuckAgentIds = new Set();
+    this.recoveryEvents = [];
+    this.hardStuckEvents = [];
     this.elapsedSec = 0;
   }
 
@@ -51,7 +59,7 @@ export class StuckVehicleMonitor {
     const fy = Math.sin(v.theta);
     for (let i = 0; i < agents.length; i++) {
       const other = agents[i];
-      if (other === agent || !other.waitingAtRedLight) continue;
+      if (other === agent || (!other.waitingAtRedLight && !other.queuedBehindRedLight)) continue;
       const ov = other.vehicle || other;
       if (!ov || (ov.level || 0) !== lv) continue;
       const dx = ov.x - v.x;
@@ -89,10 +97,18 @@ export class StuckVehicleMonitor {
           prevY: v.y,
           prevLevel: lv,
           noProgressSec: 0,
+          physicalStopSec: 0,
+          hardStuckStartT: null,
+          activeHardEvent: null,
+          isHardStuck: false,
           pedYieldSec: 0,
+          yieldWaitSec: 0,
           stuckStartT: null,
           activeEvent: null,
           isCurrentlyStuck: false,
+          prevHybridTriggers: 0,
+          inHybridRecovery: false,
+          activeRecoveryEvent: null,
         };
         this._agents.set(id, st);
       }
@@ -101,6 +117,122 @@ export class StuckVehicleMonitor {
       const dispFromAnchor = Math.hypot(v.x - st.anchorX, v.y - st.anchorY);
       st.prevX = v.x;
       st.prevY = v.y;
+
+      const curHybridTriggers = a.hybridTriggers || 0;
+      const isHybridMode = a.mode === 'Hybrid A* 脱困';
+      const newlyTriggered =
+        curHybridTriggers > st.prevHybridTriggers || (isHybridMode && !st.inHybridRecovery);
+      st.prevHybridTriggers = curHybridTriggers;
+      if (newlyTriggered) {
+        const vehicleType = v.vehicleType || v.vehicleParams?.key || 'car';
+        const zone = this._classifyZone(v.x, v.y, lv);
+        const rev = {
+          id,
+          vehicleType,
+          startT: nowT,
+          x: v.x,
+          y: v.y,
+          level: lv,
+          zone,
+          mode: 'Hybrid A* 脱困',
+          reason: 'hybrid_recovery',
+          hybridTriggers: Math.max(1, curHybridTriggers),
+          maxDurationSec: Math.max(st.noProgressSec, dt),
+        };
+        st.activeRecoveryEvent = rev;
+        this.recoveryEvents.push(rev);
+        this.stuckAgentIds.add(id);
+        let list = this._eventsByAgent.get(id);
+        if (!list) {
+          list = [];
+          this._eventsByAgent.set(id, list);
+        }
+        list.push(rev);
+      } else if (isHybridMode && st.activeRecoveryEvent) {
+        st.activeRecoveryEvent.maxDurationSec += dt;
+        st.activeRecoveryEvent.x = v.x;
+        st.activeRecoveryEvent.y = v.y;
+        st.activeRecoveryEvent.level = lv;
+      } else if (!isHybridMode) {
+        st.activeRecoveryEvent = null;
+      }
+      st.inHybridRecovery = isHybridMode;
+
+      // Legal stop exemptions
+      const waitingRed = Boolean(a.waitingAtRedLight || a.queuedBehindRedLight);
+      const waitingQueue = Boolean(a.waitingInQueue || a.mode === '排队等待');
+      const redModeWait = a.mode === '红灯等待' || a.mode === '红灯排队';
+      const holdingGoal =
+        a.mode === '到达目标' ||
+        (this.isAgentHoldingAtGoal !== null && this.isAgentHoldingAtGoal(a));
+      const pedYielding =
+        (a.lastRuleCtx?.yieldReason === 'pedestrian_yield' || a.mode === '礼让行人') &&
+        st.pedYieldSec < PED_YIELD_GRACE_SEC;
+
+      if (pedYielding) {
+        st.pedYieldSec += dt;
+      } else if (a.lastRuleCtx?.yieldReason !== 'pedestrian_yield' && a.mode !== '礼让行人') {
+        st.pedYieldSec = 0;
+      }
+
+      const inYieldMode = YIELD_WAIT_MODES.has(a.mode);
+      const activeYieldWait = inYieldMode && st.yieldWaitSec < YIELD_WAIT_GRACE_SEC;
+      if (inYieldMode) {
+        st.yieldWaitSec += dt;
+      } else {
+        st.yieldWaitSec = 0;
+      }
+
+      const queuedBehindRed = this._isQueuedBehindRedLight(a, v, agents);
+      const isLegalWait =
+        waitingRed || waitingQueue || holdingGoal || pedYielding || redModeWait || queuedBehindRed || activeYieldWait;
+
+      // Hard stuck check: physically stationary outside any legal waiting state
+      const physicallyStill = lv === st.prevLevel && stepDist < 0.15 && Math.abs(v.v || 0) < 0.25;
+      if (!physicallyStill || isLegalWait) {
+        st.physicalStopSec = 0;
+        st.hardStuckStartT = null;
+        st.activeHardEvent = null;
+        st.isHardStuck = false;
+      } else {
+        st.physicalStopSec += dt;
+        if (st.hardStuckStartT === null) st.hardStuckStartT = nowT;
+        if (st.physicalStopSec >= this.hardStuckThresholdSec) {
+          st.isHardStuck = true;
+          this.stuckAgentIds.add(id);
+          const vehicleType = v.vehicleType || v.vehicleParams?.key || 'car';
+          const zone = this._classifyZone(v.x, v.y, lv);
+          if (!st.activeHardEvent) {
+            const hev = {
+              id,
+              vehicleType,
+              startT: st.hardStuckStartT,
+              x: v.x,
+              y: v.y,
+              level: lv,
+              zone,
+              mode: a.mode || 'unknown',
+              reason: 'hard_stuck',
+              maxDurationSec: st.physicalStopSec,
+            };
+            st.activeHardEvent = hev;
+            this.hardStuckEvents.push(hev);
+            let list = this._eventsByAgent.get(id);
+            if (!list) {
+              list = [];
+              this._eventsByAgent.set(id, list);
+            }
+            list.push(hev);
+          } else {
+            st.activeHardEvent.maxDurationSec = Math.max(st.activeHardEvent.maxDurationSec, st.physicalStopSec);
+            st.activeHardEvent.x = v.x;
+            st.activeHardEvent.y = v.y;
+            st.activeHardEvent.level = lv;
+            st.activeHardEvent.zone = zone;
+            st.activeHardEvent.mode = a.mode || st.activeHardEvent.mode;
+          }
+        }
+      }
 
       if (lv !== st.prevLevel || stepDist > TELEPORT_DIST || dispFromAnchor >= PROGRESS_RESET_DIST) {
         st.prevLevel = lv;
@@ -114,25 +246,7 @@ export class StuckVehicleMonitor {
         continue;
       }
 
-      // Legal stop exemptions
-      const waitingRed = Boolean(a.waitingAtRedLight);
-      const holdingGoal =
-        a.mode === '到达目标' ||
-        (this.isAgentHoldingAtGoal !== null && this.isAgentHoldingAtGoal(a));
-      const pedYielding =
-        (a.lastRuleCtx?.yieldReason === 'pedestrian_yield' || a.lastRuleCtx?.yieldReason === 'box_blocked') &&
-        st.pedYieldSec < PED_YIELD_GRACE_SEC;
-
-      if (pedYielding) {
-        st.pedYieldSec += dt;
-      } else if (
-        a.lastRuleCtx?.yieldReason !== 'pedestrian_yield' &&
-        a.lastRuleCtx?.yieldReason !== 'box_blocked'
-      ) {
-        st.pedYieldSec = 0;
-      }
-
-      if (waitingRed || holdingGoal || pedYielding || this._isQueuedBehindRedLight(a, v, agents)) {
+      if (waitingRed || holdingGoal || pedYielding || redModeWait || queuedBehindRed || activeYieldWait) {
         st.isCurrentlyStuck = false;
         continue;
       }
@@ -179,23 +293,32 @@ export class StuckVehicleMonitor {
     for (const [id, st] of this._agents) {
       if (!seen.has(id)) {
         st.isCurrentlyStuck = false;
+        st.isHardStuck = false;
       }
     }
   }
 
-  getSummary({ stuckThresholdSec = this.stuckThresholdSec } = {}) {
+  getSummary({ stuckThresholdSec = this.stuckThresholdSec, hardStuckThresholdSec = this.hardStuckThresholdSec } = {}) {
     const threshold = stuckThresholdSec;
+    const hardThreshold = hardStuckThresholdSec;
     const allEvents = [];
     for (const list of this._eventsByAgent.values()) {
       for (let i = 0; i < list.length; i++) {
-        if (list[i].maxDurationSec >= threshold) {
-          allEvents.push(list[i]);
+        const ev = list[i];
+        if (
+          ev.reason === 'hybrid_recovery' ||
+          (ev.reason === 'hard_stuck' && ev.maxDurationSec >= hardThreshold) ||
+          (!ev.reason && ev.maxDurationSec >= threshold)
+        ) {
+          allEvents.push(ev);
         }
       }
     }
     allEvents.sort((a, b) => b.maxDurationSec - a.maxDurationSec);
 
     const uniqueIds = new Set();
+    const countedTypeById = new Set();
+    const countedZoneById = new Set();
     const stuckByVehicleType = {};
     const stuckByZone = {};
     let totalStuckSec = 0;
@@ -206,17 +329,27 @@ export class StuckVehicleMonitor {
       uniqueIds.add(ev.id);
       totalStuckSec += ev.maxDurationSec;
       if (ev.maxDurationSec > worstStuckSec) worstStuckSec = ev.maxDurationSec;
-      stuckByVehicleType[ev.vehicleType] = (stuckByVehicleType[ev.vehicleType] || 0) + 1;
-      stuckByZone[ev.zone] = (stuckByZone[ev.zone] || 0) + 1;
+      if (!countedTypeById.has(ev.id)) {
+        countedTypeById.add(ev.id);
+        stuckByVehicleType[ev.vehicleType] = (stuckByVehicleType[ev.vehicleType] || 0) + 1;
+      }
+      if (!countedZoneById.has(ev.id)) {
+        countedZoneById.add(ev.id);
+        stuckByZone[ev.zone] = (stuckByZone[ev.zone] || 0) + 1;
+      }
     }
 
     let activeStuckAtEnd = 0;
     for (const st of this._agents.values()) {
-      if (st.isCurrentlyStuck && st.noProgressSec >= threshold) {
+      if (
+        (st.isCurrentlyStuck && st.noProgressSec >= threshold) ||
+        (st.isHardStuck && st.physicalStopSec >= hardThreshold)
+      ) {
         activeStuckAtEnd++;
       }
     }
 
+    const hardStuckEvents = this.hardStuckEvents.filter((e) => e.maxDurationSec >= hardThreshold);
     return {
       stuckVehicleCount: uniqueIds.size,
       activeStuckAtEnd,
@@ -225,6 +358,10 @@ export class StuckVehicleMonitor {
       stuckByVehicleType,
       stuckByZone,
       stuckEvents: allEvents,
+      recoveryCount: this.recoveryEvents.length,
+      recoveryEvents: [...this.recoveryEvents],
+      hardStuckCount: hardStuckEvents.length,
+      hardStuckEvents,
     };
   }
 }

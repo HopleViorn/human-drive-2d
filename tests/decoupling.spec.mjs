@@ -106,15 +106,28 @@ describe('Phase 1: 全局去耦合与感知边界', () => {
       'src/parallel/parallelWorld.js 不应再集中式传播或注入 redLightWaitSet'
     );
 
-    const scenario = createScenario('urban_grid');
+    const scenario = createScenario('hierarchical_city');
     const costmap = new CostMap(scenario);
     const tlm = new TrafficLightManager(scenario);
-    // (246,120) phaseOffset=10.4 => at simTime=1.0, phase=11.4 => EW RED, NS GREEN
-    const simTimeRed = 1.0;
-    const stopX = 246 - 7.6 - 1.8; // 236.6
-    const ego = makeAgent('ego', stopX - 2.6, 125.7, 0, 0.0, 348, 123.8, costmap, { isEgo: true, seed: 11 });
-    const q1 = makeAgent('agent-1', stopX - 9.2, 125.7, 0, 0.0, 348, 123.8, costmap, { seed: 22 });
-    const q2 = makeAgent('agent-2', stopX - 15.8, 125.7, 0, 0.0, 348, 123.8, costmap, { seed: 33 });
+    const light = scenario.trafficLights.find((l) => l.ewLanesPerDir === 2 && l.nsLanesPerDir === 2);
+    assert.ok(light, 'Expected a 2x2 signalized intersection in hierarchical_city');
+    const eastApp = light.approaches.find((a) => a.axis === 'ew' && a.nx > 0.9);
+    assert.ok(eastApp, 'Expected eastbound approach on selected signalized intersection');
+    const cycleSec = tlm.getLightState(light, 0).cycleSec;
+    let simTimeRed = -1;
+    let simTimeGreen = -1;
+    for (let t = 0; t < cycleSec; t += 0.25) {
+      const st = tlm.getLightState(light, t);
+      if (simTimeRed < 0 && st.ewDir.straight === 'red') simTimeRed = t + 0.2;
+      if (simTimeGreen < 0 && st.ewDir.straight === 'green') simTimeGreen = t + 0.2;
+    }
+    assert.ok(simTimeRed >= 0 && simTimeGreen >= 0, 'Expected both EW red and green phases');
+    const stopX = eastApp.x;
+    const laneY = eastApp.y;
+    const goalX = light.x + 110;
+    const ego = makeAgent('ego', stopX - 2.6, laneY, 0, 0.0, goalX, laneY, costmap, { isEgo: true, seed: 11 });
+    const q1 = makeAgent('agent-1', stopX - 9.2, laneY, 0, 0.0, goalX, laneY, costmap, { seed: 22 });
+    const q2 = makeAgent('agent-2', stopX - 15.8, laneY, 0, 0.0, goalX, laneY, costmap, { seed: 33 });
     const agents = [ego, q1, q2];
     const vehicles = agents.map((a) => a.vehicle);
 
@@ -125,21 +138,39 @@ describe('Phase 1: 全局去耦合与感知边界', () => {
       }
     }
 
-    for (const a of agents) {
+    assert.equal(
+      ego.waitingAtRedLight,
+      true,
+      '首车应在无 World redLightWaitSet 注入时本地识别红灯等待'
+    );
+    assert.equal(ego.queuedBehindRedLight, false, '首车不应被标记为排队等待');
+    assert.equal(ego.mode, '红灯等待', '首车模式应为 红灯等待');
+    assert.equal(ego.stuckTotalSec, 0, '首车红灯等待期间 stuckTotalSec 应保持冻结为 0');
+
+    for (const a of [q1, q2]) {
       assert.equal(
         a.waitingAtRedLight,
-        true,
-        `${a.vehicle.id} 应在无 World redLightWaitSet 注入时本地识别红灯排队`
+        false,
+        `${a.vehicle.id} 作为后车不应判定为 红灯等待`
       );
+      assert.equal(
+        a.queuedBehindRedLight,
+        true,
+        `${a.vehicle.id} 紧跟红灯车队时应识别为 queuedBehindRedLight`
+      );
+      assert.equal(
+        a.waitingInQueue,
+        true,
+        `${a.vehicle.id} 紧跟红灯车队时应处于 waitingInQueue`
+      );
+      assert.equal(a.mode, '排队等待', `${a.vehicle.id} 后车模式应为 排队等待`);
       assert.equal(
         a.stuckTotalSec,
         0,
-        `${a.vehicle.id} 红灯排队期间 stuckTotalSec 应保持冻结为 0`
+        `${a.vehicle.id} 排队等待期间 stuckTotalSec 应保持冻结为 0`
       );
     }
 
-    // At simTime=8.2 => phase=18.6%18=0.6 => EW GREEN
-    const simTimeGreen = 8.2;
     for (const a of agents) {
       a.planStep(simTimeGreen, 0.1, costmap, vehicles, [], { trafficLights: tlm });
     }
@@ -148,6 +179,11 @@ describe('Phase 1: 全局去耦合与感知边界', () => {
         a.waitingAtRedLight,
         false,
         `${a.vehicle.id} 绿灯后应自行解除 waitingAtRedLight`
+      );
+      assert.equal(
+        a.queuedBehindRedLight,
+        false,
+        `${a.vehicle.id} 绿灯后应自行解除 queuedBehindRedLight`
       );
     }
   });
@@ -174,7 +210,7 @@ describe('Phase 1: 全局去耦合与感知边界', () => {
     // Test A: Perpendicular right-hand priority is ID-independent (swapping positions flips winner)
     const runPerpendicular = (egoOnWest) => {
       const world = new SimulationWorld({
-        scenarioId: 'urban_grid',
+        scenarioId: 'hierarchical_city',
         agentCount: 1,
         presetId: 'balanced',
         autoRotateGoal: false,
@@ -183,8 +219,16 @@ describe('Phase 1: 全局去耦合与感知边界', () => {
       world.stalledCars = [];
       world.setTrafficLightsEnabled(false);
 
-      const west = { x: 31.0, y: 38.85, theta: 0, gx: 348, gy: 38.85 };
-      const north = { x: 43.15, y: 21.0, theta: Math.PI * 0.5, gx: 43.15, gy: 230 };
+      const j = world.scenario.junctions.find(
+        (it) => !it.level && it.legs.length === 4 && it.legs.every((g) => g.lanesPerDir === it.legs[0].lanesPerDir)
+      );
+      assert.ok(j, 'Expected a symmetric 4-way L0 junction in hierarchical_city');
+      const hr = j.legs[0].halfRoad;
+      const laneW = hr / j.legs[0].lanesPerDir;
+      const approachOff = j.legs[0].mouthDist + 10.0;
+      const laneOff = laneW * 0.5;
+      const west = { x: j.x - approachOff, y: j.y + laneOff, theta: 0, gx: j.x + 110, gy: j.y + laneOff };
+      const north = { x: j.x - laneOff, y: j.y - approachOff, theta: Math.PI * 0.5, gx: j.x - laneOff, gy: j.y + 110 };
       const eStart = egoOnWest ? west : north;
       const oStart = egoOnWest ? north : west;
 
@@ -207,10 +251,10 @@ describe('Phase 1: 全局去耦合与感知边界', () => {
       for (let i = 0; i < 60 * 10; i++) {
         world.step();
         if (!firstEntered) {
-          if (Math.hypot(world.ego.x - 46, world.ego.y - 36) < 8.5) firstEntered = 'ego';
-          else if (Math.hypot(other.vehicle.x - 46, other.vehicle.y - 36) < 8.5) firstEntered = 'agent-1';
+          if (Math.hypot(world.ego.x - j.x, world.ego.y - j.y) < j.boxRadius) firstEntered = 'ego';
+          else if (Math.hypot(other.vehicle.x - j.x, other.vehicle.y - j.y) < j.boxRadius) firstEntered = 'agent-1';
         }
-        if (firstEntered && world.ego.x > 56 && other.vehicle.y > 46) break;
+        if (firstEntered && world.ego.x > j.x + j.boxRadius + 2 && other.vehicle.y > j.y + j.boxRadius + 2) break;
       }
       assert.equal(world.stats.allAgentCollisions, 0, '直角无灯让行必须零碰撞');
       return firstEntered;
@@ -219,10 +263,10 @@ describe('Phase 1: 全局去耦合与感知边界', () => {
     assert.equal(runPerpendicular(false), 'agent-1', 'West 车在 North 车右侧，agent-1 在西侧应先行');
     assert.equal(runPerpendicular(true), 'ego', '互换位置后 ego 在西侧应先行（与 ID 字典序无关）');
 
-    // Test B: 180° mirror-symmetric opposing left turns at unsignalized 4-lane (246, 120)
+    // Test B: 180° mirror-symmetric opposing left turns at unsignalized symmetric 4-lane junction
     const runOpposingLeft = (seedEgo, seedAgent) => {
       const world = new SimulationWorld({
-        scenarioId: 'urban_grid',
+        scenarioId: 'hierarchical_city',
         agentCount: 1,
         presetId: 'balanced',
         autoRotateGoal: false,
@@ -231,13 +275,22 @@ describe('Phase 1: 全局去耦合与感知边界', () => {
       world.stalledCars = [];
       world.setTrafficLightsEnabled(false);
 
-      world.ego.x = 235.0;
-      world.ego.y = 121.9;
+      const j = world.scenario.junctions.find(
+        (it) => !it.level && it.legs.length === 4 && it.legs.every((g) => g.lanesPerDir === 2)
+      );
+      assert.ok(j, 'Expected a symmetric 4-way 2-lane-per-dir junction in hierarchical_city');
+      const hr = j.legs[0].halfRoad;
+      const laneW = hr / j.legs[0].lanesPerDir;
+      const innerOff = laneW * 0.5;
+      const startOff = j.legs[0].mouthDist + 1.8;
+
+      world.ego.x = j.x - startOff;
+      world.ego.y = j.y + innerOff;
       world.ego.theta = 0;
       world.ego.v = 0.0;
-      world.setGoal(249.8, 10.0, 5.2);
+      world.setGoal(j.x + innerOff, j.y - 40.0, 5.2);
 
-      const other = makeAgent('agent-1', 257.0, 118.1, Math.PI, 0.0, 242.2, 230.0, world.costmap, {
+      const other = makeAgent('agent-1', j.x + startOff, j.y - innerOff, Math.PI, 0.0, j.x - innerOff, j.y + 110.0, world.costmap, {
         seed: seedAgent,
         planSlot: 1,
         initialVehicles: [world.ego],
@@ -250,10 +303,10 @@ describe('Phase 1: 全局去耦合与感知边界', () => {
       for (let i = 0; i < 60 * 12; i++) {
         world.step();
         if (!firstEntered) {
-          if (Math.hypot(world.ego.x - 246, world.ego.y - 120) < 9.5) firstEntered = 'ego';
-          else if (Math.hypot(other.vehicle.x - 246, other.vehicle.y - 120) < 9.5) firstEntered = 'agent-1';
+          if (Math.hypot(world.ego.x - j.x, world.ego.y - j.y) < j.boxRadius - 2.0) firstEntered = 'ego';
+          else if (Math.hypot(other.vehicle.x - j.x, other.vehicle.y - j.y) < j.boxRadius - 2.0) firstEntered = 'agent-1';
         }
-        if (world.ego.y < 102 && other.vehicle.y > 138) break;
+        if (world.ego.y < j.y - 18.0 && other.vehicle.y > j.y + 18.0) break;
       }
       assert.equal(world.stats.allAgentCollisions, 0, '对向左转僵持必须零碰撞');
       return firstEntered;
@@ -277,12 +330,21 @@ describe('Phase 1: 全局去耦合与感知边界', () => {
   });
 
   test('P1.3: 去除 isStalled 语义偷读，单车通过静止观测计时自主借道绕行', () => {
-    const scenario = createScenario('urban_grid');
+    const scenario = createScenario('metropolis_ring');
     const costmap = new CostMap(scenario);
+    const lane = (scenario.lanes || []).find(
+      (l) => !l.level && l.isTwoWay && l.lanesPerDir === 1 && Math.abs(l.dirY) < 1e-6 && l.dirX > 0 && Math.hypot(l.x2 - l.x1, l.y2 - l.y1) >= 80
+    );
+    assert.ok(lane, 'Expected a straight horizontal 1-lane-per-dir two-way L0 road segment in metropolis_ring');
+    const halfRoad = lane.width * 0.5;
+    const laneW = halfRoad / lane.lanesPerDir;
+    const wbY = lane.y1 - laneW * 0.5;
+    const egoStartX = lane.x2 - 20.0;
+    const blkX = egoStartX - 26.0;
     const perception = new HumanPerception(costmap, 77);
-    const egoVeh = new Vehicle({ id: 'ego', x: 224, y: 201.15, theta: Math.PI, v: 6.5, isEgo: true });
+    const egoVeh = new Vehicle({ id: 'ego', x: egoStartX, y: wbY, theta: Math.PI, v: 6.5, isEgo: true });
     // Regular vehicle with isStalled=false and v=0
-    const blocker = new Vehicle({ id: 'parked-normal', x: 198, y: 201.15, theta: Math.PI, v: 0, isStalled: false });
+    const blocker = new Vehicle({ id: 'parked-normal', x: blkX, y: wbY, theta: Math.PI, v: 0, isStalled: false });
 
     let snap = null;
     for (let i = 0; i < 16; i++) {
@@ -298,7 +360,7 @@ describe('Phase 1: 全局去耦合与感知边界', () => {
 
     // End-to-end borrow around a regular non-isStalled stationary car
     const world = new SimulationWorld({
-      scenarioId: 'urban_grid',
+      scenarioId: 'metropolis_ring',
       agentCount: 1,
       presetId: 'balanced',
       autoRotateGoal: false,
@@ -306,13 +368,13 @@ describe('Phase 1: 全局去耦合与感知边界', () => {
     });
     world.stalledCars = [];
     world.setTrafficLightsEnabled(false);
-    world.ego.x = 224;
-    world.ego.y = 201.15;
+    world.ego.x = egoStartX;
+    world.ego.y = wbY;
     world.ego.theta = Math.PI;
     world.ego.v = 6.5;
-    world.setGoal(12, 201.15, 5.2);
+    world.setGoal(Math.max(12, lane.x1 - 20.0), wbY, 5.2);
 
-    const normalBlocker = makeAgent('agent-blk', 198, 201.15, Math.PI, 0, 198, 201.15, world.costmap, {
+    const normalBlocker = makeAgent('agent-blk', blkX, wbY, Math.PI, 0, blkX, wbY, world.costmap, {
       isStalled: false,
       driverParams: { targetSpeed: 0.0 },
       planSlot: 1,
@@ -328,11 +390,11 @@ describe('Phase 1: 全局去耦合与感知边界', () => {
     for (let i = 0; i < 60 * 14; i++) {
       world.step();
       if (world.ego.y > maxY) maxY = world.ego.y;
-      if (world.ego.x < 188) break;
+      if (world.ego.x < blkX - 10.0) break;
     }
     assert.equal(world.stats.allAgentCollisions, 0, '绕行普通静止车必须零碰撞');
-    assert.ok(maxY > 204.2, `期望自主借用对向车道 (y > 204.2)，得到 maxY=${maxY.toFixed(2)}`);
-    assert.ok(world.ego.x < 190, `期望完成绕行并驶过 x < 190，停在 x=${world.ego.x.toFixed(2)}`);
+    assert.ok(maxY > lane.y1 + 0.5, `期望自主借用对向车道 (y > ${(lane.y1 + 0.5).toFixed(2)})，得到 maxY=${maxY.toFixed(2)}`);
+    assert.ok(world.ego.x < blkX - 8.0, `期望完成绕行并驶过 x < ${(blkX - 8.0).toFixed(1)}，停在 x=${world.ego.x.toFixed(2)}`);
   });
 
   test('P1.4: 60Hz AEB 遵循感知遮挡边界与 <6m 近距盲区雷达', () => {
@@ -486,7 +548,7 @@ describe('Phase 2: 独立变道状态机与通用 N 车道抽象', () => {
 
   test('P2.3: 4 车道低速慢车场景允许变道超车，不被 yieldSpeedNotLane 或 1e 航向锁压制', () => {
     const world = new SimulationWorld({
-      scenarioId: 'urban_grid',
+      scenarioId: 'metropolis_ring',
       agentCount: 1,
       presetId: 'balanced',
       autoRotateGoal: false,
@@ -494,13 +556,23 @@ describe('Phase 2: 独立变道状态机与通用 N 车道抽象', () => {
     });
     world.stalledCars = [];
     world.setTrafficLightsEnabled(false);
-    world.ego.x = 70;
-    world.ego.y = 125.7;
+    const lane = (world.scenario.lanes || []).find(
+      (l) => !l.level && l.isTwoWay && l.lanesPerDir >= 2 && Math.abs(l.dirY) < 1e-6 && l.dirX > 0 && Math.hypot(l.x2 - l.x1, l.y2 - l.y1) >= 80
+    );
+    assert.ok(lane, 'Expected a >=80m horizontal multi-lane L0 road in metropolis_ring');
+    const halfRoad = lane.width * 0.5;
+    const laneW = halfRoad / lane.lanesPerDir;
+    const outerY = lane.y1 + halfRoad - laneW * 0.5;
+    const innerY = lane.y1 + laneW * 0.5;
+    const startX = lane.x1 + 12.0;
+    const goalX = lane.x2 + 120.0;
+    world.ego.x = startX;
+    world.ego.y = outerY;
     world.ego.theta = 0;
     world.ego.v = 2.0;
-    world.setGoal(348, 123.8, 5.2);
+    world.setGoal(goalX, innerY + laneW * 0.5, 5.2);
 
-    const slowCar = makeAgent('agent-slow', 84, 125.7, 0, 0.8, 348, 125.7, world.costmap, {
+    const slowCar = makeAgent('agent-slow', startX + 14.0, outerY, 0, 0.8, goalX, outerY, world.costmap, {
       presetId: 'cautious',
       driverParams: { targetSpeed: 0.8 },
       planSlot: 1,
@@ -524,7 +596,8 @@ describe('Phase 2: 独立变道状态机与通用 N 车道抽象', () => {
     assert.equal(world.stats.allAgentCollisions, 0, '4 车道超车必须零碰撞');
     assert.equal(wrongFrames, 0, '同向 4 车道超车绝不能进入对向逆行车道');
     assert.equal(sawLeftSignal, true, '变道超车前/中应亮起左转向灯');
-    assert.ok(minY < 123.2, `期望切入内侧同向车道 (y < 123.2)，得到 minY=${minY.toFixed(2)}`);
+    const adjLaneThreshold = outerY - laneW * 0.6;
+    assert.ok(minY < adjLaneThreshold, `期望切入内侧同向车道 (y < ${adjLaneThreshold.toFixed(2)})，得到 minY=${minY.toFixed(2)}`);
     assert.ok(
       world.ego.x > slowCar.vehicle.x + 5.0,
       `期望成功超越慢车 (ego.x > slow.x + 5)，得到 ego=${world.ego.x.toFixed(1)}, slow=${slowCar.vehicle.x.toFixed(1)}`
@@ -567,7 +640,7 @@ describe('Phase 2: 独立变道状态机与通用 N 车道抽象', () => {
 
 describe('Phase 3: 路口单一真相源与多层收敛', () => {
   test('P3.1: junctionGuides 纯几何无信号灯依赖、无 costmap._junctionResolver 单例挂载、支持通用 laneIndex', () => {
-    const world = new SimulationWorld({ scenarioId: 'urban_grid', agentCount: 4, seed: 2026 });
+    const world = new SimulationWorld({ scenarioId: 'hierarchical_city', agentCount: 4, seed: 2026 });
     for (let i = 0; i < 20; i++) world.step();
     assert.ok(
       world.costmap._junctionResolver === null || world.costmap._junctionResolver === undefined,
@@ -627,13 +700,25 @@ describe('Phase 3: 路口单一真相源与多层收敛', () => {
   });
 
   test('P3.3: 通行权单一真相源（stopDirective 含世界坐标 stopPoint + DSF 消费 obstaclePriorities）', () => {
-    const scenario = createScenario('urban_grid');
+    const scenario = createScenario('hierarchical_city');
     const costmap = new CostMap(scenario);
-    const ego = new Vehicle({ id: 'ego', x: 226, y: 121.9, theta: 0, v: 6.0, isEgo: true });
+    const j = scenario.junctions.find(
+      (it) => !it.level && it.legs.length === 4 && it.legs.every((g) => g.lanesPerDir >= 2)
+    );
+    assert.ok(j, 'Expected a 4-way >=2-lane junction in hierarchical_city');
+    const eastLegIdx = j.legs.findIndex((g) => g.dirX > 0.9);
+    const westLegIdx = j.legs.findIndex((g) => g.dirX < -0.9);
+    const northLegIdx = j.legs.findIndex((g) => g.dirY < -0.9);
+    assert.ok(eastLegIdx >= 0 && westLegIdx >= 0 && northLegIdx >= 0);
+    const hr = j.legs[westLegIdx].halfRoad;
+    const laneW = hr / j.legs[westLegIdx].lanesPerDir;
+    const innerOff = laneW * 0.5;
+
+    const ego = new Vehicle({ id: 'ego', x: j.x - 20.0, y: j.y + innerOff, theta: 0, v: 6.0, isEgo: true });
     const oncoming = {
       id: 'onc-straight',
-      x: 262,
-      y: 118.1,
+      x: j.x + 16.0,
+      y: j.y - innerOff,
       theta: Math.PI,
       v: 7.5,
       vx: -7.5,
@@ -644,10 +729,9 @@ describe('Phase 3: 路口单一真相源与多层收敛', () => {
       isPhantom: false,
       turnSignal: 0,
     };
-    const j = scenario.junctions.find((it) => it.x === 246 && it.y === 120);
-    const guide = buildJunctionTurnGuide(j, j.legs[1], j.legs[3], 0);
-    guide.inLegIdx = 1;
-    guide.outLegIdx = 3;
+    const guide = buildJunctionTurnGuide(j, j.legs[westLegIdx], j.legs[northLegIdx], 0);
+    guide.inLegIdx = westLegIdx;
+    guide.outLegIdx = northLegIdx;
 
     const ruleCtx = evaluateTrafficRules(ego, costmap, [oncoming], DRIVER_PRESETS.balanced, {
       turnGuide: guide,
@@ -671,30 +755,46 @@ describe('Phase 3: 路口单一真相源与多层收敛', () => {
   });
 
   test('P3.4: 60Hz applySafetyShield 按实时 stopPoint 更新剩余刹车距离，绿灯瞬间立刻释放', () => {
-    const scenario = createScenario('urban_grid');
+    const scenario = createScenario('hierarchical_city');
     const costmap = new CostMap(scenario);
     const tlm = new TrafficLightManager(scenario);
-    const ego = makeAgent('ego', 231.0, 125.7, 0, 5.0, 348, 123.8, costmap, { isEgo: true, seed: 42 });
+    const light = scenario.trafficLights.find((l) => l.ewLanesPerDir === 2 && l.nsLanesPerDir === 2);
+    assert.ok(light, 'Expected a 2x2 signalized light in hierarchical_city');
+    const eastApp = light.approaches.find((a) => a.axis === 'ew' && a.nx > 0.9);
+    assert.ok(eastApp, 'Expected eastbound approach');
+    const cycleSec = tlm.getLightState(light, 0).cycleSec;
+    let simTimeRed = -1;
+    let simTimeGreen = -1;
+    for (let t = 0; t < cycleSec; t += 0.25) {
+      const st = tlm.getLightState(light, t);
+      if (simTimeRed < 0 && st.ewDir.straight === 'red') simTimeRed = t + 0.2;
+      if (simTimeGreen < 0 && st.ewDir.straight === 'green') simTimeGreen = t + 0.2;
+    }
+    assert.ok(simTimeRed >= 0 && simTimeGreen >= 0);
 
-    // Inject stopDirective at x=235.0; moving ego closer must strictly increase required braking
+    const stopX = eastApp.x - 1.6;
+    const laneY = eastApp.y;
+    const ego = makeAgent('ego', stopX - 4.0, laneY, 0, 5.0, light.x + 110, laneY, costmap, { isEgo: true, seed: 42 });
+
+    // Inject stopDirective at stopX; moving ego closer must strictly increase required braking
     ego.lastRuleCtx = {
       stopDirective: {
         active: true,
         stopDist: 10.0, // stale 15Hz value should NOT override live stopPoint distance
-        stopPoint: { x: 235.0, y: 125.7 },
+        stopPoint: { x: stopX, y: laneY },
         stopDir: { x: 1, y: 0 },
         clearTime: 2.0,
         barrierGain: 460,
-        reason: 'box_blocked',
+        reason: 'crossing',
       },
       egoApproachingJunction: true,
       hasYieldStop: true,
-      yieldReason: 'box_blocked',
+      yieldReason: 'crossing',
       yieldStopDist: 10.0,
     };
-    const farBrake = ego.applySafetyShield(1.5, [ego.vehicle], [], null, { trafficLights: tlm, simTime: 8.2 });
-    ego.vehicle.x = 233.6; // only 1.4m left to stopPoint
-    const nearBrake = ego.applySafetyShield(1.5, [ego.vehicle], [], null, { trafficLights: tlm, simTime: 8.2 });
+    const farBrake = ego.applySafetyShield(1.5, [ego.vehicle], [], null, { trafficLights: tlm, simTime: simTimeGreen });
+    ego.vehicle.x = stopX - 1.4; // only 1.4m left to stopPoint
+    const nearBrake = ego.applySafetyShield(1.5, [ego.vehicle], [], null, { trafficLights: tlm, simTime: simTimeGreen });
     assert.ok(
       nearBrake < farBrake - 1.0,
       `60Hz 护盾应按实时 stopPoint 距离加大刹车（far=${farBrake.toFixed(2)}, near=${nearBrake.toFixed(2)}）`
@@ -702,10 +802,10 @@ describe('Phase 3: 路口单一真相源与多层收敛', () => {
 
     // Red-to-green release without calling planStep again
     ego.lastRuleCtx = null;
-    ego.vehicle.x = 232.0;
-    ego.planStep(1.0, 0.1, costmap, [ego.vehicle], [], { trafficLights: tlm }); // phase=11.4 (EW RED)
-    const redAccel = ego.applySafetyShield(1.5, [ego.vehicle], [], null, { trafficLights: tlm, simTime: 1.0 });
-    const greenAccel = ego.applySafetyShield(1.5, [ego.vehicle], [], null, { trafficLights: tlm, simTime: 8.2 }); // EW GREEN
+    ego.vehicle.x = eastApp.x - 4.6;
+    ego.planStep(simTimeRed, 0.1, costmap, [ego.vehicle], [], { trafficLights: tlm });
+    const redAccel = ego.applySafetyShield(1.5, [ego.vehicle], [], null, { trafficLights: tlm, simTime: simTimeRed });
+    const greenAccel = ego.applySafetyShield(1.5, [ego.vehicle], [], null, { trafficLights: tlm, simTime: simTimeGreen });
     assert.ok(redAccel < -1.0, `红灯期间应制动，得到 ${redAccel.toFixed(2)}`);
     assert.ok(greenAccel >= 1.4, `红变绿瞬间 60Hz 护盾应立即释放制动，得到 ${greenAccel.toFixed(2)}`);
   });
@@ -721,7 +821,7 @@ describe('Phase 3: 路口单一真相源与多层收敛', () => {
     }
 
     const opts = {
-      scenarioId: 'urban_grid',
+      scenarioId: 'hierarchical_city',
       agentCount: 8,
       workerCount: 2,
       useSharedBuffer: false,

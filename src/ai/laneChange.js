@@ -1,5 +1,5 @@
 import * as mathCore from '../core/math.js';
-import { RULE_GEOMETRY, ROAD_CLASS, isHeavyVehicle as presetIsHeavyVehicle } from '../core/presets.js';
+import { RULE_GEOMETRY, ROAD_CLASS, getSvoMetrics, isHeavyVehicle as presetIsHeavyVehicle } from '../core/presets.js';
 import {
   getLaneCenterOffset,
   SOLID_BIT_WHITE,
@@ -331,6 +331,7 @@ export class LaneChangeManager {
 
     const targetSpeed = driverParams ? driverParams.targetSpeed : 8.2;
     const ruleWeight = driverParams ? driverParams.ruleWeight : 1.0;
+    const svoGapScale = getSvoMetrics(driverParams).gapScale;
     const hasActiveRedStop = Boolean(
       activeStopLines && activeStopLines.length > 0 && activeStopLines.some((sl) => sl.color === 'red')
     );
@@ -339,6 +340,10 @@ export class LaneChangeManager {
     this.lastChangeCooldown = Math.max(0, this.lastChangeCooldown - dt);
 
     const egoLevel = ego.level || 0;
+    const effTargetSpeed =
+      costmap && costmap.hasRoadHierarchy && typeof costmap.getEffectiveSpeedLimit === 'function'
+        ? clamp((costmap.getEffectiveSpeedLimit(ego.x, ego.y, egoLevel) || 8.2) * (targetSpeed / 8.2), 3.8, targetSpeed + 1.8)
+        : targetSpeed;
     const hasLaneFn = Boolean(costmap && costmap.sampleLaneInfo);
     const egoLane = this._egoLane;
     if (hasLaneFn) {
@@ -481,43 +486,66 @@ export class LaneChangeManager {
         }
       }
 
-      // Moving slow leader check
+      // Moving slow leader check (triggers whenever leader is noticeably slower than desired cruise speed)
       const cosRel = fx * Math.cos(o.theta) + fy * Math.sin(o.theta);
       if (
         cosRel > 0.72 &&
         along > 0.5 &&
-        along < 22.0 &&
+        along < 28.0 &&
         Math.abs(lat) < Math.max(2.05, laneWidth * 0.56) &&
-        o.v < targetSpeed * 0.75
+        o.v < effTargetSpeed - 1.2
       ) {
         slowLeadInLane = true;
         if (o.v < slowLeadV) slowLeadV = o.v;
       }
     }
 
-    if (slowLeadInLane && slowLeadV < targetSpeed * 0.58) {
-      this.slowLeadTimer += dt;
+    if (slowLeadInLane && slowLeadV < effTargetSpeed - 1.4) {
+      this.slowLeadTimer += dt * clamp((effTargetSpeed - slowLeadV) / 2.8, 0.65, 1.35);
     } else {
       this.slowLeadTimer = Math.max(0, this.slowLeadTimer - dt * 1.5);
     }
 
     // 2. Multi-lane same-direction lane change state machine (generic N lanes)
     if (isMultiLane) {
-      const checkTargetLane = (candIdx, isMandatory) => {
+      const inAllowedTurnLane = Boolean(
+        allowedLaneIndices && allowedLaneIndices.length > 0 && allowedLaneIndices.includes(curIdx)
+      );
+      const inForbiddenTurnLane = Boolean(
+        allowedLaneIndices && allowedLaneIndices.length > 0 && !allowedLaneIndices.includes(curIdx)
+      );
+      const allowWrongLaneCutIn = inForbiddenTurnLane && distToJunctionEntry > 2.5;
+      let minRedStopMargin = Infinity;
+      if (hasActiveRedStop && activeStopLines) {
+        const fallbackBuf = Math.max(2.6, egoTotalLength * 0.5 + 0.4);
+        for (let i = 0; i < activeStopLines.length; i++) {
+          const sl = activeStopLines[i];
+          if (sl.color !== 'red' || sl.s0 > 0.5) continue;
+          const buf = sl.stopBuffer !== undefined ? sl.stopBuffer : fallbackBuf;
+          const margin = -buf - sl.s0;
+          if (margin < minRedStopMargin) minRedStopMargin = margin;
+        }
+      }
+      const blockedByCloseRedLine =
+        hasActiveRedStop && minRedStopMargin < Math.max(3.8, egoTotalLength * 0.42);
+
+      const checkTargetLane = (candIdx, isMandatory, slowCutIn = false) => {
         const candOff = getLaneCenterOffset(candIdx, desiredSign, hw, laneCount, isOneWay);
         let minFrontLeadV = Infinity;
         let minFrontGap = Infinity;
         let emergencyConflict = false;
         let safe = true;
-        const egoMin = egoProj.min;
-        const egoMax = egoProj.max;
-        const obsProj = this._obsProj;
+        const roadEgoProj = this._obsProj;
+        projectVehicle(ego, rdx, rdy, roadEgoProj);
+        const egoMin = roadEgoProj.min;
+        const egoMax = roadEgoProj.max;
+        const obsProj = { min: 0, max: 0 };
 
         for (let i = 0; i < list.length; i++) {
           const o = list[i];
           if (o.isPhantom) continue;
 
-          projectVehicle(o, fx, fy, obsProj);
+          projectVehicle(o, rdx, rdy, obsProj);
           const obsMin = obsProj.min;
           const obsMax = obsProj.max;
           if (obsMax < egoMin - REAR_SCAN_DIST || obsMin > egoMax + FRONT_SCAN_DIST) continue;
@@ -539,7 +567,8 @@ export class LaneChangeManager {
             1.0,
             2.4
           );
-          const sideMargin = SIDE_CLEARANCE_MARGIN * pairScale;
+          const sideMargin =
+            (slowCutIn && o.v < 3.0 ? 0.75 : SIDE_CLEARANCE_MARGIN) * pairScale;
 
           // Side-by-side physical overlap (longitudinal projection overlap)
           if (obsMax > egoMin - sideMargin && obsMin < egoMax + sideMargin) {
@@ -553,12 +582,16 @@ export class LaneChangeManager {
             const gap = egoMin - obsMax;
             if (gap > REAR_SCAN_DIST) continue;
             const vClose = o.v - ego.v;
-            if (gap < 2.2 * pairScale) {
+            const politeRearGap =
+              slowCutIn && o.v < 3.0
+                ? 1.6 * pairScale * Math.min(1.0, svoGapScale)
+                : 2.2 * pairScale * svoGapScale;
+            if (gap < politeRearGap) {
               safe = false;
               if (gap < 1.5 * pairScale) emergencyConflict = true;
             } else if (vClose > 0.3) {
               const ttc = gap / vClose;
-              if (ttc < 2.2 * pairScale || gap < (4.5 + vClose * 1.4) * pairScale) {
+              if (ttc < 2.2 * pairScale * svoGapScale || gap < (4.5 + vClose * 1.4) * pairScale * svoGapScale) {
                 safe = false;
                 if (ttc < 0.75 * pairScale) emergencyConflict = true;
               }
@@ -571,7 +604,7 @@ export class LaneChangeManager {
             const gap = obsMin - egoMax;
             if (gap > FRONT_SCAN_DIST) continue;
             const vClose = ego.v - o.v;
-            if (vClose > 0.5 && gap / vClose < 1.8 * pairScale) {
+            if (vClose > 0.5 && gap / vClose < 1.8 * pairScale * svoGapScale) {
               safe = false;
               if (gap < 1.5 * pairScale || gap / vClose < 0.75 * pairScale) emergencyConflict = true;
             }
@@ -600,7 +633,19 @@ export class LaneChangeManager {
         const err = Math.abs(egoLane.signedOff - tgtOff);
         // Abort if we reached a junction solid line while still mostly in the original lane
         const distToSolidStartC = Number.isFinite(distToJunctionEntry) ? distToJunctionEntry - 15.6 : Infinity;
-        if (!blockageAhead && err > laneWidth * 0.42 && Number.isFinite(distToJunctionEntry) && distToSolidStartC <= 0.5) {
+        const keepCutIn =
+          allowWrongLaneCutIn &&
+          (this.commitReason === 'junction_cut_in' || this.commitReason === 'junction_turn');
+        const abortCloseRedCutIn =
+          (this.commitReason === 'junction_cut_in' || this.commitReason === 'junction_turn') &&
+          hasActiveRedStop &&
+          minRedStopMargin < Math.max(2.6, egoTotalLength * 0.30) &&
+          err > laneWidth * 0.38 &&
+          ego.v < 1.2;
+        if (
+          abortCloseRedCutIn ||
+          (!blockageAhead && !keepCutIn && err > laneWidth * 0.42 && Number.isFinite(distToJunctionEntry) && distToSolidStartC <= 0.5)
+        ) {
           this.state = 'KEEP';
           this.desiredLaneIdx = -1;
           this.prepareTimer = 0;
@@ -628,7 +673,9 @@ export class LaneChangeManager {
           this.state = 'KEEP';
           this.desiredLaneIdx = -1;
           this.prepareTimer = 0;
-          this.cooldownTimer = 1.6;
+          const stillNeedTurnLane =
+            targetLanePreference !== null && clamp(targetLanePreference, 0, laneCount - 1) !== curIdx;
+          this.cooldownTimer = stillNeedTurnLane ? 0 : 1.6;
           this.commitReason = 'keep';
           return this._writeDirective(
             'KEEP',
@@ -730,13 +777,56 @@ export class LaneChangeManager {
         }
         return false;
       };
-      const isLaneAllowedByJunction = (candIdx) =>
-        !(
+      const prefIdx =
+        targetLanePreference !== null ? clamp(targetLanePreference, 0, laneCount - 1) : null;
+      const isLaneAllowedByJunction = (candIdx) => {
+        if (
           allowedLaneIndices &&
           allowedLaneIndices.length > 0 &&
           distToJunctionEntry < 60.0 &&
           !allowedLaneIndices.includes(candIdx)
-        );
+        ) {
+          return false;
+        }
+        if (
+          prefIdx !== null &&
+          (!allowedLaneIndices || allowedLaneIndices.length <= 1) &&
+          Math.abs(candIdx - prefIdx) > Math.abs(curIdx - prefIdx)
+        ) {
+          return false;
+        }
+        return true;
+      };
+      const measureLaneClearance = (candIdx, scanDist = 42.0) => {
+        const candOff = getLaneCenterOffset(candIdx, desiredSign, hw, laneCount, isOneWay);
+        let nearestAhead = scanDist;
+        let leadV = Infinity;
+        let countAhead = 0;
+        for (let i = 0; i < list.length; i++) {
+          const o = list[i];
+          if (o.isPhantom) continue;
+          const dx = o.x - ego.x;
+          const dy = o.y - ego.y;
+          const roadAlong = dx * rdx + dy * rdy;
+          if (roadAlong <= 0.5 || roadAlong >= scanDist) continue;
+          costmap.sampleLaneInfo(o.x, o.y, ego.theta, obsLane, undefined, undefined, o.level ?? egoLevel);
+          if (
+            !obsLane.onRoad ||
+            Boolean(obsLane.isOneWay) !== isOneWay ||
+            obsLane.desiredSign !== desiredSign ||
+            (isOneWay && obsLane.dirX * rdx + obsLane.dirY * rdy <= 0.72) ||
+            Math.abs(obsLane.signedOff - candOff) >= Math.max(1.8, laneWidth * 0.55)
+          ) {
+            continue;
+          }
+          countAhead++;
+          if (roadAlong < nearestAhead) {
+            nearestAhead = roadAlong;
+            leadV = o.v;
+          }
+        }
+        return { nearestAhead, leadV, countAhead };
+      };
       const pickBestAdjacent = (mandatory) => {
         const cands = [];
         if (heavyKeepRightActive) {
@@ -747,17 +837,23 @@ export class LaneChangeManager {
           if (curIdx - 1 >= 0) cands.push(curIdx - 1); // prefer inner/left overtake first
           if (curIdx + 1 < laneCount) cands.push(curIdx + 1);
         }
+        if (mandatory) {
+          for (let i = 0; i < cands.length; i++) {
+            const cand = cands[i];
+            if (isSolidCrossBlocked(cand, blockageAhead)) continue;
+            if (checkTargetLane(cand, true).safe) return cand;
+          }
+          return -1;
+        }
+        const curClear = measureLaneClearance(curIdx, 42.0);
+        let bestCand = -1;
+        let bestScore = -Infinity;
         for (let i = 0; i < cands.length; i++) {
           const cand = cands[i];
-          if (!mandatory && !isLaneAllowedByJunction(cand)) {
-            continue;
-          }
-          if (isSolidCrossBlocked(cand, mandatory && blockageAhead)) {
-            continue;
-          }
+          if (!isLaneAllowedByJunction(cand)) continue;
+          if (isSolidCrossBlocked(cand, false)) continue;
           if (
             heavyKeepRightActive &&
-            !mandatory &&
             laneCount >= 3 &&
             cand === 0 &&
             isArterialOrExpressway(egoLane.roadClass)
@@ -765,16 +861,23 @@ export class LaneChangeManager {
             // Keep heavy vehicles out of the innermost fast lane unless forced by a blockage.
             continue;
           }
-          if (
-            !mandatory &&
-            this.lastChangeCooldown > 0 &&
-            cand === this.lastFromLaneIdx
-          ) {
+          if (this.lastChangeCooldown > 0 && cand === this.lastFromLaneIdx) {
             continue;
           }
-          if (checkTargetLane(cand, mandatory).safe) return cand;
+          if (!checkTargetLane(cand, false).safe) continue;
+          const candClear = measureLaneClearance(cand, 42.0);
+          const meaningfullyClearer =
+            candClear.nearestAhead >= curClear.nearestAhead + 8.0 ||
+            candClear.leadV >= slowLeadV + 1.8;
+          if (!meaningfullyClearer) continue;
+          const tieBias = i === 0 ? 2.5 : 0;
+          const score = candClear.nearestAhead + tieBias;
+          if (score > bestScore) {
+            bestScore = score;
+            bestCand = cand;
+          }
         }
-        return -1;
+        return bestCand;
       };
 
       const isExpresswayRoad = egoLane.roadClass === ROAD_CLASS.EXPRESSWAY;
@@ -802,6 +905,7 @@ export class LaneChangeManager {
         !isSolidCrossBlocked(curIdx + 1, false) &&
         !this._isQueuedTraffic(ego, list, costmap, trafficLights, simTime, isMultiLane, egoLevel);
 
+      let pendingTurnSignal = 0;
       if (blockageAhead) {
         isMandatory = true;
         wantIdx = pickBestAdjacent(true);
@@ -809,22 +913,84 @@ export class LaneChangeManager {
       } else if (
         targetLanePreference !== null &&
         clamp(targetLanePreference, 0, laneCount - 1) !== curIdx &&
-        distToJunctionEntry > 3.5 &&
-        (!hasActiveRedStop || ego.v > 2.2)
+        !(inAllowedTurnLane && distToSolidStart <= 2.0) &&
+        distToJunctionEntry > 2.5 &&
+        !blockedByCloseRedLine &&
+        (!hasActiveRedStop || ego.v > 2.2 || inForbiddenTurnLane || distToJunctionEntry > 8.0)
       ) {
         const pref = clamp(targetLanePreference, 0, laneCount - 1);
         const stepIdx = pref < curIdx ? curIdx - 1 : curIdx + 1;
         isMandatory = true;
-        if (!isSolidCrossBlocked(stepIdx, false)) {
-          if (checkTargetLane(stepIdx, true).safe) {
+        const allowWhiteBypass = allowWrongLaneCutIn;
+        const slowCutIn = inForbiddenTurnLane && ego.v < 2.5;
+        if (!isSolidCrossBlocked(stepIdx, allowWhiteBypass)) {
+          if (checkTargetLane(stepIdx, true, slowCutIn).safe) {
             wantIdx = stepIdx;
-            wantReason = 'junction_turn';
-          } else if (distToSolidStart > 0 && distToSolidStart < 28.0 && ego.v > 3.5) {
-            gapSeekSpeedScale = clamp(0.55 + (distToSolidStart / 28.0) * 0.15, 0.55, 0.70);
+            wantReason = distToSolidStart <= 0 ? 'junction_cut_in' : 'junction_turn';
+          } else {
+            pendingTurnSignal = stepIdx < curIdx ? -1 : 1;
+            if (inForbiddenTurnLane && distToJunctionEntry < 40.0 && ego.v > 1.0) {
+              gapSeekSpeedScale = clamp(0.28 + (Math.max(0, distToJunctionEntry - 4.0) / 36.0) * 0.40, 0.28, 0.68);
+            } else if ((upcomingLeftTurn || (distToSolidStart > 0 && distToJunctionEntry < 65.0)) && ego.v > 2.2) {
+              gapSeekSpeedScale = clamp(0.45 + (Math.max(0, Math.min(distToJunctionEntry, 65.0)) / 65.0) * 0.25, 0.45, 0.70);
+            }
           }
+        } else if (inForbiddenTurnLane) {
+          pendingTurnSignal = stepIdx < curIdx ? -1 : 1;
         }
       } else {
-        if (heavyRightWanted) {
+        costmap.sampleLaneInfo(ego.x + rdx * 10.0, ego.y + rdy * 10.0, ego.theta, obsLane, undefined, undefined, egoLevel);
+        const onCurveSegment = !obsLane.onRoad || obsLane.dirX * rdx + obsLane.dirY * rdy < 0.992;
+
+        // Multi-allowed-lane junction sightline load balancing (spread queues instead of forming snakes)
+        if (
+          !onCurveSegment &&
+          inAllowedTurnLane &&
+          allowedLaneIndices &&
+          allowedLaneIndices.length >= 2 &&
+          distToSolidStart > 5.0 &&
+          ego.v > 1.2 &&
+          this.cooldownTimer <= 0 &&
+          this.lastChangeCooldown <= 0
+        ) {
+          const curClear = measureLaneClearance(curIdx, 40.0);
+          if (curClear.nearestAhead < 34.0) {
+            let bestBalCand = -1;
+            let bestBalAhead = curClear.nearestAhead;
+            const balCands = [];
+            if (curIdx - 1 >= 0) balCands.push(curIdx - 1);
+            if (curIdx + 1 < laneCount) balCands.push(curIdx + 1);
+            for (let i = 0; i < balCands.length; i++) {
+              const cand = balCands[i];
+              if (!allowedLaneIndices.includes(cand)) continue;
+              if (isSolidCrossBlocked(cand, false)) continue;
+              if (
+                heavyKeepRightActive &&
+                laneCount >= 3 &&
+                cand === 0 &&
+                isArterialOrExpressway(egoLane.roadClass)
+              ) {
+                continue;
+              }
+              if (!checkTargetLane(cand, false).safe) continue;
+              const candClear = measureLaneClearance(cand, 40.0);
+              const clearlyBetter =
+                candClear.nearestAhead >= curClear.nearestAhead + 10.0 ||
+                (curClear.countAhead >= candClear.countAhead + 2 &&
+                  candClear.nearestAhead >= curClear.nearestAhead + 6.0);
+              if (clearlyBetter && candClear.nearestAhead > bestBalAhead) {
+                bestBalAhead = candClear.nearestAhead;
+                bestBalCand = cand;
+              }
+            }
+            if (bestBalCand !== -1) {
+              isMandatory = false;
+              wantIdx = bestBalCand;
+              wantReason = 'lane_balance';
+            }
+          }
+        }
+        if (wantIdx === -1 && heavyRightWanted) {
           // Priority 3: heavy vehicle returns to the rightmost lane when safe and unobstructed.
           const rightCheck = checkTargetLane(curIdx + 1, false);
           const rightBlockedBySlower =
@@ -839,15 +1005,19 @@ export class LaneChangeManager {
         if (
           wantIdx === -1 &&
           slowLeadInLane &&
-          !(heavyKeepRightActive && targetLanePreference !== null) &&
+          !onCurveSegment &&
+          distToSolidStart > 5.0 &&
+          !(targetLanePreference !== null && (!allowedLaneIndices || allowedLaneIndices.length <= 1)) &&
           !hasActiveRedStop &&
           !hasYieldStop &&
           !(costmap.hasRoadHierarchy && distToJunctionEntry < 14.0) &&
           this.cooldownTimer <= 0 &&
           ((slowLeadV < 1.6 &&
             this.slowLeadTimer >= 0.45 * (heavyKeepRightActive ? HEAVY_OVERTAKE_SCALE : 1.0)) ||
+            (this.slowLeadTimer >= 1.65 * (heavyKeepRightActive ? HEAVY_OVERTAKE_SCALE : 1.0) &&
+              slowLeadV < effTargetSpeed - 1.5) ||
             (patienceRelief > 0.15 * (heavyKeepRightActive ? HEAVY_OVERTAKE_SCALE : 1.0) &&
-              slowLeadV < targetSpeed * 0.6))
+              slowLeadV < effTargetSpeed - 1.0))
         ) {
           isMandatory = false;
           wantIdx = pickBestAdjacent(false);
@@ -867,7 +1037,9 @@ export class LaneChangeManager {
           this.commitReason = wantReason;
         }
 
-        if (this.prepareTimer >= 0.2 && checkTargetLane(wantIdx, isMandatory).safe) {
+        const fastCutIn = wantReason === 'junction_cut_in' && ego.v < 2.5;
+        const commitThreshold = fastCutIn ? 0.08 : 0.2;
+        if (this.prepareTimer >= commitThreshold && checkTargetLane(wantIdx, isMandatory, fastCutIn).safe) {
           this.state = 'COMMITTED';
           this.targetLaneIdx = wantIdx;
           this.desiredLaneIdx = wantIdx;
@@ -929,7 +1101,7 @@ export class LaneChangeManager {
         false,
         blockageAhead,
         Infinity,
-        0,
+        pendingTurnSignal,
         nearestBlockAlong,
         slowLeadInLane,
         'keep',

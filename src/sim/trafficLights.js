@@ -315,14 +315,14 @@ export class TrafficLightManager {
         const color = getSignalColorForTurn(state, app.axis, resolvedTurn);
         if (color === 'green' || color === 'uncontrolled') continue;
 
-        const headingDot = fx * app.nx + fy * app.ny;
-        if (headingDot < 0.45) continue;
-
         const dx = vx - app.x;
         const dy = vy - app.y;
         const s0 = dx * app.nx + dy * app.ny;
         // Exempt if already past stop line into junction, or far away
         if (s0 > 0.5 || s0 < -32.0) continue;
+
+        const headingDot = fx * app.nx + fy * app.ny;
+        if (headingDot < (s0 > -14.0 ? 0.32 : 0.45)) continue;
 
         const lat0 = Math.abs(-dx * app.ny + dy * app.nx);
         if (lat0 > app.halfWidth + 1.2) continue;
@@ -348,7 +348,7 @@ export class TrafficLightManager {
     return active;
   }
 
-  evaluateStopLinesAtStep(x, y, v, activeStopLines, ruleWeight, theta = null) {
+  evaluateStopLinesAtStep(x, y, v, activeStopLines, ruleWeight, theta = null, allowLaneDev = false) {
     if (!activeStopLines || activeStopLines.length === 0 || ruleWeight <= 0.05) return 0;
     let total = 0;
     for (let i = 0; i < activeStopLines.length; i++) {
@@ -375,7 +375,7 @@ export class TrafficLightManager {
       if (theta !== null && s > -22.0 && s <= 0.5) {
         const hDot = Math.cos(theta) * sl.nx + Math.sin(theta) * sl.ny;
         const mis = 1.0 - Math.max(-1, Math.min(1, hDot));
-        const alignW = s > -11.0 ? 460.0 : 220.0;
+        const alignW = (s > -11.0 ? 460.0 : 220.0) * (allowLaneDev ? 0.10 : 1.0);
         total += ruleWeight * alignW * mis;
       }
     }

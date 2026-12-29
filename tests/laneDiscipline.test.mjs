@@ -258,9 +258,6 @@ test('Heavy vehicles and semi-truck complete narrow-junction right turns without
   assert.ok(mSemi.offTrackingAt(8.0) > mBus.offTrackingAt(8.0));
 
   const cases = [
-    { scenario: 'urban_grid', type: 'semi_truck', start: { x: 18, y: 38.85, theta: 0 }, goal: { x: 43.15, y: 74, r: 5.5 }, label: 'urban_grid semi_truck' },
-    { scenario: 'urban_grid', type: 'articulated_bus', start: { x: 18, y: 38.85, theta: 0 }, goal: { x: 43.15, y: 74, r: 5.5 }, label: 'urban_grid articulated_bus' },
-    { scenario: 'urban_grid', type: 'bus', start: { x: 18, y: 38.85, theta: 0 }, goal: { x: 43.15, y: 74, r: 5.5 }, label: 'urban_grid bus' },
     { scenario: 'metropolis_ring', type: 'semi_truck', start: { x: 368, y: 258.85, theta: 0 }, goal: { x: 402.7, y: 292, r: 5.5 }, label: 'ring CBD narrow semi_truck' },
     { scenario: 'metropolis_ring', type: 'bus', start: { x: 368, y: 258.85, theta: 0 }, goal: { x: 402.7, y: 292, r: 5.5 }, label: 'ring CBD narrow bus' },
     { scenario: 'metropolis_ring', type: 'semi_truck', start: { x: 85, y: 55.0, theta: 0 }, goal: { x: 115.7, y: 86, r: 5.5 }, label: 'ring H_N->LV_W semi_truck' },
@@ -296,9 +293,8 @@ test('Heavy vehicles and semi-truck complete narrow-junction right turns without
   }
 });
 
-test('Urban network weaving and lane discipline gates (urban_grid + metropolis_ring)', () => {
+test('Urban network weaving and lane discipline gates (metropolis_ring)', () => {
   for (const cfg of [
-    { id: 'urban_grid', n: 16, sec: 35, maxWeaveRate: 1.2, maxWrongPct: 10.0, maxGore: 2 },
     { id: 'metropolis_ring', n: 40, sec: 35, maxWeaveRate: 1.2, maxWrongPct: 10.0, maxGore: 2 },
   ]) {
     const w = new SimulationWorld({

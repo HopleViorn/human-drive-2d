@@ -962,8 +962,8 @@ export class SimulationRenderer {
       ctx.stroke();
 
       const gaps = this.collectEdgeGaps(l, len, rx, ry, hw, mergeLines, null, 1, false);
-      ctx.strokeStyle = 'rgba(248, 250, 252, 0.65)';
-      ctx.lineWidth = 0.26;
+      ctx.strokeStyle = 'rgba(248, 250, 252, 0.88)';
+      ctx.lineWidth = 0.30;
       this.strokeOffsetLineWithGaps(ctx, l, len, rx, ry, hw - 0.35, gaps);
 
       // Dashed white lane dividers for 2-lane / 3-lane one-way deck
@@ -1457,6 +1457,7 @@ export class SimulationRenderer {
     if (this.layers.mppi && !inspectedElevated) {
       this.drawMppiTrajectories(ctx, inspected);
     }
+    this.drawNegotiationTargets(ctx, world, inspected, 0);
 
     if (!inspected.isEgo && !inspectedElevated) {
       const v = inspected.vehicle;
@@ -1529,6 +1530,7 @@ export class SimulationRenderer {
       if (this.layers.mppi && inspectedElevated) {
         this.drawMppiTrajectories(ctx, inspected);
       }
+      this.drawNegotiationTargets(ctx, world, inspected, 1);
 
       if (!inspected.isEgo && inspectedElevated) {
         const v = inspected.vehicle;
@@ -2243,6 +2245,124 @@ export class SimulationRenderer {
       ctx.stroke();
       ctx.restore();
     }
+  }
+
+  drawNegotiationTargets(ctx, world, inspected, level) {
+    if (!inspected || !inspected.lastInteractions || inspected.lastInteractions.length === 0) return;
+    const interactions = inspected.lastInteractions;
+    const agents = world.getAllAgents ? world.getAllAgents() : [];
+    const peds = world.pedestrians || [];
+    const multiLevel = (world.scenario?.numLevels || 1) > 1;
+    const simTime = world.simTime || 0;
+    const severityColors = {
+      yield: '#fb7185',
+      social: '#38bdf8',
+      standoff: '#fbbf24',
+      priority: '#34d399',
+    };
+    const sx = inspected.vehicle.x;
+    const sy = inspected.vehicle.y;
+    const fontPx = Math.max(1.6, Math.min(3.2, 11 / Math.max(this.scale, 1)));
+    const pulse = 0.22 * Math.sin(simTime * 7);
+
+    ctx.save();
+    for (let i = 0; i < interactions.length; i++) {
+      const item = interactions[i];
+      if (!item) continue;
+      let tx = item.x;
+      let ty = item.y;
+      let tLv = item.level || 0;
+      if (item.kind === 'pedestrian') {
+        for (let j = 0; j < peds.length; j++) {
+          const p = peds[j];
+          if (p.id === item.id) {
+            tx = p.x;
+            ty = p.y;
+            tLv = p.z !== undefined ? p.z : (p.level || 0);
+            break;
+          }
+        }
+      } else {
+        for (let j = 0; j < agents.length; j++) {
+          const v = agents[j].vehicle;
+          if (v && v.id === item.id) {
+            tx = v.x;
+            ty = v.y;
+            tLv = v.z !== undefined ? v.z : (v.level || 0);
+            break;
+          }
+        }
+      }
+      if (!Number.isFinite(tx) || !Number.isFinite(ty)) continue;
+      if (multiLevel && Math.abs(tLv - level) >= 0.5) continue;
+
+      const color = severityColors[item.severity] || '#38bdf8';
+
+      // Animated dashed connector line from inspected vehicle to target
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 0.28;
+      ctx.globalAlpha = 0.85;
+      ctx.setLineDash([1.1, 0.85]);
+      ctx.lineDashOffset = -simTime * 8;
+      ctx.beginPath();
+      ctx.moveTo(sx, sy);
+      ctx.lineTo(tx, ty);
+      ctx.stroke();
+      ctx.restore();
+
+      // Pulsing solid highlight ring around target
+      const r = (item.kind === 'pedestrian' ? 1.35 : 2.95) + pulse;
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 0.34;
+      ctx.setLineDash([]);
+      ctx.globalAlpha = 0.95;
+      ctx.beginPath();
+      ctx.arc(tx, ty, r, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+
+      // Crisp pill label above target
+      const idTag = item.id === 'ego' ? '主车' : item.id;
+      const text = `${item.label} · ${idTag}`;
+      const ly = ty - (item.kind === 'pedestrian' ? 2.4 : 4.2);
+      ctx.save();
+      ctx.font = `600 ${fontPx.toFixed(2)}px system-ui, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      const tw = ctx.measureText(text).width;
+      const padX = fontPx * 0.55;
+      const padY = fontPx * 0.35;
+      const pw = tw + padX * 2;
+      const ph = fontPx + padY * 2;
+      const px = tx - pw * 0.5;
+      const py = ly - ph * 0.5;
+      const rad = Math.min(ph * 0.5, fontPx * 0.45);
+
+      ctx.beginPath();
+      ctx.moveTo(px + rad, py);
+      ctx.lineTo(px + pw - rad, py);
+      ctx.quadraticCurveTo(px + pw, py, px + pw, py + rad);
+      ctx.lineTo(px + pw, py + ph - rad);
+      ctx.quadraticCurveTo(px + pw, py + ph, px + pw - rad, py + ph);
+      ctx.lineTo(px + rad, py + ph);
+      ctx.quadraticCurveTo(px, py + ph, px, py + ph - rad);
+      ctx.lineTo(px, py + rad);
+      ctx.quadraticCurveTo(px, py, px + rad, py);
+      ctx.closePath();
+
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+      ctx.fill();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 0.18;
+      ctx.stroke();
+
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillText(text, tx, ly);
+      ctx.restore();
+    }
+    ctx.restore();
   }
 
   drawPedSignals(ctx, crosswalks, trafficLights, simTime, vb) {

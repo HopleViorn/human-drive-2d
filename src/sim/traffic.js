@@ -835,6 +835,7 @@ export class TrafficManager {
       ...base,
       targetSpeed,
       patienceSec: Math.max(0.7, base.patienceSec + (this.rng() - 0.5) * 0.6),
+      svo: Math.max(-0.25, Math.min(1.0, (base.svo ?? 0.45) + (this.rng() - 0.5) * 0.45)),
     };
 
     const spawnLevel = spawn.level || 0;

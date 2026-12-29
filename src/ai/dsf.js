@@ -160,6 +160,8 @@ export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoS
   const egoRx = -egoFy;
   const egoRy = egoFx;
   const egoInOpen = egoState ? isInOpenZone(costmap, egoState.x, egoState.y, egoLevel) : false;
+  const egoChangingLane = Boolean(ruleCtx && ruleCtx.isActivelyChangingLane);
+  const egoStoppingForRule = Boolean(ruleCtx && (ruleCtx.hasYieldStop || ruleCtx.hasActiveRedStop));
 
   const result = new Array(candidates.length);
   for (let i = 0; i < candidates.length; i++) {
@@ -179,6 +181,7 @@ export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoS
     let isCrossing = false;
     let isOncomingIntruder = false;
     let isStationary = Boolean(o.isStalled || o.v < RULE_GEOMETRY.stationarySpeedThresh);
+    let evalSocialDisruption = false;
     if (egoState && !o.isPhantom) {
       const dx = o.x - egoState.x;
       const dy = o.y - egoState.y;
@@ -234,6 +237,20 @@ export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoS
           priorityMul = Math.min(priorityMul, 0.80);
         }
       }
+
+      if (!isStationary && o.v > 1.0 && !(egoStoppingForRule && isRearFollower)) {
+        if (isRearFollower && !egoChangingLane) {
+          // CRITICAL EXEMPTION: normal rear follower behind lane-keeping ego must never deter braking
+          evalSocialDisruption = false;
+        } else if (
+          isCrossing ||
+          isOncomingIntruder ||
+          egoChangingLane ||
+          (isSameDir && along < 2.0 && Math.abs(rightDot) >= 1.8 && Math.abs(rightDot) <= 5.5)
+        ) {
+          evalSocialDisruption = true;
+        }
+      }
     }
 
     const geom = readObstacleGeom(o);
@@ -268,6 +285,7 @@ export function preparePredictedObstacles(allObstacles, patienceRelief = 0, egoS
       isOncoming,
       isCrossing,
       isOncomingIntruder,
+      evalSocialDisruption,
       weight: o.weight !== undefined ? o.weight : 1.0,
       cos,
       sin,
@@ -341,18 +359,20 @@ export function evaluateDsfAtStep(
   egoCosIn = undefined,
   egoSinIn = undefined,
   egoGeom = null,
-  forecastStep = -1
+  forecastStep = -1,
+  svoPos = 0
 ) {
   let totalCost = 0;
   let hardCollision = false;
   let phantomHit = 0;
   let dynamicRisk = 0;
+  let socialCost = 0;
 
   const egoCos = egoCosIn === undefined ? Math.cos(egoTheta) : egoCosIn;
   const egoSin = egoSinIn === undefined ? Math.sin(egoTheta) : egoSinIn;
   if (preparedObstacles.length === 0) {
-    if (!out) return { cost: 0, hardCollision: false, phantomHit: 0, dynamicRisk: 0 };
-    out.cost = out.phantomHit = out.dynamicRisk = 0;
+    if (!out) return { cost: 0, hardCollision: false, phantomHit: 0, dynamicRisk: 0, socialCost: 0 };
+    out.cost = out.phantomHit = out.dynamicRisk = out.socialCost = 0;
     out.hardCollision = false;
     return out;
   }
@@ -548,6 +568,33 @@ export function evaluateDsfAtStep(
       dynamicRisk += pen;
       continue;
     }
+
+    if (svoPos > 0.01 && o.evalSocialDisruption) {
+      const g = along - (o.frontExtent ?? 2.2) - egoFrontExtent;
+      if (g > -0.5 && g < 22.0 && Math.abs(lat) < 3.2) {
+        const cosRelStep = egoCos * o.cos + egoSin * o.sin;
+        const vEgoPar = egoPosV * cosRelStep;
+        const vClose = o.v - vEgoPar;
+        if (vClose > 0.1 || g < o.v * 1.1) {
+          const vc = vClose > 0 ? vClose : 0;
+          const denom = g - 1.2 > 0.8 ? g - 1.2 : 0.8;
+          const aKin = (vc * vc) / (2.0 * denom);
+          const gapDef = o.v * 1.1 - g;
+          const aGap = gapDef > 0 ? gapDef / 1.8 : 0;
+          const da = aKin + aGap - 1.0;
+          if (da > 0 || (vc > 0.3 && g < 4.5)) {
+            const latNorm = lat / 3.2;
+            const wLat = 1.0 - latNorm * latNorm;
+            const wLat2 = wLat * wLat;
+            const raw = wLat2 * ((da > 0 ? 14.0 * da * da : 0) + (g < 4.5 ? 6.0 * vc : 0));
+            const timeFade = Math.max(0.4, 1.0 - 0.18 * tFuture);
+            const pen = svoPos * timeFade * (raw < 85.0 ? raw : 85.0);
+            totalCost += pen;
+            socialCost += pen;
+          }
+        }
+      }
+    }
     if (dMin < circleMargin) {
       const parSoftFactor = smoothstep(0.68, 0.85, egoCos * o.cos + egoSin * o.sin) * smoothstep(2.0, 2.55, Math.abs(lat));
       const targetParSoft = o.v < 2.0 ? 0.68 : 0.92 * safetyScale;
@@ -611,9 +658,10 @@ export function evaluateDsfAtStep(
     out.hardCollision = hardCollision;
     out.phantomHit = phantomHit;
     out.dynamicRisk = dynamicRisk;
+    out.socialCost = socialCost;
     return out;
   }
-  return { cost: totalCost, hardCollision, phantomHit, dynamicRisk };
+  return { cost: totalCost, hardCollision, phantomHit, dynamicRisk, socialCost };
 }
 
 export function computeDsfGridForRender(worldWidth, worldHeight, step, perceivedObstacles, safetyScale = 1.0) {

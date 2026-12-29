@@ -29,6 +29,8 @@ import {
   FLAG_ACTIVE,
   FLAG_BORROWED_LANE,
   FLAG_PHANTOM_ACTIVE,
+  FLAG_QUEUED_RED,
+  FLAG_WAITING_QUEUE,
   STALL_OFF_VEHICLE_TYPE_ID,
   STALL_OFF_CIRCLE_COUNT,
   STALL_OFF_TRAILER_THETA,
@@ -411,6 +413,7 @@ function applySyncOps(ops) {
           stalledCars: [],
         });
         ctrl.baseRuleWeight = op.baseRuleWeight !== undefined ? op.baseRuleWeight : ctrl.driverParams.ruleWeight;
+        ctrl.baseSvo = op.baseSvo !== undefined ? op.baseSvo : (ctrl.driverParams.svo ?? 0.45);
         ctrl.progressAnchor = { x: veh.x, y: veh.y, t: op.simTime || 0 };
         ownedAgents.set(op.slotIdx, {
           slotIdx: op.slotIdx,
@@ -430,6 +433,9 @@ function applySyncOps(ops) {
         if (!entry) break;
         const gLv = op.goalLevel || 0;
         const ctrl = entry.controller;
+        ctrl.queuedBehindRedLight = false;
+        ctrl.waitingInQueue = false;
+        ctrl.lastInteractions = [];
         if (ctrl.navSession) {
           ctrl.setGoal(
             costmap,
@@ -453,6 +459,7 @@ function applySyncOps(ops) {
         ctrl.hybridTimer = 0;
         ctrl.stuckStartPos = null;
         ctrl.ruleWaitSec = 0;
+        ctrl.courtesyWaitSec = 0;
         ctrl.lastRuleCtx = null;
         ctrl.lastStopDirective = null;
         ctrl.lastLaneDirective = null;
@@ -488,7 +495,11 @@ function applySyncOps(ops) {
         ctrl.stuckTotalSec = 0;
         ctrl.patienceAccum = 0;
         ctrl.ruleWaitSec = 0;
+        ctrl.courtesyWaitSec = 0;
         ctrl.waitingAtRedLight = false;
+        ctrl.queuedBehindRedLight = false;
+        ctrl.waitingInQueue = false;
+        ctrl.lastInteractions = [];
         ctrl.mppi.reset(op.mppiSeed !== undefined ? op.mppiSeed : ctrl.seed + 101);
         ctrl.perception.reset(ctrl.seed + 17);
         const gLv = op.goal.level || 0;
@@ -562,6 +573,8 @@ function applySyncOps(ops) {
         if (op.driverParams) ctrl.driverParams = { ...op.driverParams };
         if (op.ruleWeight !== undefined) ctrl.driverParams.ruleWeight = op.ruleWeight;
         if (op.baseRuleWeight !== undefined) ctrl.baseRuleWeight = op.baseRuleWeight;
+        if (op.svo !== undefined) ctrl.driverParams.svo = op.svo;
+        if (op.baseSvo !== undefined) ctrl.baseSvo = op.baseSvo;
         break;
       }
       case 'setPlanSlot': {
@@ -576,6 +589,8 @@ function applySyncOps(ops) {
           for (let j = 0; j < sortedOwned.length; j++) {
             const c = sortedOwned[j].controller;
             c.waitingAtRedLight = false;
+            c.queuedBehindRedLight = false;
+            c.waitingInQueue = false;
             c.activeStopLines = [];
           }
         }
@@ -724,6 +739,8 @@ function handleStep(msg, reply) {
     let outFlags = FLAG_ACTIVE;
     if (ctrl.isEgo) outFlags |= FLAG_EGO;
     if (ctrl.waitingAtRedLight) outFlags |= FLAG_WAITING_RED;
+    if (ctrl.queuedBehindRedLight) outFlags |= FLAG_QUEUED_RED;
+    if (ctrl.waitingInQueue) outFlags |= FLAG_WAITING_QUEUE;
     if (wrongWay) outFlags |= FLAG_WRONG_WAY;
     if (borrowedLane) outFlags |= FLAG_BORROWED_LANE;
     if (phantomActive) outFlags |= FLAG_PHANTOM_ACTIVE;
@@ -752,6 +769,9 @@ function handleStep(msg, reply) {
         slotIdx,
         mode: ctrl.mode,
         lastPlanMs: ctrl.lastPlanMs,
+        lastInteractions: ctrl.lastInteractions || [],
+        laneSummary: ctrl.lastLaneSummary || null,
+        svo: ctrl.driverParams?.svo ?? 0.45,
         lastSamples: ctrl.mppi.lastSamples,
         lastBestTraj: ctrl.mppi.lastBestTraj,
         hybridPath: ctrl.hybridPath,

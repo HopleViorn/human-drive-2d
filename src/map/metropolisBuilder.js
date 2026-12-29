@@ -24,6 +24,36 @@ function makeSegmentPoly(x1, y1, x2, y2, width) {
   ];
 }
 
+function makeAsymSegmentPoly(x1, y1, x2, y2, leftHalfW, rightHalfW) {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const len = Math.hypot(dx, dy) || 1;
+  const rx = -dy / len;
+  const ry = dx / len;
+  return [
+    [x1 + rx * rightHalfW, y1 + ry * rightHalfW],
+    [x2 + rx * rightHalfW, y2 + ry * rightHalfW],
+    [x2 - rx * leftHalfW, y2 - ry * leftHalfW],
+    [x1 - rx * leftHalfW, y1 - ry * leftHalfW],
+  ];
+}
+
+function buildAsymRibbonPolygon(pts, leftHalfW, rightHalfW) {
+  const right = [];
+  const left = [];
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i];
+    const rx = -p.dy;
+    const ry = p.dx;
+    right.push([p.x + rx * rightHalfW, p.y + ry * rightHalfW]);
+    left.push([p.x - rx * leftHalfW, p.y - ry * leftHalfW]);
+  }
+  return [...right, ...left.reverse()];
+}
+
+const L1_OUTER_SHOULDER = 1.8;
+const L1_INNER_SHOULDER = 0.8;
+
 function makeCirclePoly(cx, cy, radius, steps = 40) {
   const poly = [];
   for (let i = 0; i < steps; i++) {
@@ -109,13 +139,13 @@ function make4Legs(ewHalf, nsHalf, ewLpd, nsLpd, ewCls, nsCls) {
   ];
 }
 
-function addArcViaduct(elevPolys, elevCenterlines, lanes, cx, cy, radius, startRad, endRad, width, lpd = 3, steps = 30) {
+function addArcViaduct(elevPolys, elevCenterlines, lanes, cx, cy, radius, startRad, endRad, width, lpd = 3, steps = 30, solidLines = null) {
   const rawPts = sampleArc(cx, cy, radius, startRad, endRad, steps);
   const resampled = resamplePolyline(rawPts, 2.4);
-  elevPolys.push(buildRibbonPolygon(resampled, width));
-
   const hw = width * 0.5;
-  // Emit dashed white interior lane dividers + solid yellow inner & white outer edge arcs
+  elevPolys.push(buildAsymRibbonPolygon(resampled, hw + L1_INNER_SHOULDER, hw + L1_OUTER_SHOULDER));
+
+  // Emit dashed white interior lane dividers + solid yellow inner & crisp white outer edge arcs
   const offsetCurve = (off) =>
     resampled.map((p) => [p.x + -p.dy * off, p.y + p.dx * off]);
 
@@ -127,8 +157,8 @@ function addArcViaduct(elevPolys, elevCenterlines, lanes, cx, cy, radius, startR
   });
   elevCenterlines.push({
     points: offsetCurve(hw - 0.35),
-    color: 'rgba(248, 250, 252, 0.65)',
-    lineWidth: 0.26,
+    color: 'rgba(248, 250, 252, 0.88)',
+    lineWidth: 0.30,
     dashed: false,
   });
   const laneW = width / lpd;
@@ -152,6 +182,17 @@ function addArcViaduct(elevPolys, elevCenterlines, lanes, cx, cy, radius, startR
         roadClass: ROAD_CLASS.EXPRESSWAY,
       })
     );
+    if (solidLines) {
+      solidLines.push({
+        x1: a.x - a.dy * hw,
+        y1: a.y + a.dx * hw,
+        x2: b.x - b.dy * hw,
+        y2: b.y + b.dx * hw,
+        level: 1,
+        kind: 'white',
+        cost: 50.0,
+      });
+    }
   }
 }
 
@@ -522,20 +563,23 @@ export function buildMetropolisRingScenario() {
     makeSegmentPoly(LV_E, H_SW_SE, LV_E, H_S, W_LOC),
   ];
 
-  // Elevated L1 Ring Road Polygons & 3-Lane One-Way Lanes
+  // Elevated L1 Ring Road Polygons (widened with paved outer shoulder) & 3-Lane One-Way Lanes
+  const l1LeftW = W_EXP * 0.5 + L1_INNER_SHOULDER;
+  const l1RightW = W_EXP * 0.5 + L1_OUTER_SHOULDER;
   const elevatedRoadPolygons = [
     // Outer Loop (CCW) straights
-    makeSegmentPoly(ARC_X_E + 1, OUT_N_Y, ARC_X_W - 1, OUT_N_Y, W_EXP),
-    makeSegmentPoly(OUT_W_X, ARC_Y_N - 1, OUT_W_X, ARC_Y_S + 1, W_EXP),
-    makeSegmentPoly(ARC_X_W - 1, OUT_S_Y, ARC_X_E + 1, OUT_S_Y, W_EXP),
-    makeSegmentPoly(OUT_E_X, ARC_Y_S + 1, OUT_E_X, ARC_Y_N - 1, W_EXP),
+    makeAsymSegmentPoly(ARC_X_E + 1, OUT_N_Y, ARC_X_W - 1, OUT_N_Y, l1LeftW, l1RightW),
+    makeAsymSegmentPoly(OUT_W_X, ARC_Y_N - 1, OUT_W_X, ARC_Y_S + 1, l1LeftW, l1RightW),
+    makeAsymSegmentPoly(ARC_X_W - 1, OUT_S_Y, ARC_X_E + 1, OUT_S_Y, l1LeftW, l1RightW),
+    makeAsymSegmentPoly(OUT_E_X, ARC_Y_S + 1, OUT_E_X, ARC_Y_N - 1, l1LeftW, l1RightW),
     // Inner Loop (CW) straights
-    makeSegmentPoly(ARC_X_W - 1, IN_N_Y, ARC_X_E + 1, IN_N_Y, W_EXP),
-    makeSegmentPoly(IN_E_X, ARC_Y_N - 1, IN_E_X, ARC_Y_S + 1, W_EXP),
-    makeSegmentPoly(ARC_X_E + 1, IN_S_Y, ARC_X_W - 1, IN_S_Y, W_EXP),
-    makeSegmentPoly(IN_W_X, ARC_Y_S + 1, IN_W_X, ARC_Y_N - 1, W_EXP),
+    makeAsymSegmentPoly(ARC_X_W - 1, IN_N_Y, ARC_X_E + 1, IN_N_Y, l1LeftW, l1RightW),
+    makeAsymSegmentPoly(IN_E_X, ARC_Y_N - 1, IN_E_X, ARC_Y_S + 1, l1LeftW, l1RightW),
+    makeAsymSegmentPoly(ARC_X_E + 1, IN_S_Y, ARC_X_W - 1, IN_S_Y, l1LeftW, l1RightW),
+    makeAsymSegmentPoly(IN_W_X, ARC_Y_S + 1, IN_W_X, ARC_Y_N - 1, l1LeftW, l1RightW),
   ];
   const elevatedCenterlines = [];
+  const solidLines = [];
 
   const lanes = [
     // Outer Loop (CCW) 3-lane straight carriageways
@@ -550,16 +594,16 @@ export function buildMetropolisRingScenario() {
     makeLane(IN_W_X, ARC_Y_S + 1, IN_W_X, ARC_Y_N - 1, W_EXP, { level: 1, isOneWay: true, lanesPerDir: 3, roadClass: ROAD_CLASS.EXPRESSWAY }),
   ];
 
-  // Outer Loop (CCW) 4 corner arcs (3 lanes)
-  addArcViaduct(elevatedRoadPolygons, elevatedCenterlines, lanes, ARC_X_W, ARC_Y_N, R_OUT, -Math.PI * 0.5, -Math.PI, W_EXP, 3);
-  addArcViaduct(elevatedRoadPolygons, elevatedCenterlines, lanes, ARC_X_W, ARC_Y_S, R_OUT, Math.PI, Math.PI * 0.5, W_EXP, 3);
-  addArcViaduct(elevatedRoadPolygons, elevatedCenterlines, lanes, ARC_X_E, ARC_Y_S, R_OUT, Math.PI * 0.5, 0, W_EXP, 3);
-  addArcViaduct(elevatedRoadPolygons, elevatedCenterlines, lanes, ARC_X_E, ARC_Y_N, R_OUT, 0, -Math.PI * 0.5, W_EXP, 3);
-  // Inner Loop (CW) 4 corner arcs (3 lanes)
-  addArcViaduct(elevatedRoadPolygons, elevatedCenterlines, lanes, ARC_X_E, ARC_Y_N, R_IN, -Math.PI * 0.5, 0, W_EXP, 3);
-  addArcViaduct(elevatedRoadPolygons, elevatedCenterlines, lanes, ARC_X_E, ARC_Y_S, R_IN, 0, Math.PI * 0.5, W_EXP, 3);
-  addArcViaduct(elevatedRoadPolygons, elevatedCenterlines, lanes, ARC_X_W, ARC_Y_S, R_IN, Math.PI * 0.5, Math.PI, W_EXP, 3);
-  addArcViaduct(elevatedRoadPolygons, elevatedCenterlines, lanes, ARC_X_W, ARC_Y_N, R_IN, Math.PI, Math.PI * 1.5, W_EXP, 3);
+  // Outer Loop (CCW) 4 corner arcs (3 lanes + white shoulder edge line)
+  addArcViaduct(elevatedRoadPolygons, elevatedCenterlines, lanes, ARC_X_W, ARC_Y_N, R_OUT, -Math.PI * 0.5, -Math.PI, W_EXP, 3, 30, solidLines);
+  addArcViaduct(elevatedRoadPolygons, elevatedCenterlines, lanes, ARC_X_W, ARC_Y_S, R_OUT, Math.PI, Math.PI * 0.5, W_EXP, 3, 30, solidLines);
+  addArcViaduct(elevatedRoadPolygons, elevatedCenterlines, lanes, ARC_X_E, ARC_Y_S, R_OUT, Math.PI * 0.5, 0, W_EXP, 3, 30, solidLines);
+  addArcViaduct(elevatedRoadPolygons, elevatedCenterlines, lanes, ARC_X_E, ARC_Y_N, R_OUT, 0, -Math.PI * 0.5, W_EXP, 3, 30, solidLines);
+  // Inner Loop (CW) 4 corner arcs (3 lanes + white shoulder edge line)
+  addArcViaduct(elevatedRoadPolygons, elevatedCenterlines, lanes, ARC_X_E, ARC_Y_N, R_IN, -Math.PI * 0.5, 0, W_EXP, 3, 30, solidLines);
+  addArcViaduct(elevatedRoadPolygons, elevatedCenterlines, lanes, ARC_X_E, ARC_Y_S, R_IN, 0, Math.PI * 0.5, W_EXP, 3, 30, solidLines);
+  addArcViaduct(elevatedRoadPolygons, elevatedCenterlines, lanes, ARC_X_W, ARC_Y_S, R_IN, Math.PI * 0.5, Math.PI, W_EXP, 3, 30, solidLines);
+  addArcViaduct(elevatedRoadPolygons, elevatedCenterlines, lanes, ARC_X_W, ARC_Y_N, R_IN, Math.PI, Math.PI * 1.5, W_EXP, 3, 30, solidLines);
 
   // 4 Coordinated Interchanges (20 ramps total) matching 3-lane L1 outer lanes & 8-lane L0 outer lanes
   const rampDefs = [
@@ -629,7 +673,6 @@ export function buildMetropolisRingScenario() {
   // Natural flared acceleration/deceleration transitions, dashed merge/diverge lines & gore zones
   const goreZones = [];
   const mergeLines = [];
-  const solidLines = [];
   const rampTransitions = [];
   const addTransition = (rampIdx, kind, level, mx, my, dir, mainHalfW, tLen = 20, pLen = 10) => {
     const tr = buildRampTransition({

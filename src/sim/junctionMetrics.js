@@ -85,7 +85,7 @@ export class JunctionFlowMonitor {
           newlyEnteredIds.push(v.id);
         }
         const speed = Math.abs(v.v);
-        const waitingRed = Boolean(agents[i].waitingAtRedLight);
+        const waitingRed = Boolean(agents[i].waitingAtRedLight || agents[i].queuedBehindRedLight);
         if (speed < 0.8 && !waitingRed) {
           stoppedInBox++;
           const stopDwell = (entry.carStopDwell.get(v.id) || 0) + dtSample;
@@ -187,7 +187,7 @@ export class JunctionFlowMonitor {
             }
 
             for (let i = 0; i < agents.length; i++) {
-              if (agents[i].waitingAtRedLight === true) continue;
+              if (agents[i].waitingAtRedLight === true || agents[i].queuedBehindRedLight === true) continue;
               const v = agents[i].vehicle || agents[i];
               const speed = Math.abs(v.v);
               const fx = Math.cos(v.theta);

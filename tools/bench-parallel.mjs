@@ -5,8 +5,9 @@ import { ParallelSimulationWorld } from '../src/parallel/parallelWorld.js';
 import { getDefaultWorkerCount } from '../src/parallel/workerBridge.js';
 
 const SCENARIO = process.env.SCENARIO || 'metropolis_ring';
-const AGENT_COUNT = Number(process.env.AGENTS || 110);
+const AGENT_COUNT = Number(process.env.AGENTS || 240);
 const WARMUP_STEPS = 25;
+const MAX_WARMUP_STEPS = 360;
 const BENCH_STEPS = 60;
 
 function readCpuFreqs() {
@@ -33,7 +34,10 @@ async function runSingleThread(label = '1T (sync)') {
   });
   const loadMs = performance.now() - t0;
 
-  for (let i = 0; i < WARMUP_STEPS; i++) world.step();
+  for (let i = 0; i < MAX_WARMUP_STEPS; i++) {
+    world.step();
+    if (i + 1 >= WARMUP_STEPS && world.stats.totalAgents >= AGENT_COUNT) break;
+  }
   const c0 = process.cpuUsage();
   const b0 = performance.now();
   for (let i = 0; i < BENCH_STEPS; i++) world.step();
@@ -72,7 +76,10 @@ async function runParallel(workerCount, useSharedBuffer, label) {
   const loadMs = performance.now() - t0;
 
   try {
-    for (let i = 0; i < WARMUP_STEPS; i++) await world.step();
+    for (let i = 0; i < MAX_WARMUP_STEPS; i++) {
+      await world.step();
+      if (i + 1 >= WARMUP_STEPS && world.stats.totalAgents >= AGENT_COUNT) break;
+    }
     let wMinSum = 0;
     let wMaxSum = 0;
     const c0 = process.cpuUsage();

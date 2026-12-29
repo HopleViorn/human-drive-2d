@@ -41,6 +41,8 @@ import {
   FLAG_ACTIVE,
   FLAG_BORROWED_LANE,
   FLAG_PHANTOM_ACTIVE,
+  FLAG_QUEUED_RED,
+  FLAG_WAITING_QUEUE,
   VEH_OFF_VEHICLE_TYPE_ID,
   VEH_OFF_CIRCLE_COUNT,
   VEH_OFF_TRAILER_THETA,
@@ -728,6 +730,7 @@ export class ParallelSimulationWorld {
       presetId: opts.presetId,
       driverParams: { ...opts.driverParams },
       baseRuleWeight: opts.baseRuleWeight !== undefined ? opts.baseRuleWeight : opts.driverParams.ruleWeight,
+      baseSvo: opts.baseSvo !== undefined ? opts.baseSvo : (opts.driverParams.svo ?? 0.45),
       seed: opts.seed,
       slotIdx: opts.slotIdx,
       workerId: opts.workerId,
@@ -744,10 +747,14 @@ export class ParallelSimulationWorld {
       lastPlanMs: 0,
       stuckTotalSec: 0,
       waitingAtRedLight: false,
+      queuedBehindRedLight: false,
+      waitingInQueue: false,
       hybridTriggers: 0,
       phantomTriggers: 0,
       roadClass: 0,
       lastPerception: createEmptyPerception(),
+      lastInteractions: [],
+      lastLaneSummary: null,
       hybridPath: [],
       mppi: { lastSamples: [], lastBestTraj: [] },
     };
@@ -813,6 +820,7 @@ export class ParallelSimulationWorld {
         ...base,
         targetSpeed,
         patienceSec: Math.max(0.7, base.patienceSec + (tm.rng() - 0.5) * 0.6),
+        svo: Math.max(-0.25, Math.min(1.0, (base.svo ?? 0.45) + (tm.rng() - 0.5) * 0.45)),
       };
       const spawnLv = spawn.level || 0;
       const spawnZ = this.costmap.sampleElevation(spawn.x, spawn.y, spawnLv);
@@ -850,6 +858,7 @@ export class ParallelSimulationWorld {
         presetId,
         driverParams,
         baseRuleWeight: driverParams.ruleWeight,
+        baseSvo: driverParams.svo,
         seed,
         slotIdx,
         workerId,
@@ -870,6 +879,7 @@ export class ParallelSimulationWorld {
         presetId,
         driverParams,
         baseRuleWeight: driverParams.ruleWeight,
+        baseSvo: driverParams.svo,
         seed,
         planSlot,
         routeIndex,
@@ -1114,6 +1124,7 @@ export class ParallelSimulationWorld {
       presetId: this.presetId,
       driverParams: this.driverParams,
       baseRuleWeight: this.driverParams.ruleWeight,
+      baseSvo: this.driverParams.svo,
       seed: this.seed,
       slotIdx: egoSlot,
       workerId: egoAssign.workerId,
@@ -1131,6 +1142,7 @@ export class ParallelSimulationWorld {
       presetId: this.presetId,
       driverParams: { ...this.driverParams },
       baseRuleWeight: this.driverParams.ruleWeight,
+      baseSvo: this.driverParams.svo,
       seed: this.seed,
       planSlot: egoAssign.planSlot,
       goal: { x: this.scenario.goal.x, y: this.scenario.goal.y, radius: goalRadius, level: goalLevel },
@@ -1243,15 +1255,25 @@ export class ParallelSimulationWorld {
   setInspectedAgent(id) {
     if (id === 'ego') {
       this.inspectedAgentId = 'ego';
+      for (const a of this._mirrorBySlot.values()) {
+        if (!a.isEgo && a.lastInteractions && a.lastInteractions.length > 0) a.lastInteractions = [];
+        if (!a.isEgo && a.lastLaneSummary !== null) a.lastLaneSummary = null;
+      }
       return true;
     }
+    let found = false;
     for (const a of this._mirrorBySlot.values()) {
       if (a.vehicle.id === id) {
-        this.inspectedAgentId = id;
-        return true;
+        found = true;
       }
     }
-    return false;
+    if (!found) return false;
+    this.inspectedAgentId = id;
+    for (const a of this._mirrorBySlot.values()) {
+      if (a.vehicle.id !== id && a.lastInteractions && a.lastInteractions.length > 0) a.lastInteractions = [];
+      if (a.vehicle.id !== id && a.lastLaneSummary !== null) a.lastLaneSummary = null;
+    }
+    return true;
   }
 
   findAnyAgentAt(x, y, maxDist = 3.6) {
@@ -1327,12 +1349,14 @@ export class ParallelSimulationWorld {
     this.egoController.presetId = presetId;
     this.egoController.driverParams = { ...DRIVER_PRESETS[presetId] };
     this.egoController.baseRuleWeight = this.driverParams.ruleWeight;
+    this.egoController.baseSvo = this.driverParams.svo;
     this._pendingOps[this.egoController.workerId].push({
       kind: 'setParams',
       slotIdx: 0,
       presetId,
       driverParams: { ...this.driverParams },
       baseRuleWeight: this.driverParams.ruleWeight,
+      baseSvo: this.driverParams.svo,
     });
   }
 
@@ -1342,6 +1366,10 @@ export class ParallelSimulationWorld {
     this.egoController.driverParams[key] = v;
     if (key === 'ruleWeight') {
       this.setFleetLawfulness(v);
+      return;
+    }
+    if (key === 'svo') {
+      this.setFleetSvo(v);
       return;
     }
     this._pendingOps[this.egoController.workerId].push({
@@ -1375,6 +1403,32 @@ export class ParallelSimulationWorld {
     }
   }
 
+  setFleetSvo(svo) {
+    const base = DRIVER_PRESETS[this.presetId]?.svo ?? 0.45;
+    const clamped = Math.max(-0.25, Math.min(1.0, Number(svo)));
+    const delta = clamped - base;
+    this.driverParams.svo = clamped;
+    this.egoController.driverParams.svo = clamped;
+    for (const m of this._mirrorBySlot.values()) {
+      if (m.isEgo) {
+        this._pendingOps[m.workerId].push({
+          kind: 'setParams',
+          slotIdx: 0,
+          svo: clamped,
+        });
+      } else {
+        const baseA = m.baseSvo !== undefined ? m.baseSvo : (m.driverParams.svo ?? 0.45);
+        const nextSvo = Math.max(-0.25, Math.min(1.0, baseA + delta));
+        m.driverParams.svo = nextSvo;
+        this._pendingOps[m.workerId].push({
+          kind: 'setParams',
+          slotIdx: m.slotIdx,
+          svo: nextSvo,
+        });
+      }
+    }
+  }
+
   setTrafficLightsEnabled(enabled) {
     this.trafficLights.setEnabled(enabled);
     if (this.trafficState) {
@@ -1384,6 +1438,8 @@ export class ParallelSimulationWorld {
       this._prevRedStopIds.clear();
       for (const m of this._mirrorBySlot.values()) {
         m.waitingAtRedLight = false;
+        m.queuedBehindRedLight = false;
+        m.waitingInQueue = false;
       }
     }
     for (let w = 0; w < this.workerCount; w++) {
@@ -2120,9 +2176,14 @@ export class ParallelSimulationWorld {
       m.roadClass = resBuf[rOff + 9] | 0;
       const plannedThisStep = resBuf[rOff + 5] === 1;
       const waitingRed = Boolean(flags & FLAG_WAITING_RED);
+      const queuedRed = Boolean(flags & FLAG_QUEUED_RED);
+      const waitingQueue = Boolean(flags & FLAG_WAITING_QUEUE);
       const wrongWay = Boolean(flags & FLAG_WRONG_WAY);
       const borrowedLane = Boolean(flags & FLAG_BORROWED_LANE);
       const phantomActive = Boolean(flags & FLAG_PHANTOM_ACTIVE);
+
+      m.queuedBehindRedLight = queuedRed;
+      m.waitingInQueue = waitingQueue;
 
       if (waitingRed) {
         m.waitingAtRedLight = true;
@@ -2147,6 +2208,13 @@ export class ParallelSimulationWorld {
         this.stats.lastPlanMs = m.lastPlanMs;
         if (phantomActive) this.stats.phantomTriggers++;
         if (wrongWay && Math.abs(m.vehicle.v) > 1.0) this.stats.laneBorrowDetected = true;
+      }
+
+      if (sIdx !== inspectedSlot && m.lastInteractions && m.lastInteractions.length > 0) {
+        m.lastInteractions = [];
+      }
+      if (sIdx !== inspectedSlot && m.lastLaneSummary !== null) {
+        m.lastLaneSummary = null;
       }
 
       if (this.exportAllPlans && plannedThisStep && sIdx !== inspectedSlot) {
@@ -2174,6 +2242,15 @@ export class ParallelSimulationWorld {
       if (m) {
         m.mode = inspectedOverlay.mode;
         m.lastPlanMs = inspectedOverlay.lastPlanMs;
+        m.lastInteractions = inspectedOverlay.slotIdx === inspectedSlot
+          ? (inspectedOverlay.lastInteractions || [])
+          : [];
+        m.lastLaneSummary = inspectedOverlay.slotIdx === inspectedSlot
+          ? (inspectedOverlay.laneSummary || null)
+          : null;
+        if (inspectedOverlay.svo !== undefined && m.driverParams) {
+          m.driverParams.svo = inspectedOverlay.svo;
+        }
         m.mppi.lastSamples = inspectedOverlay.lastSamples;
         m.mppi.lastBestTraj = inspectedOverlay.lastBestTraj;
         m.hybridPath = inspectedOverlay.hybridPath;

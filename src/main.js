@@ -22,6 +22,9 @@ const descEl = document.getElementById('scenarioDesc');
 const telMode = document.getElementById('telMode');
 const telTarget = document.getElementById('telTarget');
 const telVehicleType = document.getElementById('telVehicleType');
+const telNegotiation = document.getElementById('telNegotiation');
+const telLaneChip = document.getElementById('telLaneChip');
+const telLane = document.getElementById('telLane');
 const telRoadClass = document.getElementById('telRoadClass');
 const telEngine = document.getElementById('telEngine');
 const telAgents = document.getElementById('telAgents');
@@ -281,6 +284,8 @@ function buildSliders() {
       valEl.textContent = activeSpec.formatDisplay(raw);
       if (meta.key === 'ruleWeight') {
         world.setFleetLawfulness(raw);
+      } else if (meta.key === 'svo') {
+        world.setFleetSvo(raw);
       }
     });
 
@@ -799,7 +804,7 @@ function updateTelemetry() {
 
   telMode.textContent = inspected.mode;
   telMode.className = 'chip mode';
-  if (inspected.mode === '紧急避障' || inspected.mode === '红灯排队') telMode.classList.add('danger');
+  if (inspected.mode === '紧急避障' || inspected.mode === '红灯等待' || inspected.mode === '红灯排队') telMode.classList.add('danger');
   else if (
     inspected.mode === '盲区减速' ||
     inspected.mode === '借道绕行' ||
@@ -808,9 +813,11 @@ function updateTelemetry() {
     inspected.mode === '借道等待' ||
     inspected.mode === '环岛让行' ||
     inspected.mode === '转弯让直' ||
-    inspected.mode === '防堵等待' ||
     inspected.mode === '让速等待' ||
     inspected.mode === '礼让行人' ||
+    inspected.mode === '礼让并线' ||
+    inspected.mode === '排队等待' ||
+    inspected.mode === '变道加塞' ||
     inspected.mode === '匝道汇入' ||
     inspected.mode === '主路让行'
   ) telMode.classList.add('warn');
@@ -822,6 +829,89 @@ function updateTelemetry() {
     const vt = getVehicleType ? getVehicleType(vKey === undefined || vKey === null ? 'car' : vKey) : null;
     const targetTag = inspected.isEgo ? '主车' : inspected.vehicle.id;
     telVehicleType.textContent = `${targetTag} · ${vt ? vt.label : '小轿车'}`;
+  }
+  if (telNegotiation) {
+    const inter = inspected.lastInteractions || [];
+    if (inter.length === 0) {
+      telNegotiation.textContent = '无';
+      telNegotiation.title = '';
+    } else {
+      const p = inter[0];
+      const pid = p.id === 'ego' ? '主车' : p.id;
+      const extra = inter.length > 1 ? ` (+${inter.length - 1})` : '';
+      telNegotiation.textContent = `${p.label} · ${pid}${extra}`;
+      const svoVal = inspected.driverParams?.svo;
+      const lines = inter.map((it) => {
+        const tid = it.id === 'ego' ? '主车' : it.id;
+        const sc = it.socialCost > 0.5 ? ` SVO代价 ${it.socialCost.toFixed(0)}` : '';
+        return `${it.label} · ${tid} (×${(it.priorityMul || 1).toFixed(2)}${sc})`;
+      });
+      if (Number.isFinite(svoVal)) lines.push(`观察车 SVO: ${svoVal.toFixed(2)}`);
+      telNegotiation.title = lines.join('\n');
+    }
+  }
+  if (telLane) {
+    const LANE_TURN_MAP = {
+      L: '左',
+      S: '直',
+      R: '右',
+      LS: '左直',
+      SR: '直右',
+      LR: '左右',
+      LSR: '全向',
+    };
+    const TURN_TYPE_MAP = {
+      left: '左转',
+      right: '右转',
+      straight: '直行',
+      uturn: '掉头',
+    };
+    const REASON_MAP = {
+      keep: '保持',
+      blockage: '绕障',
+      junction_cut_in: '加塞',
+      junction_turn: '转向选道',
+      lane_balance: '选空道',
+      overtake: '超车',
+      heavy_keep_right: '大车靠右',
+    };
+    const ls = inspected.lastLaneSummary || (inspected.getLaneSummary ? inspected.getLaneSummary(world.costmap) : null);
+    if (telLaneChip) telLaneChip.classList.remove('warn');
+    if (!ls || (!ls.onRoad && !ls.inBox)) {
+      telLane.textContent = '--';
+      if (telLaneChip) telLaneChip.title = '';
+    } else if (ls.inBox) {
+      const tt = ls.turnType ? TURN_TYPE_MAP[ls.turnType] || '' : '';
+      telLane.textContent = tt ? `路口内·${tt}` : '路口内';
+      if (telLaneChip) telLaneChip.title = `位于路口内部${tt ? ` (${tt})` : ''}`;
+    } else {
+      const lc = ls.laneCount || 1;
+      const cur1 = ls.currentLane + 1;
+      const tgt1 = ls.targetLane + 1;
+      const curTurnCode = ls.laneTurns && ls.laneTurns[ls.currentLane] ? ls.laneTurns[ls.currentLane] : '';
+      const tgtTurnCode = ls.laneTurns && ls.laneTurns[ls.targetLane] ? ls.laneTurns[ls.targetLane] : '';
+      const curTurnLabel = LANE_TURN_MAP[curTurnCode] || '';
+      const tgtTurnLabel = LANE_TURN_MAP[tgtTurnCode] || '';
+      if (ls.targetLane !== ls.currentLane && ls.targetLane >= 0) {
+        telLane.textContent = `${cur1}→${tgt1}/${lc}道${tgtTurnLabel ? `(${tgtTurnLabel})` : ''}`;
+      } else {
+        telLane.textContent = `${cur1}/${lc}道${curTurnLabel ? `(${curTurnLabel})` : ''}`;
+      }
+      if (telLaneChip) {
+        if (ls.inWrongLane) telLaneChip.classList.add('warn');
+        const tip = [
+          `当前车道: ${cur1}/${lc}${curTurnLabel ? ` (${curTurnLabel})` : ''}`,
+          `目标车道: ${tgt1}/${lc}${tgtTurnLabel ? ` (${tgtTurnLabel})` : ''}`,
+        ];
+        if (ls.allowedLanes && ls.allowedLanes.length > 0) {
+          tip.push(`允许车道: ${ls.allowedLanes.map((idx) => idx + 1).join(', ')}/${lc}`);
+        }
+        const reasonText = REASON_MAP[ls.reason] || ls.reason || '保持';
+        tip.push(`变道状态: ${ls.state || 'KEEP'} · ${reasonText}`);
+        if (ls.inWrongLane) tip.push('状态: 当前不在目标转向允许车道');
+        telLaneChip.title = tip.join('\n');
+      }
+    }
   }
   if (telRoadClass) {
     const lv = inspected.vehicle.level || 0;

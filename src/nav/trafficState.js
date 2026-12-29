@@ -268,7 +268,9 @@ export class TrafficStateEstimator {
         const isSignalized = lightsOn && (edge.signalDelaySec || 0) > 0;
 
         if (isSignalized && spd < 2.2 && distToEnd <= RED_QUEUE_DIST_M) {
-          const agentWaitingRed = Boolean(agents && agents[i] && agents[i].waitingAtRedLight === true);
+          const agentWaitingRed = Boolean(
+            agents && agents[i] && (agents[i].waitingAtRedLight === true || agents[i].queuedBehindRedLight === true)
+          );
           if (agentWaitingRed || this._isEdgeApproachRed(edge, v, trafficLights, simTime)) {
             redWaitCount[e]++;
             continue;

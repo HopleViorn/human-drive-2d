@@ -57,11 +57,13 @@ export const FLAG_WRONG_WAY = 8;
 export const FLAG_ACTIVE = 16;
 export const FLAG_BORROWED_LANE = 32;
 export const FLAG_PHANTOM_ACTIVE = 64;
+export const FLAG_QUEUED_RED = 128;
+export const FLAG_WAITING_QUEUE = 256;
 
 export const MODE_NAMES = [
   'MPPI 巡航',
   '到达目标',
-  '红灯排队',
+  '红灯等待',
   '紧急避障',
   '借道绕行',
   '盲区减速',
@@ -70,12 +72,14 @@ export const MODE_NAMES = [
   '借道等待',
   '环岛让行',
   '转弯让直',
-  '防堵等待',
   '让速等待',
   '礼让行人',
   'Hybrid A* 脱困',
   '匝道汇入',
   '主路让行',
+  '礼让并线',
+  '排队等待',
+  '变道加塞',
 ];
 
 const MODE_TO_ID = new Map();

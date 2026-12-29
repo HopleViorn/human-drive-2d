@@ -347,8 +347,8 @@ export function vehicleCircleMinDist(a, b, aBuf = circlesA, bBuf = circlesB) {
 }
 
 function sampleWallEdge(costmap, x, y, level) {
-  const distance = costmap.sampleWallDist(x, y, level);
-  return distance < (costmap.cellSize ?? 1.25) && !costmap.isWalkableWorld(x, y, level) ? -0.2 : distance;
+  if (!costmap.isWalkableWorld(x, y, level)) return -0.2;
+  return costmap.sampleWallDist(x, y, level);
 }
 
 export function sampleBodyWallClearance(costmap, x, y, cos, sin, halfLength, halfWidth, level, center = costmap.sampleWallDist(x, y, level)) {

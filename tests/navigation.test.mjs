@@ -15,7 +15,6 @@ import { ParallelSimulationWorld } from '../src/parallel/parallelWorld.js';
 import { getDefaultWorkerCount } from '../src/parallel/workerBridge.js';
 
 const ENABLED_SCENARIOS = [
-  'urban_grid',
   'hierarchical_city',
   'cloverleaf_interchange',
   'metropolis_ring',
@@ -98,8 +97,8 @@ test('RoadGraph builds cleanly for all enabled network scenarios and routes key 
   }
 });
 
-test('RoadGraph roundabouts on urban_grid and metropolis_ring have CCW tangents', () => {
-  for (const id of ['urban_grid', 'metropolis_ring']) {
+test('RoadGraph roundabouts on metropolis_ring have CCW tangents', () => {
+  for (const id of ['metropolis_ring']) {
     const scenario = createScenario(id);
     const rg = buildRoadGraph(scenario);
     assert.ok(rg.roundabouts.length >= 1, `${id}: expected >= 1 roundabout`);
@@ -131,7 +130,7 @@ test('RoadGraph is disabled on the 4 small non-network scenarios', () => {
 });
 
 test('RoadGraph serialize() and RoadGraph.fromSerialized() round-trip cleanly', () => {
-  for (const id of ['urban_grid', 'metropolis_ring']) {
+  for (const id of ['hierarchical_city', 'metropolis_ring']) {
     const scenario = createScenario(id);
     const rg = buildRoadGraph(scenario);
     const hydrated = RoadGraph.fromSerialized(rg.serialize());
@@ -163,7 +162,7 @@ test('RoadGraph serialize() and RoadGraph.fromSerialized() round-trip cleanly', 
 // ---------------------------------------------------------------------------
 
 test('TrafficStateEstimator detects congestion, NavSession reroutes, and setCongestionAware(false) resets travelTime', () => {
-  const scenario = createScenario('urban_grid');
+  const scenario = createScenario('metropolis_ring');
   const costmap = new CostMap(scenario);
   const rg = buildRoadGraph(scenario, costmap);
   const estimator = new TrafficStateEstimator(rg);
@@ -182,10 +181,10 @@ test('TrafficStateEstimator detects congestion, NavSession reroutes, and setCong
     y: scenario.egoStart.y,
     theta: scenario.egoStart.theta,
     v: 5.0,
-    level: 0,
+    level: scenario.egoStart.level || 0,
   };
   assert.equal(session.planGoal(ego, scenario.goal, estimator.edgeTravelTime, 0), true);
-  assert.ok(session.route.edgeIds.length >= 3, 'Expected multi-edge route on urban_grid');
+  assert.ok(session.route.edgeIds.length >= 3, 'Expected multi-edge route on metropolis_ring');
 
   // Choose the mainline arterial segment right after start edge (jam 2 consecutive edges on the corridor)
   const jamEdgeId = session.route.edgeIds[1];
@@ -265,9 +264,9 @@ test('TrafficStateEstimator detects congestion, NavSession reroutes, and setCong
 test('planTbtRoute diversifies comparable O-D routes across seeds and is deterministic per seed', () => {
   const cases = [
     {
-      id: 'urban_grid',
-      start: createScenario('urban_grid').entryPortals[1], // 东上入口
-      goal: createScenario('urban_grid').exitPortals[8],   // 南中出口
+      id: 'hierarchical_city',
+      start: createScenario('hierarchical_city').entryPortals.find((p) => p.label === '北西入(外)'),
+      goal: createScenario('hierarchical_city').exitPortals.find((p) => p.label === '南东出'),
     },
     {
       id: 'metropolis_ring',
@@ -358,43 +357,36 @@ test('CorridorFlowField whole-road mask, junction steering, undirected bypass, c
 
   // (b) At a junction on the route, target exit arm has strictly lower sampleDist than non-target exit arm
   //     and JunctionGuideResolver selects the TBT target exit leg naturally.
-  const ugScenario = createScenario('urban_grid');
-  const ugCm = new CostMap(ugScenario);
-  const ugRg = buildRoadGraph(ugScenario, ugCm);
-  const ugCache = new CorridorFlowFieldCache(64);
-  const ugRoute = planTbtRoute(ugRg, ugScenario.egoStart, ugScenario.goal, null, { seed: 2026 });
-  assertFiniteRoute(ugRoute, 'urban_grid junction');
-
   let jTurnIdx = -1;
-  for (let i = 0; i < ugRoute.edgeIds.length - 1; i++) {
-    const eA = ugRg.edges[ugRoute.edgeIds[i]];
-    const eB = ugRg.edges[ugRoute.edgeIds[i + 1]];
+  for (let i = 0; i < route.edgeIds.length - 1; i++) {
+    const eA = rg.edges[route.edgeIds[i]];
+    const eB = rg.edges[route.edgeIds[i + 1]];
     if (eA.junctionToIdx >= 0 && eA.junctionToIdx === eB.junctionFromIdx) {
-      const j = ugRg.junctions[eA.junctionToIdx];
+      const j = rg.junctions[eA.junctionToIdx];
       if (j && j.legs.length >= 3) {
         jTurnIdx = i;
         break;
       }
     }
   }
-  assert.ok(jTurnIdx >= 0, 'Expected a junction transition on urban_grid route');
-  const inEdge = ugRg.edges[ugRoute.edgeIds[jTurnIdx]];
-  const outEdge = ugRg.edges[ugRoute.edgeIds[jTurnIdx + 1]];
+  assert.ok(jTurnIdx >= 0, 'Expected a junction transition on metropolis_ring route');
+  const inEdge = rg.edges[route.edgeIds[jTurnIdx]];
+  const outEdge = rg.edges[route.edgeIds[jTurnIdx + 1]];
   const jIdx = inEdge.junctionToIdx;
-  const junction = ugRg.junctions[jIdx];
-  const ugView = ugCache.getForRouteWindow(ugCm, ugRg, ugRoute, jTurnIdx);
+  const junction = rg.junctions[jIdx];
+  const jView = cache.getForRouteWindow(costmap, rg, route, jTurnIdx);
 
   const targetLeg = junction.legs[outEdge.outLegIdx];
   const targetProbeX = junction.x + targetLeg.dirX * (targetLeg.mouthDist + 10.0) + (-targetLeg.dirY) * (targetLeg.halfRoad * 0.5);
   const targetProbeY = junction.y + targetLeg.dirY * (targetLeg.mouthDist + 10.0) + targetLeg.dirX * (targetLeg.halfRoad * 0.5);
-  const targetDist = ugView.sampleDist(targetProbeX, targetProbeY, junction.level);
+  const targetDist = jView.sampleDist(targetProbeX, targetProbeY, junction.level);
 
   const nonTargetLegs = junction.legs.filter((_, li) => li !== outEdge.outLegIdx && li !== inEdge.inLegIdx);
   assert.ok(nonTargetLegs.length >= 1, 'Expected at least one non-target exit leg');
   for (const ntLeg of nonTargetLegs) {
     const ntX = junction.x + ntLeg.dirX * (ntLeg.mouthDist + 10.0) + (-ntLeg.dirY) * (ntLeg.halfRoad * 0.5);
     const ntY = junction.y + ntLeg.dirY * (ntLeg.mouthDist + 10.0) + ntLeg.dirX * (ntLeg.halfRoad * 0.5);
-    const ntDist = ugView.sampleDist(ntX, ntY, junction.level);
+    const ntDist = jView.sampleDist(ntX, ntY, junction.level);
     assert.ok(
       targetDist < ntDist,
       `Expected target exit dist (${targetDist.toFixed(2)}) < non-target exit dist (${ntDist.toFixed(2)})`
@@ -402,8 +394,8 @@ test('CorridorFlowField whole-road mask, junction steering, undirected bypass, c
   }
 
   // Verify JunctionGuideResolver naturally picks the TBT exit leg
-  const resolver = new JunctionGuideResolver(ugCm.junctions);
-  const inEnd = ugRg.getEdgePointAtS(inEdge.id, Math.max(0, inEdge.length - 4.0));
+  const resolver = new JunctionGuideResolver(costmap.junctions);
+  const inEnd = rg.getEdgePointAtS(inEdge.id, Math.max(0, inEdge.length - 4.0));
   const approachVeh = {
     x: inEnd.x + (-inEnd.dy) * (inEdge.halfWidth * 0.5),
     y: inEnd.y + inEnd.dx * (inEdge.halfWidth * 0.5),
@@ -411,7 +403,7 @@ test('CorridorFlowField whole-road mask, junction steering, undirected bypass, c
     v: 5.0,
     level: junction.level,
   };
-  const resolved = resolver.resolveForAgent(approachVeh, ugView, null);
+  const resolved = resolver.resolveForAgent(approachVeh, jView, null);
   assert.ok(resolved, 'Expected JunctionGuideResolver to resolve a turn guide');
   assert.equal(resolved.outLegIdx, outEdge.outLegIdx, 'Expected JunctionGuideResolver to pick TBT target exit leg');
 
@@ -465,8 +457,8 @@ test('CorridorFlowField whole-road mask, junction steering, undirected bypass, c
 // 5. Single-thread & Parallel worker integration + bit-exact scaling determinism
 // ---------------------------------------------------------------------------
 
-test('SimulationWorld reaches goal cleanly via TBT NavSession on urban_grid and hierarchical_city, and falls back on five_way', () => {
-  for (const id of ['urban_grid', 'hierarchical_city']) {
+test('SimulationWorld reaches goal cleanly via TBT NavSession on hierarchical_city, and falls back on five_way', () => {
+  for (const id of ['hierarchical_city']) {
     const world = new SimulationWorld({
       scenarioId: id,
       agentCount: 1,
@@ -516,7 +508,7 @@ for (const useSharedBuffer of [true, false]) {
   const mode = useSharedBuffer ? 'SAB' : 'Msg';
   test(`ParallelSimulationWorld (${mode}) keeps bit-exact trajectories across 2->4->1 scaling and exports navSummary`, async (t) => {
     const options = {
-      scenarioId: 'urban_grid',
+      scenarioId: 'hierarchical_city',
       agentCount: 16,
       workerCount: 2,
       useSharedBuffer,
@@ -566,40 +558,41 @@ for (const useSharedBuffer of [true, false]) {
 // 6. Directional traffic lights (protected left-turn + overlap right-turn)
 // ---------------------------------------------------------------------------
 
-test('Directional traffic lights: urban_grid keeps 18s shared-left cycle; metropolis_ring 6x8 uses 26s protected-left + overlap-right cycle', () => {
-  // urban_grid 2-lane light
-  const ug = createScenario('urban_grid');
-  const ugTlm = new TrafficLightManager(ug);
-  const ugLight = ug.trafficLights.find((l) => l.ewLanesPerDir === 2 && l.nsLanesPerDir === 2);
-  assert.ok(ugLight, 'Expected 2-lane x 2-lane light on urban_grid');
-  const ugState2 = ugTlm.getLightState({ ...ugLight, phaseOffset: 0 }, 2.0);
-  assert.equal(ugState2.cycleSec, 18.0, 'Expected urban_grid 2-lane light cycleSec === 18.0');
-  assert.equal(ugState2.ew, 'green');
-  assert.equal(ugState2.ns, 'red');
-  assert.equal(ugState2.ewType, 'single');
-  assert.equal(ugState2.nsType, 'single');
-  assert.equal(ugState2.ewDir.left, 'green', 'Expected shared-left green on urban_grid');
-  assert.equal(ugState2.ewDir.straight, 'green');
-  assert.equal(ugState2.ewDir.right, 'green');
-  assert.equal(ugState2.nsDir.left, 'red');
-  assert.equal(ugState2.nsDir.straight, 'red');
-  assert.equal(ugState2.nsDir.right, 'uncontrolled', 'Single light must NOT control right turn on red');
+test('Directional traffic lights: hierarchical_city keeps 18s shared-left cycle; metropolis_ring 6x8 uses 26s protected-left + overlap-right cycle', () => {
+  // hierarchical_city 2-lane light
+  const hc = createScenario('hierarchical_city');
+  const hcTlm = new TrafficLightManager(hc);
+  const hcLight = hc.trafficLights.find((l) => l.ewLanesPerDir === 2 && l.nsLanesPerDir === 2);
+  assert.ok(hcLight, 'Expected 2-lane x 2-lane light on hierarchical_city');
+  const hcState2 = hcTlm.getLightState({ ...hcLight, phaseOffset: 0 }, 2.0);
+  assert.equal(hcState2.cycleSec, 18.0, 'Expected hierarchical_city 2-lane light cycleSec === 18.0');
+  assert.equal(hcState2.ew, 'green');
+  assert.equal(hcState2.ns, 'red');
+  assert.equal(hcState2.ewType, 'single');
+  assert.equal(hcState2.nsType, 'single');
+  assert.equal(hcState2.ewDir.left, 'green', 'Expected shared-left green on hierarchical_city');
+  assert.equal(hcState2.ewDir.straight, 'green');
+  assert.equal(hcState2.ewDir.right, 'green');
+  assert.equal(hcState2.nsDir.left, 'red');
+  assert.equal(hcState2.nsDir.straight, 'red');
+  assert.equal(hcState2.nsDir.right, 'uncontrolled', 'Single light must NOT control right turn on red');
 
-  const ugApp = ug.trafficLights[0].approaches.find((a) => a.axis === 'ns' && a.ny > 0.9);
-  if (ugApp) {
-    const ugRightVeh = { x: ugApp.x, y: ugApp.y - 10.0, theta: Math.PI * 0.5, v: 4.0, level: 0 };
+  const hcApp = hcLight.approaches.find((a) => a.axis === 'ns' && a.ny > 0.9);
+  if (hcApp) {
+    const hcRightVeh = { x: hcApp.x, y: hcApp.y - 10.0, theta: Math.PI * 0.5, v: 4.0, level: 0 };
+    const tOffset = -(hcLight.phaseOffset || 0);
     assert.equal(
-      ugTlm.getActiveStopLinesForAgent(ugRightVeh, 2.0, 'right').length,
+      hcTlm.getActiveStopLinesForAgent(hcRightVeh, tOffset + 2.0, 'right').length,
       0,
       'Single light must NOT block right turn with a red stop line'
     );
     assert.equal(
-      ugTlm.isPointAtGreenIntersection(ug.trafficLights[0].x, ug.trafficLights[0].y, ugRightVeh, 2.0, 'right'),
+      hcTlm.isPointAtGreenIntersection(hcLight.x, hcLight.y, hcRightVeh, tOffset + 2.0, 'right'),
       false,
       'Uncontrolled right turn on red must NOT report green priority'
     );
     assert.ok(
-      ugTlm.getActiveStopLinesForAgent(ugRightVeh, 2.0, 'straight').length > 0,
+      hcTlm.getActiveStopLinesForAgent(hcRightVeh, tOffset + 2.0, 'straight').length > 0,
       'Single light must still block straight traffic on red'
     );
   }
@@ -734,7 +727,7 @@ test('Live metropolis_ring simulation: left-turn car stops during left-red and c
 });
 
 test('TrafficStateEstimator ignores normal red-light queues, flags overflow/stalls, and clears delay when lights disabled', () => {
-  const scenario = createScenario('urban_grid');
+  const scenario = createScenario('hierarchical_city');
   const cm = new CostMap(scenario);
   const rg = buildRoadGraph(scenario, cm);
   const tlm = new TrafficLightManager(scenario);
@@ -808,24 +801,24 @@ test('TrafficStateEstimator ignores normal red-light queues, flags overflow/stal
 });
 
 test('Opposite-side goal on two-way road plans next-junction U-turn and completes it in metropolis_ring', () => {
-  // 1. Check urban_grid routing & corridor isolation
-  const ug = createScenario('urban_grid');
-  const ugCm = new CostMap(ug);
-  const ugRg = buildRoadGraph(ug, ugCm);
-  const ugCache = new CorridorFlowFieldCache(64);
-  const ebEdge = ugRg.edges.find((e) => e.isTwoWay && e.kind === 'road' && e.junctionToIdx >= 0 && e.length >= 45 && e.lanesPerDir >= 2);
-  assert.ok(ebEdge, 'Expected a two-way 4-lane road entering a junction on urban_grid');
-  const startPt = ugRg.getEdgePointAtS(ebEdge.id, ebEdge.length * 0.35);
-  const goalPt = ugRg.getEdgePointAtS(ebEdge.id, ebEdge.length * 0.45);
+  // 1. Check hierarchical_city routing & corridor isolation
+  const hc = createScenario('hierarchical_city');
+  const hcCm = new CostMap(hc);
+  const hcRg = buildRoadGraph(hc, hcCm);
+  const hcCache = new CorridorFlowFieldCache(64);
+  const ebEdge = hcRg.edges.find((e) => e.isTwoWay && e.kind === 'road' && e.junctionToIdx >= 0 && e.length >= 45 && e.lanesPerDir >= 2);
+  assert.ok(ebEdge, 'Expected a two-way 4-lane road entering a junction on hierarchical_city');
+  const startPt = hcRg.getEdgePointAtS(ebEdge.id, ebEdge.length * 0.35);
+  const goalPt = hcRg.getEdgePointAtS(ebEdge.id, ebEdge.length * 0.45);
   const rStart = { x: startPt.x + (-startPt.dy) * (ebEdge.halfWidth * 0.5), y: startPt.y + startPt.dx * (ebEdge.halfWidth * 0.5), theta: Math.atan2(startPt.dy, startPt.dx), level: 0 };
   const oppGoal = { x: goalPt.x + startPt.dy * (ebEdge.halfWidth * 0.5), y: goalPt.y - startPt.dx * (ebEdge.halfWidth * 0.5), level: 0 };
-  const ugUturnRoute = planTbtRoute(ugRg, rStart, oppGoal, null, { seed: 2026 });
-  assertFiniteRoute(ugUturnRoute, 'urban_grid opposite-side uturn');
+  const hcUturnRoute = planTbtRoute(hcRg, rStart, oppGoal, null, { seed: 2026 });
+  assertFiniteRoute(hcUturnRoute, 'hierarchical_city opposite-side uturn');
   assert.ok(
-    ugUturnRoute.maneuvers.some((m) => m.turnType === 'uturn'),
-    `Expected U-turn maneuver for opposite-side goal, got ${JSON.stringify(ugUturnRoute.maneuvers.map((m) => m.turnType))}`
+    hcUturnRoute.maneuvers.some((m) => m.turnType === 'uturn'),
+    `Expected U-turn maneuver for opposite-side goal, got ${JSON.stringify(hcUturnRoute.maneuvers.map((m) => m.turnType))}`
   );
-  const uView = ugCache.getForRouteWindow(ugCm, ugRg, ugUturnRoute, 0);
+  const uView = hcCache.getForRouteWindow(hcCm, hcRg, hcUturnRoute, 0);
   assert.equal(uView.isInsideCorridor(rStart.x, rStart.y, 0), true);
   assert.equal(uView.isInsideCorridor(oppGoal.x, oppGoal.y, 0), false, 'Opposite side must be outside outbound corridor');
   // Forward gradient along outbound lane should point toward the next junction, NOT across the centerline

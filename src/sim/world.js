@@ -315,6 +315,8 @@ export class SimulationWorld {
     this.driverParams = { ...DRIVER_PRESETS[presetId] };
     this.egoController.presetId = presetId;
     this.egoController.driverParams = { ...DRIVER_PRESETS[presetId] };
+    this.egoController.baseRuleWeight = this.driverParams.ruleWeight;
+    this.egoController.baseSvo = this.driverParams.svo;
   }
 
   setParam(key, value) {
@@ -323,6 +325,8 @@ export class SimulationWorld {
     this.egoController.driverParams[key] = v;
     if (key === 'ruleWeight') {
       this.setFleetLawfulness(v);
+    } else if (key === 'svo') {
+      this.setFleetSvo(v);
     }
   }
 
@@ -335,6 +339,8 @@ export class SimulationWorld {
       this._prevRedStopIds.clear();
       for (const a of this.getAllAgents()) {
         a.waitingAtRedLight = false;
+        a.queuedBehindRedLight = false;
+        a.waitingInQueue = false;
         a.activeStopLines = [];
       }
     }
@@ -348,6 +354,19 @@ export class SimulationWorld {
     for (let i = 0; i < this.trafficManager.agents.length; i++) {
       const a = this.trafficManager.agents[i];
       a.driverParams.ruleWeight = Math.max(0.1, Math.min(2.4, a.baseRuleWeight * scale));
+    }
+  }
+
+  setFleetSvo(svo) {
+    const base = DRIVER_PRESETS[this.presetId]?.svo ?? 0.45;
+    const clamped = Math.max(-0.25, Math.min(1.0, Number(svo)));
+    const delta = clamped - base;
+    this.driverParams.svo = clamped;
+    this.egoController.driverParams.svo = clamped;
+    for (let i = 0; i < this.trafficManager.agents.length; i++) {
+      const a = this.trafficManager.agents[i];
+      const baseA = a.baseSvo !== undefined ? a.baseSvo : (a.driverParams.svo ?? 0.45);
+      a.driverParams.svo = Math.max(-0.25, Math.min(1.0, baseA + delta));
     }
   }
 

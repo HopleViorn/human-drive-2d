@@ -1,5 +1,5 @@
 import { clamp, getVehicleProjection } from '../core/math.js';
-import { RULE_GEOMETRY, ROAD_CLASS, ROAD_CLASS_META, vehicleStopLineBuffer } from '../core/presets.js';
+import { RULE_GEOMETRY, ROAD_CLASS, ROAD_CLASS_META, getSvoMetrics, vehicleStopLineBuffer } from '../core/presets.js';
 import { getLaneCenterOffset } from '../map/costmap.js';
 import { PED_STATE_WAIT, PED_STATE_CROSSING } from '../parallel/protocol.js';
 import { getSignalColorForTurn } from '../sim/trafficLights.js';
@@ -165,6 +165,9 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
   const egoAtGreenLightBase = Boolean(opts.egoAtGreenLight);
   const ruleWeight = driverParams ? driverParams.ruleWeight : 1.0;
   const targetSpeed = driverParams ? driverParams.targetSpeed : 8.2;
+  const svoM = getSvoMetrics(driverParams);
+  const courtesyWaitSec = opts.courtesyWaitSec || 0;
+  const socialMul = clamp(1.0 + 0.18 * (svoM.svo - 0.45), 0.85, 1.15);
 
   const egoLevel = ego.level || 0;
   const egoZ = ego.z !== undefined ? ego.z : egoLevel;
@@ -295,7 +298,6 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
     hierarchyYield: false,
     turnType: turnGuide ? turnGuide.turnType : null,
     hasCrossingConflict: false,
-    boxBlockedYield: false,
     pedestrianYield: false,
     slowLeadInLane: laneDirective ? Boolean(laneDirective.slowLeadInLane) : false,
     adjLaneUnsafe: false,
@@ -307,6 +309,13 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
     yieldClearTime: 0,
     yieldBarrierGain: 0,
     yieldReason: null,
+    svo: svoM.svo,
+    svoPos: svoM.svoPos,
+    egoScale: svoM.egoScale,
+    courtesyYield: false,
+    courtesyTargetSpeed: Infinity,
+    isActivelyChangingLane: Boolean(laneDirective && (laneDirective.state === 'COMMITTED' || laneDirective.state === 'PREPARE' || laneDirective.allowOncomingBorrow)),
+    hasActiveRedStop: Boolean(opts.activeStopLines && opts.activeStopLines.length > 0),
     stopDirective,
     obstaclePriorities,
   };
@@ -412,7 +421,7 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
       }
       if (intruding) {
         ctx.yieldForOncomingIntruder = true;
-        setObsPriority(o.id, 1.50, 1.5, 'oncoming_intruder');
+        setObsPriority(o.id, 1.0 + 0.50 * socialMul, 1.5 * socialMul, 'oncoming_intruder');
         registerHardStop(Math.max(0, along - (8.0 + o.v * 1.1)), 3.2, 520.0, 'oncoming_intruder', fx, fy, null);
       }
     }
@@ -461,7 +470,7 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
         const etaObs = dObsToMerge / Math.max(2.5, o.v);
         if (etaObs >= etaEgo - 2.2 && etaObs <= etaEgo + 1.8) {
           ctx.rampMergeYield = true;
-          setObsPriority(o.id, 1.72, 1.8, 'ramp_merge_yield');
+          setObsPriority(o.id, 1.0 + 0.72 * socialMul, 1.8 * socialMul, 'ramp_merge_yield');
           registerHardStop(Math.max(0, mergeAheadDist - 6.0), clamp(etaObs + 0.8, 0.9, 2.2), 380.0, 'ramp_merge', fx, fy, null);
         }
       }
@@ -677,13 +686,41 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
       if (o.isPhantom) continue;
       if (!isPointInJunctionBox(guideJ, o.x, o.y, 0.3) && !isInOpenZone(costmap, o.x, o.y, o.level ?? egoLevel)) {
         setObsPriority(o.id, 0.72, 0, 'ego_in_box');
+      } else if (
+        ruleWeight >= 0.45 &&
+        turnGuide.turnType === 'left' &&
+        !isObsObservedStationary(o) &&
+        o.v > 1.0 &&
+        ruleWaitSec < 3.0
+      ) {
+        const oCos = Math.cos(o.theta);
+        const oSin = Math.sin(o.theta);
+        const cosRel = fx * oCos + fy * oSin;
+        const oppFarLeft = !turnGuide.nearSideLeft && cosRel < -0.35 && o.turnSignal === -1;
+        if (
+          oppFarLeft ||
+          (cosRel < 0.25 && conflictsWithGuide(ego, turnGuide, egoGuideS, o, oCos, oSin, predictedGuidePt))
+        ) {
+          const dEgoCenter = Math.hypot(ego.x - guideJ.x, ego.y - guideJ.y);
+          const dObsCenter = Math.hypot(o.x - guideJ.x, o.y - guideJ.y);
+          const dPair = Math.hypot(o.x - ego.x, o.y - ego.y);
+          if (
+            dPair < 28.0 &&
+            (dEgoCenter > dObsCenter + 1.2 ||
+              (Math.abs(dEgoCenter - dObsCenter) <= 1.2 && ego.v + 0.8 < o.v))
+          ) {
+            ctx.leftTurnYield = true;
+            ctx.yieldSpeedNotLane = true;
+            setObsPriority(o.id, 1.0 + 0.80 * socialMul, 2.0 * socialMul, 'left_turn_yield');
+            const stopD = oppFarLeft ? Math.max(0.5, dEgoCenter - 5.5) : Math.max(0.5, dPair - 6.8);
+            registerHardStop(stopD, 1.8, 440.0, 'left_turn', fx, fy, null);
+          }
+        }
       }
     }
   }
 
   if (hasGuideJ && egoApproachingJunction && egoApproachProj < inLeg.mouthDist + 22.0 && ruleWeight >= 0.45) {
-    let slowInBoxCount = 0;
-    const exitPt = turnGuide.points[turnGuide.points.length - 1];
     const guideMid = turnGuide.points[Math.floor(turnGuide.points.length * 0.5)];
     const allowedLanes = turnGuide.allowedLaneIndices;
     const wrongLeft =
@@ -705,42 +742,11 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
       if (Math.hypot(o.x - guideJ.x, o.y - guideJ.y) > guideJ.boxRadius + 16.0) continue;
 
       const obsStat = isObsObservedStationary(o);
-      // Exit clearance check
-      if (obsStat || o.v < 1.8) {
-        const ex = o.x - exitPt.x;
-        const ey = o.y - exitPt.y;
-        const alongExit = ex * exitPt.tx + ey * exitPt.ty;
-        const latExit = Math.abs(-ex * exitPt.ty + ey * exitPt.tx);
-        const exitProj = (o.x - guideJ.x) * outLeg.dirX + (o.y - guideJ.y) * outLeg.dirY;
-        let inExitLane = latExit < 2.25;
-        let blocked = greenApproach
-          ? exitProj >= outLeg.mouthDist && exitProj < outLeg.mouthDist + 6.5
-          : alongExit >= -2.5 && alongExit <= 7.5;
-        const length = vehicleTotalLength(ego);
-        if (length > 5.0 || vehicleTotalLength(o) > 5.0) {
-          const nx = -exitPt.ty;
-          const ny = exitPt.tx;
-          const center = exitPt.x * nx + exitPt.y * ny;
-          const halfWidth = (ego.width ?? 1.9) * 0.5 + 0.25;
-          const bounds = getVehicleProjection(o, nx, ny, scratch.bounds);
-          inExitLane = bounds.min < center + halfWidth && bounds.max > center - halfWidth;
-          getVehicleProjection(o, outLeg.dirX, outLeg.dirY, bounds);
-          const mouth = guideJ.x * outLeg.dirX + guideJ.y * outLeg.dirY + outLeg.mouthDist;
-          blocked = bounds.max >= mouth - 0.3 && bounds.min < mouth + length * 0.5 + 2.2;
-        }
-        if (blocked && inExitLane) {
-          ctx.boxBlockedYield = true;
-          hardBoxBlocked = true;
-          registerHardStop(distToEntryStop, 2.8, 460.0, 'box_blocked', entryDirX, entryDirY, entryWorldPt);
-        }
-      }
-
       const obsInBox = isPointInJunctionBox(guideJ, o.x, o.y, 0.3);
       if (obsInBox) {
         const oCos = Math.cos(o.theta);
         const oSin = Math.sin(o.theta);
         const cosRel = fx * oCos + fy * oSin;
-        if (obsStat || o.v < 1.5) slowInBoxCount++;
         if (greenApproach) {
           const obsAheadOfCenter = (o.x - guideJ.x) * fx + (o.y - guideJ.y) * fy;
           const oppLeftInBoxConflict =
@@ -761,21 +767,21 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
           ) {
             setObsPriority(
               o.id,
-              oppLeftInBoxConflict ? 1.80 : 1.55,
-              oppLeftInBoxConflict ? 2.0 : 1.0,
+              oppLeftInBoxConflict ? 1.0 + 0.80 * socialMul : 1.55,
+              oppLeftInBoxConflict ? 2.0 * socialMul : 1.0,
               oppLeftInBoxConflict ? 'left_turn_yield' : 'obs_in_box'
             );
             if (oppLeftInBoxConflict) {
               ctx.leftTurnYield = true;
             } else {
-              ctx.boxBlockedYield = true;
+              ctx.hasCrossingConflict = true;
             }
             hardBoxBlocked = true;
             registerHardStop(
               distToEntryStop,
               2.4,
               480.0,
-              oppLeftInBoxConflict ? 'left_turn' : 'box_blocked',
+              oppLeftInBoxConflict ? 'left_turn' : 'crossing',
               entryDirX,
               entryDirY,
               entryWorldPt
@@ -794,9 +800,9 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
             guideDist < 4.4 ||
             (o.v >= 1.5 && toGuideDot > -2.5 && guideDist < 8.5)
           ) {
-            ctx.boxBlockedYield = true;
+            ctx.hasCrossingConflict = true;
             hardBoxBlocked = true;
-            registerHardStop(distToEntryStop, 2.4, 480.0, 'box_blocked', entryDirX, entryDirY, entryWorldPt);
+            registerHardStop(distToEntryStop, 2.4, 480.0, 'crossing', entryDirX, entryDirY, entryWorldPt);
           }
         } else if (cosRel <= -0.72) {
           const towardJ = (guideJ.x - o.x) * oCos + (guideJ.y - o.y) * oSin;
@@ -805,27 +811,20 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
               if (conflictsWithGuide(ego, turnGuide, egoGuideS, o, oCos, oSin, predictedGuidePt)) {
                 ctx.leftTurnYield = true;
                 hardBoxBlocked = true;
-                setObsPriority(o.id, 1.80, 2.0, 'left_turn_yield');
+                setObsPriority(o.id, 1.0 + 0.80 * socialMul, 2.0 * socialMul, 'left_turn_yield');
                 registerHardStop(distToEntryStop, 2.4, 480.0, 'left_turn', entryDirX, entryDirY, entryWorldPt);
               }
             } else if (isSignalizedJunction ? guideDist < 4.5 : towardJ > -2.5 || (o.v < 1.8 && guideDist < 4.5)) {
               ctx.leftTurnYield = true;
               hardBoxBlocked = true;
-              setObsPriority(o.id, 1.80, 2.0, 'left_turn_yield');
+              setObsPriority(o.id, 1.0 + 0.80 * socialMul, 2.0 * socialMul, 'left_turn_yield');
               registerHardStop(distToEntryStop, 2.4, 480.0, 'left_turn', entryDirX, entryDirY, entryWorldPt);
             }
           } else if (guideDist < 3.1) {
-            ctx.boxBlockedYield = true;
+            ctx.hasCrossingConflict = true;
             hardBoxBlocked = true;
-            registerHardStop(distToEntryStop, 2.4, 480.0, 'box_blocked', entryDirX, entryDirY, entryWorldPt);
+            registerHardStop(distToEntryStop, 2.4, 480.0, 'crossing', entryDirX, entryDirY, entryWorldPt);
           }
-        } else if (
-          guideDist < 2.4 &&
-          (obsStat || o.v < 1.6 || (!isSignalizedJunction && o.turnSignal === -1 && o.v < 5.0))
-        ) {
-          ctx.boxBlockedYield = true;
-          hardBoxBlocked = true;
-          registerHardStop(distToEntryStop, 2.4, 460.0, 'box_blocked', entryDirX, entryDirY, entryWorldPt);
         }
       } else if (wrongLeft || wrongRight) {
         // Multi-lane scissor-cut protection
@@ -857,12 +856,6 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
           }
         }
       }
-    }
-
-    if (slowInBoxCount >= (isSignalizedJunction ? 2 : 1)) {
-      ctx.boxBlockedYield = true;
-      hardBoxBlocked = true;
-      registerHardStop(distToEntryStop, 2.5, 480.0, 'box_blocked', entryDirX, entryDirY, entryWorldPt);
     }
   }
 
@@ -900,13 +893,13 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
           if (distObsToCenter < distEgoToCenter - 2.5) {
             ctx.leftTurnYield = true;
             rivalActiveOrCloser = true;
-            setObsPriority(o.id, 1.70, 1.6, 'left_turn_yield');
+            setObsPriority(o.id, 1.0 + 0.70 * socialMul, 1.6 * socialMul, 'left_turn_yield');
             const tObs = Math.max(0, distObsToCenter - guideJ.boxRadius * 0.5) / Math.max(2.0, o.v);
             registerHardStop(distToEntryStop, clamp(tObs + 0.8, 0.9, 2.5), 460.0, 'left_turn', entryDirX, entryDirY, entryWorldPt);
           } else if (o.v > 1.2 && ego.v < 1.0 && distObsToCenter < distEgoToCenter + 3.5) {
             ctx.leftTurnYield = true;
             rivalActiveOrCloser = true;
-            setObsPriority(o.id, 1.70, 1.6, 'left_turn_yield');
+            setObsPriority(o.id, 1.0 + 0.70 * socialMul, 1.6 * socialMul, 'left_turn_yield');
             const tObs = Math.max(0, distObsToCenter - guideJ.boxRadius * 0.5) / Math.max(2.0, o.v);
             registerHardStop(distToEntryStop, clamp(tObs + 0.8, 0.9, 2.4), 460.0, 'left_turn', entryDirX, entryDirY, entryWorldPt);
           } else if (Math.abs(distObsToCenter - distEgoToCenter) <= 2.5 && o.v <= 1.2 && ego.v <= 1.2) {
@@ -927,7 +920,7 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
           if (obsInBox || (ruleWaitSec < 7.0 && o.v > 1.2 && approachingConflict)) {
             ctx.leftTurnYield = true;
             rivalActiveOrCloser = true;
-            setObsPriority(o.id, 1.80, 2.0, 'left_turn_yield');
+            setObsPriority(o.id, 1.0 + 0.80 * socialMul, 2.0 * socialMul, 'left_turn_yield');
             registerHardStop(distToEntryStop, clamp(tObs + 0.8, 0.9, 2.8), 460.0, 'left_turn', entryDirX, entryDirY, entryWorldPt);
           }
         }
@@ -947,7 +940,7 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
         if (towardJ <= -1.0) continue;
         if (clearingSignal && !conflictsWithGuide(ego, turnGuide, egoGuideS, o, oCos, oSin, predictedGuidePt)) continue;
         ctx.leftTurnYield = true;
-        setObsPriority(o.id, 1.80, 2.0, 'left_turn_yield');
+        setObsPriority(o.id, 1.0 + 0.80 * socialMul, 2.0 * socialMul, 'left_turn_yield');
         registerHardStop(0.0, 1.4, 420.0, 'left_turn', fx, fy, null);
         break;
       }
@@ -968,7 +961,7 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
         if (towardJ <= -4.0) continue;
 
         ctx.leftTurnYield = true;
-        setObsPriority(o.id, 1.80, 2.0, 'left_turn_yield');
+        setObsPriority(o.id, 1.0 + 0.80 * socialMul, 2.0 * socialMul, 'left_turn_yield');
         const stopDist = Math.max(0, distCenter - 4.2);
         const clearTime = clamp((along + 4.0) / Math.max(2.5, o.v), 1.0, 2.8);
         registerHardStop(stopDist, clearTime, 440.0, 'left_turn', fx, fy, null);
@@ -1032,13 +1025,13 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
       } else if (o.v < 1.0 && ego.v < 1.0) {
         // Both stopped at unsignalized entry -> mutual standoff broken by private stochastic creep
         if (onEgoRight) {
-          setObsPriority(o.id, 1.48, 0.8, 'right_hand_yield');
+          setObsPriority(o.id, 1.0 + 0.48 * socialMul, 0.8 * socialMul, 'right_hand_yield');
         }
         recordTieStop(distToEntryStop, 1.6, 420.0, 'crossing', entryDirX, entryDirY, entryWorldPt);
       } else if (onEgoRight) {
         ctx.hasCrossingConflict = true;
         if (o.v > 1.2) rivalActiveOrCloser = true;
-        setObsPriority(o.id, 1.48, 0.8, 'right_hand_yield');
+        setObsPriority(o.id, 1.0 + 0.48 * socialMul, 0.8 * socialMul, 'right_hand_yield');
         registerHardStop(distToEntryStop, clamp(etaObs + 1.4, 1.0, 2.6), 460.0, 'crossing', entryDirX, entryDirY, entryWorldPt);
       }
     }
@@ -1117,7 +1110,7 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
       if (turnGuide && turnGuide.turnType === 'right' && obsInOpen && o.v > 1.0) {
         setObsPriority(o.id, 1.55, 0.8, 'right_turn_yield');
       } else if (lat0 > 1.2 && along > -1.2 && !(egoAtGreenLight && !obsInOpen)) {
-        setObsPriority(o.id, 1.48, 0.6, 'right_hand_yield');
+        setObsPriority(o.id, 1.0 + 0.48 * socialMul, 0.6 * socialMul, 'right_hand_yield');
       } else if (obsInOpen && !egoInOpen) {
         setObsPriority(o.id, 1.48, 0.6, 'obs_in_open');
       } else if (egoInOpen && !obsInOpen && o.v < 2.0) {
@@ -1197,9 +1190,52 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
     }
   }
 
+  // 1D. Courtesy yield to adjacent-lane vehicles signaling toward Ego's lane (pure SVO, non-rule)
+  if (
+    onRoad &&
+    isMultiLane &&
+    ego.v > 0.5 &&
+    !egoInConflictBox &&
+    !ctx.hasYieldStop &&
+    !mutualStandoff &&
+    !ctx.hasActiveRedStop &&
+    svoM.svo > 0.15 &&
+    courtesyWaitSec < 2.5 &&
+    (!laneDirective || laneDirective.state === 'KEEP')
+  ) {
+    for (let i = 0; i < list.length; i++) {
+      const o = list[i];
+      if (o.isPhantom || isObsObservedStationary(o)) continue;
+      if (o.v <= 0.5 && ego.v <= 0.3) continue;
+      const sig = o.turnSignal || 0;
+      if (sig === 0) continue;
+      const cosRel = fx * Math.cos(o.theta) + fy * Math.sin(o.theta);
+      if (cosRel <= 0.72) continue;
+      const dx = o.x - ego.x;
+      const dy = o.y - ego.y;
+      const along = dx * fx + dy * fy;
+      if (along <= 0.2 || along >= 15.0) continue;
+      const lat = -dx * fy + dy * fx;
+      const absLat = Math.abs(lat);
+      if (absLat <= 1.85 || absLat >= 5.2) continue;
+      const signalingIntoEgo = (lat < 0 && sig === 1) || (lat > 0 && sig === -1);
+      if (!signalingIntoEgo) continue;
+      const dv = Math.max(0, ego.v - (o.v - 1.0));
+      const reqDecel = (dv * dv) / Math.max(2.0, 2.0 * along);
+      if (reqDecel <= 2.2) {
+        ctx.courtesyYield = true;
+        ctx.courtesyTargetSpeed = Math.min(ctx.courtesyTargetSpeed, Math.max(1.5, o.v - 1.2));
+        setObsPriority(o.id, 1.0 + 0.65 * svoM.svoPos, 1.4 * svoM.svoPos, 'courtesy_merge');
+      }
+    }
+  }
+
   // 4. Per-agent private stochastic standoff creep / backoff (breaks symmetric deadlocks with zero ID/clock coupling)
   if (arbiterState) {
     const rng = ruleRng || Math.random;
+    const effSvo = svoM.svo * (1.0 - 0.75 * clamp(patienceRelief, 0, 1));
+    const effCreepScale = clamp(1.0 + 0.65 * effSvo, 0.55, 1.65);
+    const effBackoffScale = clamp(1.0 + 0.50 * effSvo, 0.60, 1.50);
     arbiterState.backoffTimer = Math.max(0, arbiterState.backoffTimer - planDt);
     arbiterState.creepTimer = Math.max(0, arbiterState.creepTimer - planDt);
 
@@ -1207,14 +1243,14 @@ export function evaluateTrafficRules(ego, costmap, perceivedVehicles, driverPara
       if (hardBoxBlocked || rivalActiveOrCloser) {
         arbiterState.creepTimer = 0;
         arbiterState.standoffSec = 0;
-        arbiterState.backoffTimer = 0.35 + rng() * 0.55;
+        arbiterState.backoffTimer = (0.35 + rng() * 0.55) * effBackoffScale;
       } else {
         // Assert priority locally during creep window (suppress tie-only yield!)
         mutualStandoff = false;
       }
     } else if (mutualStandoff && !hardBoxBlocked && ego.v < 1.0 && arbiterState.backoffTimer <= 0) {
       arbiterState.standoffSec += planDt;
-      if (arbiterState.standoffSec >= arbiterState.creepThreshold) {
+      if (arbiterState.standoffSec >= arbiterState.creepThreshold * effCreepScale) {
         arbiterState.creepTimer = 2.6;
         arbiterState.standoffSec = 0;
         const pScale = clamp((driverParams ? driverParams.patienceSec : 2.2) / 2.2, 0.75, 1.35);
